@@ -11,10 +11,13 @@ Third-party material
 
 Dependencies are used under their own licences (all on the Craft allowlist,
 standards/licences.md in storytold/craft-contrib); ATTRIBUTION.md lists them. No third-party assets
-are bundled except the two below. Fixture data (crates/fixtures), the project logo
+are bundled except the three below. Fixture data (crates/fixtures), the project logo
 (docs/assets/logo.svg), and README screenshots (docs/assets/screenshots/, rendered from Hallway's
 synthetic `busy-org` fixture persona) are original work of the Hallway contributors.
 
+The desktop and web builds embed Inter Variable (v4.1; Copyright (c) 2016 The Inter Project Authors,
+https://github.com/rsms/inter), under the SIL Open Font License 1.1 (crates/ui-egui/fonts/Inter-OFL.txt),
+unmodified and under its own name.
 The desktop and web builds embed Noto Color Emoji (Copyright 2022 Google Inc.; Noto is a trademark of Google Inc.), under the SIL Open
 Font License 1.1 (crates/ui-egui/fonts/Noto-COLRv1-OFL.txt), unmodified and under its own name.
 The emoji names come from github/gemoji's emoji list (Copyright (c) 2019 GitHub, Inc.), under the
@@ -34,9 +37,7 @@ enkia) and Rosé Pine (Copyright (c) 2023 Rosé Pine) are used under the MIT lic
 palettes are mapped onto this app's surfaces and adjusted only where text would be too faint.
 
 Time zones come from the IANA Time Zone Database through chrono-tz (the data is in the public
-domain). The desktop's font stack uses ICU4X (Unicode-3.0) through craft-ui; craft-fonts faces,
-when a build embeds them (CRAFT_FONTS_DIR), are under the SIL Open Font License 1.1 with their
-licences in storytold/craft-fonts.
+domain). The desktop's font stack uses ICU4X (Unicode-3.0) through craft-ui.
 
 The desktop app embeds the fonts egui bundles: Ubuntu Light (Ubuntu Font Licence 1.0), Hack (MIT,
 with the Bitstream Vera licence), Noto Emoji (SIL Open Font License 1.1) and emoji-icon-font (MIT).

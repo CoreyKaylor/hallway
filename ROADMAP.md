@@ -22,7 +22,7 @@ Craft standards. Everything else lives in out-of-tree provider plug-ins.
 - [x] Design rubric v0 and first decisions from the review loop
 - [x] Offscreen PNG snapshots (phase 2)
 - [x] `cargo xtask wasm`: engine and below build for wasm32 (checked locally; CI runners need the target)
-- [ ] CI workflow via storytold/craft-common-actions (its own change, AGENTS.md rule 17)
+- [x] CI, Pages, and multi-platform release workflows (`.github/workflows/`)
 
 ## Phase 2: core chat (in progress)
 - [x] Entra sign-in as data (`crates/auth`): PKCE with a loopback redirect, device code, renewal
@@ -37,7 +37,7 @@ Craft standards. Everything else lives in out-of-tree provider plug-ins.
 - [x] egui desktop front-end (`crates/ui-egui`, `apps/hallway`) drawing the same view, one shared keymap,
       `ui.screenshot` over the control channel and an MCP `screenshot` tool
 - [x] Offscreen PNG shots (light and dark) in the gallery; accessibility-tree tests; token contrast tests
-- [x] System fonts on the desktop (craft-ui's font stack with `system_fonts`) so every script draws; widget states through craft-ui's `WidgetPalette`. Strong text keeps its underline until a Latin bold face is in craft-fonts' build pipeline.
+- [x] Embedded Inter Variable (v4.1, OFL-1.1) for regular (400), semibold (600), and bold (700) weights across desktop, web, and tests, backed by `craft-ui`'s `system_fonts` fallback on desktop and `WidgetPalette` widget states.
 - [x] craft-keymap for the shared keymap: panes as scopes, user overrides in the settings file (`crates/settings`, craft-settings), `keys.list|set|reset` and MCP `list_shortcuts`/`set_shortcut`
 - [x] Web build (docs/web.md): the egui front-end on a canvas (`apps/hallway-web`, Trunk), Graph through `fetch` and sign-in redirected back to the page (`crates/web`), tokens in memory only; personas without an account
 - [x] Local store, so the app opens instantly and offline: a saved copy per account (sidebar, opened conversations' newest messages, drafts), shown until Graph answers and said on screen, deleted at sign-out

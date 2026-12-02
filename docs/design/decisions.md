@@ -83,3 +83,13 @@ with accessibility-tree checks.
     chrome from the image bounds keeps title, picture, and actions inside the viewport, capping
     upscale at 2.5× keeps small pictures sharp, the title truncates as a `Role::Heading`, and a
     right-aligned shortcut hint (`O opens · Esc closes` / `Esc closes`) sits beside the buttons.
+
+## 2026-12-02: Inter Variable typeface and real bold weights
+
+26. **Inter Variable (`InterVariable.ttf`, v4.1, OFL-1.1) supplies regular (400), semibold (600),
+    and bold (700) weights across desktop, web, and tests** (superseding decision 21's hairline
+    underline fallback). `craft-ui`'s variable-font `wght` support instantiates semibold (UI
+    headings, author names, unread sidebar items, primary buttons) and bold (inline `*bold*`,
+    composer bold, Markdown headings) from one embedded face, while keeping `Hack` ahead of
+    `Noto Color Emoji` so UI symbols stay crisp monochrome and desktop system fonts cover other
+    scripts.

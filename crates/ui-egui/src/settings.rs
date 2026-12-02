@@ -216,7 +216,7 @@ pub(crate) fn sign_in_screen(ui: &mut Ui, view: &View, theme: &Theme, actions: &
                                     crate::brand::paint_brand_icon(ui, 44.0);
                                     ui.add_space(10.0);
                                     ui.vertical(|ui| {
-                                        let h = ui.label(RichText::new("Welcome to Hallway").strong().size(20.0).color(theme.text));
+                                        let h = ui.label(strong(ui, RichText::new("Welcome to Hallway").size(20.0)).color(theme.text));
                                         h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, "Welcome to Hallway"));
                                         ui.label(
                                             RichText::new("Fast, keyboard-first Microsoft Teams via official Microsoft Graph.")
@@ -270,7 +270,7 @@ pub(crate) fn sign_in_screen(ui: &mut Ui, view: &View, theme: &Theme, actions: &
                                                     } else {
                                                         "Built-in Hallway registration".to_string()
                                                     };
-                                                    ui.label(RichText::new(&reg).size(SMALL).strong().color(theme.text));
+                                                    ui.label(strong(ui, RichText::new(&reg).size(SMALL)).color(theme.text));
                                                     ui.label(
                                                         RichText::new(format!("Tenant: {}", prof.effective_tenant())).size(SMALL).color(theme.muted),
                                                     );
@@ -313,9 +313,7 @@ pub(crate) fn sign_in_screen(ui: &mut Ui, view: &View, theme: &Theme, actions: &
                                             .inner_margin(Margin::symmetric(14, 12))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new("Waiting for Microsoft sign-in in your browser…")
-                                                        .strong()
-                                                        .size(BODY)
+                                                    strong(ui, RichText::new("Waiting for Microsoft sign-in in your browser…").size(BODY))
                                                         .color(theme.text),
                                                 );
                                                 ui.add_space(4.0);
@@ -351,7 +349,7 @@ pub(crate) fn sign_in_screen(ui: &mut Ui, view: &View, theme: &Theme, actions: &
                                             .corner_radius(6)
                                             .inner_margin(Margin::symmetric(14, 12))
                                             .show(ui, |ui| {
-                                                ui.label(RichText::new("Sign in with device code").strong().size(BODY).color(theme.text));
+                                                ui.label(strong(ui, RichText::new("Sign in with device code").size(BODY)).color(theme.text));
                                                 ui.add_space(6.0);
                                                 if let Some(code) = user_code {
                                                     let uri = verification_uri.as_deref().unwrap_or("https://microsoft.com/devicelogin");
@@ -410,7 +408,7 @@ pub(crate) fn sign_in_screen(ui: &mut Ui, view: &View, theme: &Theme, actions: &
                                         let channel_edits = active.is_some_and(|p| p.channel_edits);
                                         let primary = ui.add_sized(
                                             vec2(ui.available_width(), 36.0),
-                                            egui::Button::new(RichText::new("Sign in with Microsoft").strong().size(BODY).color(theme.on_accent))
+                                            egui::Button::new(strong(ui, RichText::new("Sign in with Microsoft").size(BODY)).color(theme.on_accent))
                                                 .fill(theme.accent)
                                                 .corner_radius(6),
                                         );
@@ -522,7 +520,7 @@ pub(crate) fn settings_modal(ui: &mut Ui, view: &View, settings: &SettingsView, 
                     Frame::new().fill(theme.sidebar).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                         let inner_w = (w - 32.0).max(200.0);
                         ui.allocate_ui_with_layout(vec2(inner_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
-                            let h = ui.label(RichText::new("Settings").strong().size(16.0).color(theme.text));
+                            let h = ui.label(strong(ui, RichText::new("Settings").size(16.0)).color(theme.text));
                             h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, "Settings"));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let close = ui.button("Close");
@@ -609,7 +607,7 @@ pub(crate) fn settings_modal(ui: &mut Ui, view: &View, settings: &SettingsView, 
 fn draw_account_tab(ui: &mut Ui, view: &View, settings: &SettingsView, form: &mut SettingsFormState, theme: &Theme, actions: &mut Actions) {
     let account = &view.account;
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Accounts").strong().size(15.0).color(theme.text));
+        ui.label(strong(ui, RichText::new("Accounts").size(15.0)).color(theme.text));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let add_btn = ui.button("+ Add account");
             add_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add another Microsoft account"));
@@ -650,7 +648,7 @@ fn draw_account_tab(ui: &mut Ui, view: &View, settings: &SettingsView, form: &mu
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&prof.label).strong().size(BODY).color(theme.text));
+                        ui.label(strong(ui, RichText::new(&prof.label).size(BODY)).color(theme.text));
                         if is_active {
                             let badge = if account.mode == AccountMode::Demo { "Demo" } else { "Active" };
                             ui.label(RichText::new(badge).size(SMALL).color(theme.accent));
@@ -753,7 +751,7 @@ fn draw_account_tab(ui: &mut Ui, view: &View, settings: &SettingsView, form: &mu
 
     // Profile & Custom App Registration editor.
     let heading = if form.adding { "Add account & app registration" } else { "App registration settings" };
-    ui.label(RichText::new(heading).strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new(heading).size(15.0)).color(theme.text));
     ui.add_space(6.0);
 
     let field_w = ui.available_width().clamp(160.0, 540.0);
@@ -873,7 +871,7 @@ fn draw_account_tab(ui: &mut Ui, view: &View, settings: &SettingsView, form: &mu
     } else {
         "How to create your own Microsoft Entra app registration"
     };
-    let gb = ui.add(egui::Button::new(RichText::new(guide_title).strong().size(BODY).color(theme.accent)).frame(false));
+    let gb = ui.add(egui::Button::new(strong(ui, RichText::new(guide_title).size(BODY)).color(theme.accent)).frame(false));
     gb.widget_info(|| WidgetInfo::labeled(Role::Button, true, guide_title));
     if gb.clicked() {
         act(actions, "settings.toggleGuide", json!({}));
@@ -954,7 +952,7 @@ fn draw_account_tab(ui: &mut Ui, view: &View, settings: &SettingsView, form: &mu
 }
 
 fn draw_appearance_tab(ui: &mut Ui, view: &View, settings: &SettingsView, theme: &Theme, actions: &mut Actions) {
-    ui.label(RichText::new("Colour theme").strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new("Colour theme").size(15.0)).color(theme.text));
     ui.add_space(6.0);
     let current = view.appearance.theme.as_deref();
     ui.horizontal_wrapped(|ui| {
@@ -985,7 +983,7 @@ fn draw_appearance_tab(ui: &mut Ui, view: &View, settings: &SettingsView, theme:
     ui.separator();
     ui.add_space(10.0);
 
-    ui.label(RichText::new("Formatting & names").strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new("Formatting & names").size(15.0)).color(theme.text));
     ui.add_space(6.0);
     let mut slugs = settings.slug_names;
     if ui.checkbox(&mut slugs, "Normalize channel names to #channel-slug style").changed() {
@@ -1015,7 +1013,7 @@ fn draw_appearance_tab(ui: &mut Ui, view: &View, settings: &SettingsView, theme:
 
 fn draw_notifications_tab(ui: &mut Ui, view: &View, form: &mut SettingsFormState, theme: &Theme, actions: &mut Actions) {
     let p = &view.notifications.prefs;
-    ui.label(RichText::new("Notifications").strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new("Notifications").size(15.0)).color(theme.text));
     ui.add_space(6.0);
     if let Some(d) = &view.notifications.delivery {
         ui.label(RichText::new(format!("Delivery: {d}")).size(SMALL).color(theme.muted));
@@ -1062,7 +1060,7 @@ fn draw_notifications_tab(ui: &mut Ui, view: &View, form: &mut SettingsFormState
 
 fn draw_calls_section(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     let c = &view.calls;
-    ui.label(RichText::new("Calls & meetings").strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new("Calls & meetings").size(15.0)).color(theme.text));
     ui.add_space(4.0);
     let detect_note = if c.has_teams_app {
         "Microsoft Teams app handler detected — Auto opens calls in the desktop app."
@@ -1104,7 +1102,7 @@ fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, th
         form.relay_token.clear();
         form.relay_initialized = true;
     }
-    ui.label(RichText::new("Live updates (webhook relay)").strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new("Live updates (webhook relay)").size(15.0)).color(theme.text));
     ui.add_space(4.0);
     if let Some(status) = &view.account.relay_status {
         ui.label(RichText::new(format!("Status: {status}")).size(SMALL).color(theme.muted));
@@ -1177,7 +1175,7 @@ fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, th
 
 fn draw_time_tab(ui: &mut Ui, view: &View, form: &mut SettingsFormState, theme: &Theme, actions: &mut Actions) {
     use hallway_engine::time::{Dates, Hours};
-    ui.label(RichText::new("Clock & date format").strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new("Clock & date format").size(15.0)).color(theme.text));
     ui.add_space(8.0);
 
     ui.label(RichText::new("Clock").size(SMALL).color(theme.muted));
@@ -1230,7 +1228,7 @@ fn draw_time_tab(ui: &mut Ui, view: &View, form: &mut SettingsFormState, theme: 
 }
 
 fn draw_privacy_tab(ui: &mut Ui, view: &View, settings: &SettingsView, theme: &Theme, actions: &mut Actions) {
-    ui.label(RichText::new("Privacy & local cache").strong().size(15.0).color(theme.text));
+    ui.label(strong(ui, RichText::new("Privacy & local cache").size(15.0)).color(theme.text));
     ui.add_space(8.0);
 
     let mut ext = settings.external_previews;
@@ -1272,4 +1270,8 @@ fn draw_privacy_tab(ui: &mut Ui, view: &View, settings: &SettingsView, theme: &T
     if clear.clicked() {
         act(actions, "cache.clear", json!({}));
     }
+}
+
+fn strong(ui: &Ui, text: RichText) -> RichText {
+    crate::fonts::strong_text(ui.ctx(), text)
 }

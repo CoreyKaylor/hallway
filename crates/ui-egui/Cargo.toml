@@ -18,7 +18,6 @@ hallway-automation = { workspace = true }
 hallway-notify = { workspace = true }
 craft-png = { workspace = true }
 craft-ui = { workspace = true }
-craft-fonts-build = { workspace = true }
 # monochrome_emoji_fonts: reactions and presence marks are emoji; without these faces they are tofu.
 egui = { workspace = true, features = ["monochrome_emoji_fonts"] }
 # color_fonts: emoji draw from the colour emoji face (COLR), not as blanks.
@@ -29,9 +28,6 @@ base64 = { workspace = true }
 # `ui.render` answers with the terminal's text rendering; the terminal crate isn't built for the web.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 hallway-tui = { workspace = true }
-
-[build-dependencies]
-craft-fonts-build = { workspace = true }
 
 [features]
 # Ask the installed fonts for characters the stack's own faces lack (the desktop app turns it on).

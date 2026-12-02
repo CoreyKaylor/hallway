@@ -2517,7 +2517,6 @@ name = "hallway-ui-egui"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "craft-fonts-build",
  "craft-png",
  "craft-ui",
  "egui",

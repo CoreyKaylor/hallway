@@ -47,8 +47,6 @@ craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "fab4570
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
 # The settings file (config.toml): shortcuts, time zone and clock.
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
-# Embeds craft-fonts faces from a local checkout (CRAFT_FONTS_DIR); empty without one.
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
 
 # foundation
 serde = { version = "1", features = ["derive"] }

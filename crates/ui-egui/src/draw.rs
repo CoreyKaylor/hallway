@@ -99,7 +99,7 @@ fn attachment(
         Attachment::Card { title, text, actions: links } => {
             ui.set_max_width(PICTURE_MAX.x * 1.4);
             if let Some(t) = title {
-                ui.label(RichText::new(t).strong().size(BODY).color(theme.text));
+                ui.label(strong(ui, RichText::new(t).size(BODY)).color(theme.text));
             }
             if !text.is_empty() {
                 linked_text(ui, text, SMALL, &[], theme, actions);
@@ -162,7 +162,7 @@ fn link_preview(ui: &mut Ui, p: &hallway_engine::LinkPreviewView, theme: &Theme,
             picture(ui, img, LINK_PREVIEW_MAX, theme, actions);
         }
         ui.horizontal(|ui| {
-            let r = ui.add(egui::Button::new(RichText::new(&p.title).strong().size(SMALL).color(theme.accent)).frame(false)).on_hover_text(&p.url);
+            let r = ui.add(egui::Button::new(strong(ui, RichText::new(&p.title).size(SMALL)).color(theme.accent)).frame(false)).on_hover_text(&p.url);
             r.widget_info(|| WidgetInfo::labeled(Role::Link, true, &p.title));
             if r.clicked() {
                 act(actions, "link.open", json!({"url": p.url}));
@@ -507,7 +507,7 @@ fn viewer(ui: &mut Ui, image: &hallway_engine::ImageView, theme: &Theme, actions
     let modal = egui::Modal::new(egui::Id::unique("picture-viewer")).show(&ctx, |ui| {
         ui.set_width(modal_w);
         let title = if image.alt.trim().is_empty() { image.label() } else { image.alt.clone() };
-        let heading = ui.add(egui::Label::new(RichText::new(&title).size(16.0).strong().color(theme.text)).truncate());
+        let heading = ui.add(egui::Label::new(strong(ui, RichText::new(&title).size(16.0)).color(theme.text)).truncate());
         heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &title));
         ui.add_space(6.0);
         match drawn {
@@ -560,7 +560,7 @@ fn document_viewer(ui: &mut Ui, doc: &hallway_engine::DocumentView, theme: &Them
     let modal = egui::Modal::new(egui::Id::unique("document-viewer")).show(&ctx, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
-            let heading = ui.add(egui::Label::new(RichText::new(&doc.title).size(17.0).strong().color(theme.text)).truncate());
+            let heading = ui.add(egui::Label::new(strong(ui, RichText::new(&doc.title).size(17.0)).color(theme.text)).truncate());
             heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &doc.title));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let close = ui.button("Close");
@@ -1227,7 +1227,7 @@ fn pinned_modal(ui: &mut Ui, p: &hallway_engine::PinnedView, theme: &Theme, acti
 
 fn channel_details_panel(ui: &mut Ui, d: &hallway_engine::ChannelDetailsView, theme: &Theme, actions: &mut Actions) {
     ui.horizontal(|ui| {
-        let heading = ui.add(egui::Label::new(RichText::new(&d.title).strong().size(17.0).color(theme.text)).truncate());
+        let heading = ui.add(egui::Label::new(strong(ui, RichText::new(&d.title).size(17.0)).color(theme.text)).truncate());
         heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &d.title));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let close = ui.button("Close");
@@ -1347,7 +1347,7 @@ fn emoji_picker(ui: &mut Ui, p: &hallway_engine::PickerView, for_status: bool, t
     let modal = egui::Modal::new(egui::Id::unique("emoji-picker")).show(&ctx, |ui| {
         ui.set_width(f32::from(u16::try_from(p.columns).unwrap_or(8)) * 40.0);
         let title = if for_status { "Choose a status emoji" } else { "Add a reaction" };
-        ui.label(RichText::new(title).strong().size(BODY).color(theme.text));
+        ui.label(strong(ui, RichText::new(title).size(BODY)).color(theme.text));
         let r = Frame::new().stroke(Stroke::new(2.0, theme.accent)).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if p.query.is_empty() {
@@ -1449,7 +1449,7 @@ fn picker_grid(ui: &mut Ui, p: &hallway_engine::PickerView, theme: &Theme, actio
                 PickerLine::Heading(h) => {
                     ui.allocate_ui(egui::vec2(ui.available_width(), LINE - ui.spacing().item_spacing.y), |ui| {
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                            ui.label(RichText::new(*h).strong().size(SMALL).color(theme.muted))
+                            ui.label(strong(ui, RichText::new(*h).size(SMALL)).color(theme.muted))
                         });
                     });
                 }
@@ -1486,7 +1486,7 @@ fn sidebar(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
         } else {
             "Hallway"
         };
-        let h = ui.add(egui::Label::new(RichText::new(brand_title).strong().size(16.0).color(theme.text)).truncate());
+        let h = ui.add(egui::Label::new(strong(ui, RichText::new(brand_title).size(16.0)).color(theme.text)).truncate());
         h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, brand_title));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (rect, r) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
@@ -1941,7 +1941,7 @@ fn row_button(
 
 fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
     Frame::new().fill(bg).corner_radius(8).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(SMALL).color(fg).strong());
+        ui.label(strong(ui, RichText::new(text).size(SMALL)).color(fg));
     });
 }
 
@@ -1974,7 +1974,7 @@ pub(crate) fn keep_keys(ui: &Ui, id: egui::Id) {
 
 fn header(ui: &mut Ui, title: &str, subtitle: Option<&str>, theme: &Theme, close: Option<&mut Actions>) {
     ui.horizontal(|ui| {
-        let r = ui.add(egui::Label::new(RichText::new(title).strong().size(17.0).color(theme.text)).truncate());
+        let r = ui.add(egui::Label::new(strong(ui, RichText::new(title).size(17.0)).color(theme.text)).truncate());
         r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, title));
         if let Some(s) = subtitle {
             ui.add(egui::Label::new(RichText::new(s).size(SMALL).color(theme.muted)).truncate());
@@ -2110,14 +2110,14 @@ fn timeline(
             if let Some(p) = t.person_presence.filter(|p| *p != Presence::Unknown) {
                 heading_label.push_str(&format!(" ({})", presence_words(p)));
             }
-            let r = ui.add(egui::Label::new(RichText::new(name).strong().size(17.0).color(theme.text)).truncate());
+            let r = ui.add(egui::Label::new(strong(ui, RichText::new(name).size(17.0)).color(theme.text)).truncate());
             r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &heading_label));
             status_badge_widget(ui, t.status_icon.as_deref(), t.status_emoji.as_deref(), t.status_text.as_deref(), theme);
             if let Some(custom) = t.custom_status.as_deref() {
                 ui.add(egui::Label::new(RichText::new(custom).size(SMALL).color(theme.muted)).truncate());
             }
         } else {
-            let r = ui.add(egui::Label::new(RichText::new(&t.title).strong().size(17.0).color(theme.text)).truncate());
+            let r = ui.add(egui::Label::new(strong(ui, RichText::new(&t.title).size(17.0)).color(theme.text)).truncate());
             r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &t.title));
             if let Some(s) = t.subtitle.as_deref() {
                 ui.add(egui::Label::new(RichText::new(s).size(SMALL).color(theme.muted)).truncate());
@@ -2584,7 +2584,7 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
                         ui.set_max_width(body_w);
                         if !m.continuation {
                             ui.horizontal(|ui| {
-                                let author_btn = egui::Button::new(RichText::new(&m.author).strong().size(BODY).color(theme.text)).frame(false);
+                                let author_btn = egui::Button::new(strong(ui, RichText::new(&m.author).size(BODY)).color(theme.text)).frame(false);
                                 if ui.add(author_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     act(actions, "profile.open", json!({"message": m.id}));
                                 }
@@ -2764,7 +2764,7 @@ fn composer(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &Th
 
 fn thread_panel(ui: &mut Ui, t: &ThreadView, focused: bool, theme: &Theme, actions: &mut Actions) {
     ui.horizontal(|ui| {
-        let heading = ui.label(RichText::new(&t.title).strong().size(17.0).color(theme.text));
+        let heading = ui.label(strong(ui, RichText::new(&t.title).size(17.0)).color(theme.text));
         heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &t.title));
         ui.label(RichText::new(&t.subtitle).size(SMALL).color(theme.muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2863,7 +2863,7 @@ fn search_panel(ui: &mut Ui, sv: &hallway_engine::SearchView, theme: &Theme, act
                         Frame::new().fill(fill).corner_radius(4).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new(format!("{}  ·  {}  ·  {}", res.place, res.author, res.when)).size(SMALL).strong().color(theme.text),
+                                strong(ui, RichText::new(format!("{}  ·  {}  ·  {}", res.place, res.author, res.when)).size(SMALL)).color(theme.text),
                             );
                             ui.add(egui::Label::new(layout(&res.text, theme, SMALL)).truncate());
                         });
@@ -2910,7 +2910,7 @@ fn group_strip(ui: &mut Ui, groups: &[hallway_engine::ResultGroup], command: &st
 /// A heading above a group of results.
 fn group_heading(ui: &mut Ui, label: &str, first: bool, theme: &Theme) {
     ui.add_space(if first { 2.0 } else { 8.0 });
-    let r = ui.label(RichText::new(label).size(SMALL).strong().color(theme.muted));
+    let r = ui.label(strong(ui, RichText::new(label).size(SMALL)).color(theme.muted));
     r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, label));
 }
 
@@ -2923,7 +2923,7 @@ fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Ac
         ui.set_width(width);
         if !sw.picked.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("To:").size(SMALL).strong().color(theme.muted));
+                ui.label(strong(ui, RichText::new("To:").size(SMALL)).color(theme.muted));
                 for person in &sw.picked {
                     let chip_text = format!("{} ×", person.name);
                     let r = ui
@@ -3040,7 +3040,7 @@ fn browser(ui: &mut Ui, b: &BrowserView, theme: &Theme, actions: &mut Actions) {
     let list_h = (screen.y * 0.58).clamp(220.0, 460.0);
     let modal = egui::Modal::new(egui::Id::unique("channel-browser")).show(&ctx, |ui| {
         ui.set_width(width);
-        let heading = ui.label(RichText::new(&b.title).size(16.0).strong().color(theme.text));
+        let heading = ui.label(strong(ui, RichText::new(&b.title).size(16.0)).color(theme.text));
         heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &b.title));
         ui.add_space(4.0);
         let r = Frame::new().stroke(Stroke::new(2.0, theme.accent)).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
@@ -3201,7 +3201,7 @@ fn chat_row(ui: &mut Ui, row: &hallway_engine::BrowserRow, index: usize, follow_
     }
 }
 
-/// Text drawn bold where a face can (`fonts::has_bold`), and egui's strong colour otherwise.
+/// Text drawn semibold where a face can (`fonts::has_bold`), and egui's strong colour otherwise.
 fn strong(ui: &egui::Ui, text: RichText) -> RichText {
-    if crate::fonts::has_bold(ui.ctx()) { text.family(crate::fonts::bold_family(ui.ctx())) } else { text.strong() }
+    crate::fonts::strong_text(ui.ctx(), text)
 }

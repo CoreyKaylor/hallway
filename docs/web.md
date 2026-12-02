@@ -46,9 +46,9 @@ signs in again, which Microsoft's own session usually makes a quick redirect. Re
 
 ## What differs from the desktop
 
-- **Fonts:** egui's bundled faces and the colour emoji face (about 5 MB of the wasm). The browser's fonts aren't used, so scripts those faces
-  lack show as boxes (the desktop asks the installed fonts). Serving craft-fonts faces beside the
-  wasm (craft-ui's served faces) is the next step.
+- **Fonts:** Inter Variable (regular, semibold, and bold), egui's bundled fallback faces, and the
+  colour emoji face (about 5.8 MB of the wasm). The browser's fonts aren't used, so scripts those
+  faces lack show as boxes (the desktop asks the installed fonts).
 - **Settings and the saved copy** aren't kept: shortcuts and time settings last for the page's
   life, and there is no offline copy.
 - **Files** dropped on the page are read by the browser and shared like the desktop's; `/upload
