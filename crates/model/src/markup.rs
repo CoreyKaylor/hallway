@@ -139,6 +139,28 @@ pub fn is_rule(line: &str) -> bool {
     count >= 3
 }
 
+/// `s` split at every `|` that isn't written `\|`; escaped pipes stay in their cell.
+pub fn split_unescaped_pipes(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut escaped) = (0, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            '\\' if !escaped => {
+                escaped = true;
+                continue;
+            }
+            '|' if !escaped => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        escaped = false;
+    }
+    out.push(&s[start..]);
+    out
+}
+
 /// Split a Markdown pipe-table row (`| a | b |` or `a | b`) into trimmed cell slices.
 pub fn split_table_row(line: &str) -> Option<Vec<&str>> {
     let trimmed = line.trim();
@@ -148,7 +170,7 @@ pub fn split_table_row(line: &str) -> Option<Vec<&str>> {
     let has_outer = trimmed.starts_with('|') || trimmed.ends_with('|');
     let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
-    let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+    let cells: Vec<&str> = split_unescaped_pipes(inner).into_iter().map(str::trim).collect();
     if cells.len() >= 2 || (has_outer && !cells.is_empty() && !cells[0].is_empty()) { Some(cells) } else { None }
 }
 
@@ -601,6 +623,7 @@ mod tests {
         assert_eq!(ls[2], (LineKind::Rule, ""));
         assert!(super::is_table_separator(ls[4].1));
         assert_eq!(super::split_table_row(ls[3].1), Some(vec!["A", "B"]));
+        assert_eq!(super::split_table_row(r"| a \| b | c |"), Some(vec![r"a \| b", "c"]));
 
         let runs = inline(ls[1].1, &[]);
         assert!(runs.iter().any(|r| r.bold && r.text == "bold"));

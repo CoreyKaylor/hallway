@@ -101,8 +101,15 @@ fn attachment(
             if let Some(t) = title {
                 ui.label(RichText::new(t).strong().size(BODY).color(theme.text));
             }
-            if !text.is_empty() {
-                linked_text(ui, text, SMALL, &[], theme, actions);
+            // Tables the card was flattened to draw as grids, at the card's text size.
+            for (is_table, chunk) in split_body_tables(text) {
+                if is_table {
+                    ui.add_space(4.0);
+                    crate::markdown::render(ui, &chunk, true, theme, actions);
+                    ui.add_space(4.0);
+                } else if !chunk.trim().is_empty() {
+                    linked_text(ui, &chunk, SMALL, &[], theme, actions);
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 for l in links {
@@ -3204,4 +3211,23 @@ fn chat_row(ui: &mut Ui, row: &hallway_engine::BrowserRow, index: usize, follow_
 /// Text drawn bold where a face can (`fonts::has_bold`), and egui's strong colour otherwise.
 fn strong(ui: &egui::Ui, text: RichText) -> RichText {
     if crate::fonts::has_bold(ui.ctx()) { text.family(crate::fonts::bold_family(ui.ctx())) } else { text.strong() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_body_tables;
+
+    #[test]
+    fn a_cards_flattened_table_is_split_from_the_prose_around_it() {
+        let text = "Build report\n| Service | Status |\n| --- | --- |\n| api | **down** |\nEnv  ·  prod";
+        let parts = split_body_tables(text);
+        assert_eq!(
+            parts,
+            vec![
+                (false, "Build report".to_string()),
+                (true, "| Service | Status |\n| --- | --- |\n| api | **down** |".to_string()),
+                (false, "Env  ·  prod".to_string()),
+            ]
+        );
+    }
 }

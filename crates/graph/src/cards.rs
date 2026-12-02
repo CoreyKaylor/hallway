@@ -11,6 +11,11 @@ use crate::wire::ChatAttachment;
 /// Most lines kept from one card, and characters per line.
 const MAX_LINES: usize = 40;
 const MAX_LINE: usize = 500;
+/// Most links (buttons, pictures) kept from one card, columns and rows of a table, characters of
+/// a picture's alt text.
+const MAX_LINKS: usize = 8;
+const MAX_TABLE_COLS: usize = 16;
+const MAX_ALT: usize = 80;
 /// How deep card elements nest before the rest is skipped (hostile cards).
 const MAX_DEPTH: usize = 12;
 
@@ -97,6 +102,8 @@ struct Card {
     title: Option<String>,
     lines: Vec<String>,
     links: Vec<CardAction>,
+    /// Keep `**bold**` as written: the text goes into a Markdown table, not the app's markup.
+    markdown: bool,
 }
 
 impl Card {
@@ -105,14 +112,21 @@ impl Card {
         for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
             if self.lines.len() < MAX_LINES {
                 // Cards write bold as **x**; the app's markup writes *x*.
-                self.lines.push(l.replace("**", "*").chars().take(MAX_LINE).collect());
+                let l = if self.markdown { l.to_string() } else { l.replace("**", "*") };
+                self.lines.push(l.chars().take(MAX_LINE).collect());
             }
         }
     }
 
     fn action(&mut self, title: Option<String>, url: Option<&str>) {
         if let (Some(title), Some(url)) = (title, url.and_then(https)) {
-            self.links.push(CardAction { title, url });
+            self.link(CardAction { title, url });
+        }
+    }
+
+    fn link(&mut self, link: CardAction) {
+        if self.links.len() < MAX_LINKS {
+            self.links.push(link);
         }
     }
 
@@ -148,16 +162,118 @@ impl Card {
                         self.line(Some(format!("{t}: {v}")));
                     }
                 }
-                "Image" => self.line(text_of(item, "altText").map(|a| format!("[{a}]"))),
-                "Container" => self.elements(item.get("items"), depth + 1),
-                "ColumnSet" => {
-                    for c in item.get("columns").and_then(Value::as_array).into_iter().flatten() {
-                        self.elements(c.get("items"), depth + 1);
+                "Image" => self.image(item),
+                "ImageSet" => {
+                    for img in item.get("images").and_then(Value::as_array).into_iter().flatten() {
+                        self.image(img);
                     }
                 }
+                "Container" => self.elements(item.get("items"), depth + 1),
+                "ColumnSet" => {
+                    // Columns sit side by side: keep their text on one line, as the card shows it. A dot, not a
+                    // pipe, so the row is never mistaken for part of a table next to it.
+                    let columns: Vec<_> = item.get("columns").and_then(Value::as_array).into_iter().flatten().map(|c| c.get("items")).collect();
+                    let mut cells = self.cells(columns, depth);
+                    cells.retain(|c| !c.lines.is_empty());
+                    // A card often opens with `[icon | Bold title]`: that heading is the card's title.
+                    if self.title.is_none()
+                        && self.lines.is_empty()
+                        && let Some(i) = cells.iter().position(|c| c.heading)
+                    {
+                        let mut c = cells.remove(i);
+                        self.title = Some(c.lines.remove(0));
+                        if !c.lines.is_empty() {
+                            cells.insert(i, Cell { lines: c.lines, heading: false });
+                        }
+                    }
+                    if cells.iter().all(|c| c.lines.len() == 1) {
+                        let row: Vec<_> = cells.into_iter().filter_map(|c| c.lines.into_iter().next()).collect();
+                        self.line((!row.is_empty()).then(|| row.join("  ·  ")));
+                    } else {
+                        // Multi-line columns can't share a line: stack them.
+                        for c in cells {
+                            for l in c.lines {
+                                self.line(Some(l));
+                            }
+                        }
+                    }
+                }
+                "Table" => self.table(item, depth),
                 "ActionSet" => self.actions(item.get("actions"), depth + 1),
                 _ => {}
             }
+        }
+    }
+
+    /// The text of each cell or column, line by line; links they carry are kept.
+    fn cells(&mut self, cells: Vec<Option<&Value>>, depth: usize) -> Vec<Cell> {
+        let mut parts = Vec::new();
+        for items in cells.into_iter().take(MAX_TABLE_COLS) {
+            let mut sub = Card { markdown: self.markdown, ..Card::default() };
+            sub.elements(items, depth + 1);
+            for l in sub.links {
+                self.link(l);
+            }
+            let heading = sub.title.is_some();
+            let lines: Vec<String> = sub.title.into_iter().chain(sub.lines).collect();
+            parts.push(Cell { lines, heading });
+        }
+        parts
+    }
+
+    /// Written as a Markdown pipe table, which the message view draws as a grid. Rows, columns and
+    /// the width of each cell are bounded so a hostile card can't flood the message.
+    fn table(&mut self, item: &Value, depth: usize) {
+        // The rows and the separator must fit in the lines left.
+        let room = MAX_LINES.saturating_sub(self.lines.len());
+        if room < 3 {
+            return;
+        }
+        let rows: Vec<Vec<String>> = item
+            .get("rows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(room - 1)
+            .map(|row| {
+                let cells: Vec<_> = row.get("cells").and_then(Value::as_array).into_iter().flatten().map(|c| c.get("items")).collect();
+                let mut inner = Card { markdown: true, ..Card::default() };
+                let cells = inner.cells(cells, depth);
+                for l in inner.links {
+                    self.link(l);
+                }
+                cells.into_iter().map(|c| c.lines.join(" ")).collect()
+            })
+            .collect();
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0).min(MAX_TABLE_COLS);
+        if width == 0 {
+            return;
+        }
+        // Each row ("| " + cells + " |") has to fit a line, or it would be cut mid-row.
+        let cell_max = (MAX_LINE.saturating_sub(2 + 3 * width) / width).max(1);
+        for (i, row) in rows.iter().enumerate() {
+            let cells: Vec<String> = (0..width).map(|c| row.get(c).map_or_else(String::new, |t| table_cell(t, cell_max))).collect();
+            self.lines.push(format!("| {} |", cells.join(" | ")));
+            if i == 0 {
+                self.lines.push(format!("|{}", " --- |".repeat(width)));
+            }
+        }
+    }
+
+    /// A picture the app can't fetch for itself (it only loads Graph-hosted ones) is offered as a
+    /// link that opens in the browser; without a link, its alt text stands in. Small avatars and
+    /// badges with no alt text are decoration and are left out.
+    fn image(&mut self, item: &Value) {
+        let alt = text_of(item, "altText").map(|a| one_line(&a, MAX_ALT));
+        let decoration = alt.is_none()
+            && (item.get("style").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("person"))
+                || item.get("size").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("small")));
+        if decoration {
+            return;
+        }
+        match item.get("url").and_then(Value::as_str).and_then(https) {
+            Some(url) => self.link(CardAction { title: alt.map_or_else(|| "View image".to_string(), |a| format!("Image: {a}")), url }),
+            None => self.line(alt.map(|a| format!("[{a}]"))),
         }
     }
 
@@ -178,6 +294,32 @@ impl Card {
             }
         }
     }
+}
+
+/// One cell or column: its lines of text, and whether the first is a heading.
+struct Cell {
+    lines: Vec<String>,
+    heading: bool,
+}
+
+/// `text` on one line, cut to `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max { flat.chars().take(max.saturating_sub(1)).chain(['…']).collect() } else { flat }
+}
+
+/// A table cell: one line, cut to `max` characters, with its pipes escaped so they stay text.
+fn table_cell(text: &str, max: usize) -> String {
+    let escaped = one_line(text, usize::MAX).replace('|', "\\|");
+    if escaped.chars().count() <= max {
+        return escaped;
+    }
+    let mut cut: String = escaped.chars().take(max.saturating_sub(1)).collect();
+    if cut.ends_with('\\') {
+        cut.pop();
+    }
+    cut.push('…');
+    cut
 }
 
 fn text_of(v: &Value, key: &str) -> Option<String> {
@@ -224,10 +366,10 @@ fn file_name(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use hallway_model::Attachment;
+    use hallway_model::{Attachment, CardAction};
     use serde_json::json;
 
-    use super::attachment;
+    use super::{MAX_LINE, MAX_LINES, MAX_LINKS, MAX_TABLE_COLS, attachment};
     use crate::wire::ChatAttachment;
 
     fn card(kind: &str, content: &serde_json::Value) -> ChatAttachment {
@@ -250,6 +392,91 @@ mod tests {
         assert_eq!(title.as_deref(), Some("Build failed"));
         assert!(text.contains("Pipeline *main* broke") && text.contains("Stage: test") && text.contains("left"));
         assert_eq!(actions.len(), 1, "only https links, no bot buttons");
+    }
+
+    fn adaptive(body: serde_json::Value) -> (Option<String>, String, Vec<CardAction>) {
+        let c = json!({"type": "AdaptiveCard", "body": body});
+        let Some(Attachment::Card { title, text, actions }) = attachment(&card("application/vnd.microsoft.card.adaptive", &c)) else { panic!() };
+        (title, text, actions)
+    }
+
+    fn cell(t: &str) -> serde_json::Value {
+        json!({"type": "TableCell", "items": [{"type": "TextBlock", "text": t}]})
+    }
+
+    #[test]
+    fn tables_and_columns_keep_their_cells_on_one_line_and_external_images_become_links() {
+        let (_, text, actions) = adaptive(json!([
+            {"type": "Table", "rows": [
+                {"type": "TableRow", "cells": [cell("Service"), cell("Status")]},
+                {"type": "TableRow", "cells": [cell("api"), cell("down")]}
+            ]},
+            {"type": "ColumnSet", "columns": [
+                {"items": [{"type": "TextBlock", "text": "Env"}]},
+                {"items": [{"type": "TextBlock", "text": "prod"}]}
+            ]},
+            {"type": "Image", "url": "https://grafana.example/chart.png", "altText": "CPU"}
+        ]));
+        for want in ["| Service | Status |", "| --- | --- |", "| api | down |", "Env  ·  prod"] {
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].url, "https://grafana.example/chart.png");
+    }
+
+    #[test]
+    fn table_cells_keep_bold_for_markdown_and_escape_pipes() {
+        let (_, text, _) = adaptive(json!([{"type": "Table", "rows": [
+            {"type": "TableRow", "cells": [cell("**Name**"), cell("Op")]},
+            {"type": "TableRow", "cells": [cell("a"), cell("foo || bar")]}
+        ]}]));
+        assert!(text.contains("| **Name** | Op |") && text.contains(r"| a | foo \|\| bar |"), "{text}");
+        let cells = hallway_model::markup::split_table_row(text.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(cells.len(), 2, "escaped pipes don't add columns: {text}");
+    }
+
+    #[test]
+    fn a_leading_column_set_heading_is_the_title_and_empty_columns_add_no_separators() {
+        let image = json!({"type": "Image", "url": "https://x.example/a.png", "style": "person", "size": "small"});
+        let (title, text, actions) = adaptive(json!([
+            {"type": "ColumnSet", "columns": [
+                {"items": [image.clone()]},
+                {"items": [{"type": "TextBlock", "text": "Deploy failed", "weight": "bolder"}]}
+            ]},
+            {"type": "ColumnSet", "columns": [{"items": [image]}, {"items": [{"type": "TextBlock", "text": "Alice"}]}]},
+            {"type": "ColumnSet", "columns": [{"items": []}, {"items": []}]}
+        ]));
+        assert_eq!(title.as_deref(), Some("Deploy failed"));
+        assert_eq!(text, "Alice");
+        assert!(actions.is_empty(), "avatars with no alt text are decoration");
+    }
+
+    #[test]
+    fn multi_line_columns_stack_instead_of_collapsing_into_one_line() {
+        let (_, text, _) = adaptive(json!([{"type": "ColumnSet", "columns": [
+            {"items": [{"type": "TextBlock", "text": "a1"}, {"type": "TextBlock", "text": "a2"}]},
+            {"items": [{"type": "TextBlock", "text": "b1"}]}
+        ]}]));
+        assert_eq!(text, "a1\na2\nb1");
+    }
+
+    #[test]
+    fn hostile_cards_are_bounded() {
+        let image = |i: usize| json!({"type": "Image", "url": format!("https://x.example/{i}.png"), "altText": format!("pic\n{}", "x".repeat(300))});
+        let rows: Vec<_> = (0..500)
+            .map(|r| json!({"type": "TableRow", "cells": (0..40).map(|c| cell(&format!("{r}-{c}-{}", "w".repeat(100)))).collect::<Vec<_>>()}))
+            .collect();
+        let (_, text, actions) = adaptive(json!([
+            {"type": "ImageSet", "images": (0..100).map(image).collect::<Vec<_>>()},
+            {"type": "Table", "rows": rows}
+        ]));
+        assert!(actions.len() <= MAX_LINKS && actions.iter().all(|a| a.title.chars().count() < 100 && !a.title.contains('\n')));
+        let lines: Vec<_> = text.lines().collect();
+        assert!(lines.len() <= MAX_LINES, "{}", lines.len());
+        for l in lines {
+            assert!(l.chars().count() <= MAX_LINE && l.ends_with('|'), "row cut mid-way: {l}");
+            assert!(hallway_model::markup::split_table_row(l).unwrap().len() <= MAX_TABLE_COLS);
+        }
     }
 
     #[test]
