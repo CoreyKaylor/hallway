@@ -2650,6 +2650,8 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
         return;
     }
     let fill = if m.selected { theme.selection } else { Color32::TRANSPARENT };
+    // The hover highlight is painted under the row once its rect is known (below).
+    let hover_bg = ui.painter().add(egui::Shape::Noop);
     let top = if m.continuation { 1 } else { 6 };
     // Never let wide message content inflate the row past the visible timeline width, so text,
     // tables, reactions and hover actions always stay inside the readable area.
@@ -2789,6 +2791,16 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
             });
         })
         .response;
+    // The bar and its menu are layers of their own over the row, so the pointer on either counts
+    // as on the row: the highlight stays while it moves onto them.
+    let bar = ui.scope_id().with(("message-actions", m.id.as_str()));
+    let on_bar = ui.ctx().pointer_hover_pos().is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.id == bar));
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), more_popup_id(bar));
+    let hovered = on_bar || menu_open || ui.rect_contains_pointer(r.rect);
+    if !m.selected && hovered {
+        // Halfway to `chip`, so chips, cards and code spans on the row keep their contrast.
+        ui.painter().set(hover_bg, egui::Shape::rect_filled(r.rect, 4, theme.surface.lerp_to_gamma(theme.chip, 0.5)));
+    }
     if m.mentions_me {
         // Subtle left gutter matching the terminal app (`▎`) instead of washing the whole row in
         // `mention_bg`, so inline `@Name` pills stay distinct against the normal surface.
@@ -2811,12 +2823,9 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
         act(actions, "timeline.select", json!({"message": m.id}));
     }
     // Its buttons, at its top right, while the pointer is over it or it is selected.
-    // The bar is a layer of its own over the row, so the pointer on it counts as on the row.
     let visible_right = r.rect.right().min(ui.clip_rect().right());
     let corner = egui::pos2(visible_right - 8.0, r.rect.top() + 2.0);
-    let bar = ui.scope_id().with(("message-actions", m.id.as_str()));
-    let on_bar = ui.ctx().pointer_hover_pos().is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.id == bar));
-    if !m.actions.is_empty() && (m.selected || on_bar || ui.rect_contains_pointer(r.rect)) && ui.clip_rect().contains(corner) {
+    if !m.actions.is_empty() && (m.selected || hovered) && ui.clip_rect().contains(corner) {
         action_bar(ui, m, bar, corner, theme, actions);
     }
 }
@@ -2824,6 +2833,7 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
 /// A message's buttons (add a reaction, reply, edit, mark unread, delete), floating over its top
 /// right corner as on other chat apps; each says its key on hover.
 fn action_bar(ui: &mut Ui, m: &MessageRow, id: egui::Id, corner: egui::Pos2, theme: &Theme, actions: &mut Actions) {
+    let more_id = more_popup_id(id);
     egui::Area::new(id)
         .pivot(egui::Align2::RIGHT_TOP)
         .fixed_pos(corner)
@@ -2838,19 +2848,104 @@ fn action_bar(ui: &mut Ui, m: &MessageRow, id: egui::Id, corner: egui::Pos2, the
                 .inner_margin(Margin::symmetric(4, 2))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for a in &m.actions {
-                            let b = egui::Button::new(RichText::new(&a.label).size(SMALL).color(theme.text)).frame(false);
-                            let mut r = ui.add(b);
-                            if let Some(k) = &a.key {
-                                r = r.on_hover_text(format!("{}  ({k})", a.label));
-                            }
+                        // Quiet until the pointer is over a button, which then gets a soft rounded fill.
+                        let w = &mut ui.visuals_mut().widgets;
+                        for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+                            state.bg_stroke = Stroke::NONE;
+                            state.corner_radius = 5.into();
+                        }
+                        w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        w.hovered.weak_bg_fill = theme.chip;
+                        w.active.weak_bg_fill = theme.selection;
+                        // Add reaction and reply are icons, as in Slack; the rest wait under "⋯".
+                        let quick: Vec<_> = m.actions.iter().filter_map(|a| icon_for(&a.command).map(|icon| (a, icon))).collect();
+                        let more: Vec<_> = m.actions.iter().filter(|a| icon_for(&a.command).is_none()).collect();
+                        for (a, icon) in quick {
+                            let b = egui::Button::new("").frame(true).min_size(egui::vec2(26.0, 22.0));
+                            let mut r = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            paint_action_icon(ui.painter(), r.rect.center(), icon, theme.text);
+                            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a.label));
+                            r = match &a.key {
+                                Some(k) => r.on_hover_text(format!("{}  ({k})", a.label)),
+                                None => r.on_hover_text(&a.label),
+                            };
                             if r.clicked() {
                                 act(actions, &a.command, a.params.clone());
                             }
                         }
+                        if !more.is_empty() {
+                            let b = egui::Button::new("").frame(true).min_size(egui::vec2(26.0, 22.0));
+                            let r = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("More actions");
+                            paint_action_icon(ui.painter(), r.rect.center(), "more", theme.text);
+                            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "More actions"));
+                            egui::Popup::menu(&r).id(more_id).show(|ui| {
+                                ui.set_min_width(190.0);
+                                for a in more {
+                                    // Its label alone names the button; its key waits at the right, muted.
+                                    let mut b = egui::Button::new(RichText::new(&a.label).size(SMALL).color(theme.text)).frame(false);
+                                    if let Some(k) = a.key.as_deref().filter(|k| !k.eq_ignore_ascii_case(&a.label)) {
+                                        b = b.shortcut_text(RichText::new(k).size(SMALL).color(theme.muted));
+                                    }
+                                    let r = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a.label));
+                                    if r.clicked() {
+                                        act(actions, &a.command, a.params.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                     });
                 });
         });
+}
+
+/// The icon of a command that is one of the two always-visible buttons.
+fn icon_for(command: &str) -> Option<&'static str> {
+    match command {
+        "react.pick" => Some("react"),
+        "thread.open" => Some("reply"),
+        _ => None,
+    }
+}
+
+/// An action button's icon, painted in one colour as the status icons are, so it follows the
+/// theme (no font carries these glyphs in a single colour).
+fn paint_action_icon(p: &egui::Painter, c: egui::Pos2, kind: &str, color: Color32) {
+    let s = Stroke::new(1.3, color);
+    match kind {
+        // A smiling face.
+        "react" => {
+            p.circle_stroke(c, 7.0, s);
+            for dx in [-2.6, 2.6] {
+                p.circle_filled(c + egui::vec2(dx, -1.9), 1.0, color);
+            }
+            let smile: Vec<_> = (0..=8)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (0.2 + 0.6 * i as f32 / 8.0);
+                    c + egui::vec2(4.2 * a.cos(), 4.2 * a.sin() - 0.4)
+                })
+                .collect();
+            p.add(egui::Shape::line(smile, s));
+        }
+        // A speech bubble with a tail at its bottom left.
+        "reply" => {
+            let bubble = egui::Rect::from_center_size(c - egui::vec2(0.0, 1.0), egui::vec2(14.0, 10.0));
+            p.rect_stroke(bubble, 3.0, s, egui::StrokeKind::Middle);
+            p.add(egui::Shape::line(vec![c + egui::vec2(-4.0, 4.0), c + egui::vec2(-4.5, 7.0), c + egui::vec2(-1.0, 4.0)], s));
+        }
+        // Three dots.
+        _ => {
+            for dx in [-5.0, 0.0, 5.0] {
+                p.circle_filled(c + egui::vec2(dx, 0.0), 1.6, color);
+            }
+        }
+    }
+}
+
+/// The popup of a message's "⋯" button.
+fn more_popup_id(bar: egui::Id) -> egui::Id {
+    bar.with("more")
 }
 
 fn composer(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &Theme, actions: &mut Actions) {

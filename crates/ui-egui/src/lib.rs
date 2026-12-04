@@ -172,7 +172,12 @@ impl ChatApp {
         }
         let egui_typing = matches!(self.host.session.focus(), Focus::Settings | Focus::SignIn) && ctx.egui_wants_keyboard_input();
         let events = ctx.input(|i| i.events.clone());
+        // An open menu takes the keys (Esc closes it, arrows move in it): the keymap waits.
+        let menu_open = egui::Popup::is_any_open(ctx);
         for e in events {
+            if menu_open && matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)) {
+                continue;
+            }
             if egui_typing {
                 // Let native egui TextEdit widgets inside Settings handle typing, paste, and selection.
                 if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = e
