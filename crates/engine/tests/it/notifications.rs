@@ -145,3 +145,33 @@ fn a_burst_becomes_one_notification_and_previews_can_be_hidden() {
     assert!(second[0].count > first[0].count && second[0].conversation == first[0].conversation, "the second replaces the first");
     assert!(!second[0].body.contains("secret"), "no words with previews off: {:?}", second[0].body);
 }
+
+#[test]
+fn view_tracks_dot_only_unreads_separately_from_numbered_badge() {
+    let mut h = Harness::new("busy-org");
+    // Start completely read so badge and has_unread both clear.
+    h.run("chat.markAllRead", json!({}));
+    let clean = h.view();
+    assert_eq!(clean.badge, 0);
+    assert!(!clean.has_unread);
+
+    // An unread channel message without a mention flips has_unread on while keeping badge at 0.
+    let (chan, who) = place(&h, channel);
+    look_elsewhere(&mut h, &chan);
+    let _ = arrive(&mut h, "u1", &chan, &who, "status update", false);
+    let dot = h.view();
+    assert_eq!(dot.badge, 0, "channel message without mention does not raise numbered badge");
+    assert!(dot.has_unread, "channel unread turns on subtle dot indicator");
+
+    // A mention raises the numbered badge count.
+    let _ = arrive(&mut h, "u2", &chan, &who, "@me take a look", true);
+    let numbered = h.view();
+    assert_eq!(numbered.badge, 1, "mention raises numbered badge");
+    assert!(numbered.has_unread);
+
+    // Marking everything read clears both indicators.
+    h.run("chat.markAllRead", json!({}));
+    let cleared = h.view();
+    assert_eq!(cleared.badge, 0);
+    assert!(!cleared.has_unread);
+}

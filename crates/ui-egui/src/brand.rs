@@ -3,14 +3,27 @@
 //! Rendered directly from the same geometric primitives and gradients so desktop window/Dock icons
 //! and the sidebar brand mark share one sharp source without extra image-decoding dependencies.
 
+use std::f32::consts::{FRAC_PI_2, PI};
+
 use egui::{ColorImage, IconData, Id, Image, Role, Sense, TextureHandle, TextureOptions, Ui, WidgetInfo, vec2};
+use hallway_notify::IconBadge;
 
 const BRAND_TEXTURE_KEY: &str = "hallway-brand-icon-tex";
+const BADGE_RING_RGB: [f32; 3] = [16.0, 21.0, 24.0];
+const BADGE_TOP_RGB: [f32; 3] = [232.0, 58.0, 48.0];
+const BADGE_BOT_RGB: [f32; 3] = [196.0, 34.0, 28.0];
+const BADGE_TEXT_RGB: [f32; 3] = [255.0, 255.0, 255.0];
 
 /// Hallway's 256×256 RGBA desktop application icon for [`egui::ViewportBuilder::with_icon`].
 pub fn app_icon() -> IconData {
+    app_icon_with_badge(IconBadge::None)
+}
+
+/// Hallway's 256×256 RGBA desktop application icon with an unread badge overlay (`None` for the
+/// plain icon, `Dot` for non-mention unreads, or `Count(n)` rendered as `1`..`99` / `99+`).
+pub fn app_icon_with_badge(badge: IconBadge) -> IconData {
     let size = 256;
-    IconData { rgba: render_rgba(size), width: size, height: size }
+    IconData { rgba: render_rgba(size, badge), width: size, height: size }
 }
 
 /// Draw Hallway's app icon at `size × size` points (cached once per `egui::Context` at 64×64 for
@@ -21,7 +34,7 @@ pub(crate) fn paint_brand_icon(ui: &mut Ui, size: f32) {
         t
     } else {
         let px = 64;
-        let image = ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &render_rgba(px));
+        let image = ColorImage::from_rgba_unmultiplied([px as usize, px as usize], &render_rgba(px, IconBadge::None));
         let handle = ui.ctx().load_texture("hallway-brand-icon", image, TextureOptions::LINEAR);
         ui.ctx().data_mut(|d| d.insert_temp(key, handle.clone()));
         handle
@@ -30,13 +43,81 @@ pub(crate) fn paint_brand_icon(ui: &mut Ui, size: f32) {
     r.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Hallway icon"));
 }
 
-/// Render `docs/assets/logo.svg` into an `size × size` straight-RGBA pixel buffer.
-pub(crate) fn render_rgba(size: u32) -> Vec<u8> {
+/// Precomputed layout for a notification badge overlay in the 256×256 icon coordinate space.
+struct BadgeLayout {
+    cx: f32,
+    cy: f32,
+    hx: f32,
+    hy: f32,
+    ring_pad: f32,
+    glyphs: [Option<(char, f32)>; 3],
+    glyph_scale: f32,
+    stroke_r: f32,
+}
+
+impl BadgeLayout {
+    fn from_badge(badge: IconBadge) -> Option<Self> {
+        match badge {
+            IconBadge::None => None,
+            IconBadge::Dot => {
+                Some(Self { cx: 204.0, cy: 52.0, hx: 28.0, hy: 28.0, ring_pad: 9.0, glyphs: [None; 3], glyph_scale: 1.0, stroke_r: 0.0 })
+            }
+            IconBadge::Count(_) => {
+                let label = badge.count_label()?;
+                let mut chars = label.chars();
+                let hy = 50.0;
+                let cy = 58.0;
+                let ring_pad = 7.0;
+                match (chars.next(), chars.next(), chars.next()) {
+                    (Some(c0), None, None) => {
+                        let hx = 50.0;
+                        let cx = 248.0 - hx;
+                        Some(Self { cx, cy, hx, hy, ring_pad, glyphs: [Some((c0, cx)), None, None], glyph_scale: 1.0, stroke_r: 5.2 })
+                    }
+                    (Some(c0), Some(c1), None) => {
+                        let hx = 65.0;
+                        let cx = 248.0 - hx;
+                        Some(Self {
+                            cx,
+                            cy,
+                            hx,
+                            hy,
+                            ring_pad,
+                            glyphs: [Some((c0, cx - 19.5)), Some((c1, cx + 19.5)), None],
+                            glyph_scale: 0.90,
+                            stroke_r: 4.8,
+                        })
+                    }
+                    (Some(c0), Some(c1), Some(c2)) => {
+                        let hx = 78.0;
+                        let cx = 248.0 - hx;
+                        Some(Self {
+                            cx,
+                            cy,
+                            hx,
+                            hy,
+                            ring_pad,
+                            glyphs: [Some((c0, cx - 33.5)), Some((c1, cx + 0.5)), Some((c2, cx + 34.0))],
+                            glyph_scale: 0.80,
+                            stroke_r: 4.4,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+/// Render `docs/assets/logo.svg` into an `size × size` straight-RGBA pixel buffer, optionally with
+/// a top-right unread badge overlay.
+pub(crate) fn render_rgba(size: u32, badge: IconBadge) -> Vec<u8> {
     let n = size as usize;
     let mut out = vec![0u8; n * n * 4];
     let scale = 256.0 / (size as f32);
     // Slight supersample margin keeps arch strokes smooth at small sidebar sizes.
     let aa = scale.max(1.0);
+    let overlay = BadgeLayout::from_badge(badge);
 
     for iy in 0..n {
         let py = (iy as f32 + 0.5) * scale;
@@ -76,6 +157,11 @@ pub(crate) fn render_rgba(size: u32) -> Vec<u8> {
             let sd_floor = (px - px.clamp(46.0, 210.0)).hypot(py - 199.0) - 2.0;
             over(&mut acc, [49.0, 73.0, 80.0], cov(sd_floor, aa));
 
+            // 6. Optional top-right unread badge (dot or count pill).
+            if let Some(b) = &overlay {
+                overlay_badge(&mut acc, px, py, aa, b);
+            }
+
             let idx = (iy * n + ix) * 4;
             if acc[3] > 1e-4 {
                 out[idx] = (acc[0] / acc[3]).round().clamp(0.0, 255.0) as u8;
@@ -86,6 +172,82 @@ pub(crate) fn render_rgba(size: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+fn overlay_badge(acc: &mut [f32; 4], px: f32, py: f32, aa: f32, b: &BadgeLayout) {
+    let dx = px - b.cx;
+    let dy = py - b.cy;
+    if dx.abs() > b.hx + b.ring_pad + aa || dy.abs() > b.hy + b.ring_pad + aa {
+        return;
+    }
+    let sd_ring = sd_round_rect(dx, dy, b.hx + b.ring_pad, b.hy + b.ring_pad, b.hy + b.ring_pad);
+    over(acc, BADGE_RING_RGB, cov(sd_ring, aa));
+
+    let sd_fill = sd_round_rect(dx, dy, b.hx, b.hy, b.hy);
+    let t = ((py - (b.cy - b.hy)) / (2.0 * b.hy)).clamp(0.0, 1.0);
+    over(acc, lerp_rgb(BADGE_TOP_RGB, BADGE_BOT_RGB, t), cov(sd_fill, aa));
+
+    if b.stroke_r > 0.0 {
+        let mut d_glyph = f32::INFINITY;
+        for (ch, gx) in b.glyphs.into_iter().flatten() {
+            let lx = (px - gx) / b.glyph_scale;
+            let ly = (py - b.cy) / b.glyph_scale;
+            let d = glyph_dist(ch, lx, ly) * b.glyph_scale;
+            d_glyph = d_glyph.min(d);
+        }
+        over(acc, BADGE_TEXT_RGB, cov(d_glyph - b.stroke_r, aa));
+    }
+}
+
+/// Unsigned distance to the centerline of a geometric sans-serif badge glyph (`0`..=`9`, `+`) in
+/// local coordinates roughly `[-14, 14] × [-24, 24]`.
+fn glyph_dist(ch: char, x: f32, y: f32) -> f32 {
+    let p = [x, y];
+    match ch {
+        '0' => sd_round_rect(x, y, 13.0, 23.5, 12.5).abs(),
+        '1' => {
+            sd_segment(p, [1.0, -23.5], [1.0, 23.5]).min(sd_segment(p, [1.0, -23.5], [-9.5, -14.5])).min(sd_segment(p, [-9.5, 23.5], [11.5, 23.5]))
+        }
+        '2' => {
+            sd_arc(p, [0.0, -11.0], 12.5, -PI, 0.25).min(sd_segment(p, [12.11, -7.91], [-12.5, 23.5])).min(sd_segment(p, [-12.5, 23.5], [13.0, 23.5]))
+        }
+        '3' => sd_arc(p, [-1.0, -11.75], 11.75, -2.55, FRAC_PI_2).min(sd_arc(p, [-1.0, 11.75], 11.75, -FRAC_PI_2, 2.55)),
+        '4' => sd_segment(p, [6.5, -23.5], [-13.5, 7.0]).min(sd_segment(p, [-13.5, 7.0], [13.5, 7.0])).min(sd_segment(p, [6.5, -23.5], [6.5, 23.5])),
+        '5' => sd_segment(p, [11.5, -23.5], [-9.5, -23.5])
+            .min(sd_segment(p, [-9.5, -23.5], [-10.5, -3.5]))
+            .min(sd_segment(p, [-10.5, -3.5], [-1.0, -3.5]))
+            .min(sd_arc(p, [-1.0, 10.0], 13.5, -FRAC_PI_2, 2.50)),
+        '6' => (x.hypot(y - 10.0) - 13.5).abs().min(sd_segment(p, [-12.5, 4.5], [-2.0, -16.5])).min(sd_segment(p, [-2.0, -16.5], [5.5, -23.5])),
+        '7' => sd_segment(p, [-12.5, -23.5], [12.5, -23.5]).min(sd_segment(p, [12.5, -23.5], [-5.0, 23.5])),
+        '8' => (x.hypot(y + 12.0) - 11.5).abs().min((x.hypot(y - 11.0) - 12.5).abs()),
+        '9' => glyph_dist('6', -x, -y),
+        '+' => sd_segment(p, [-10.5, 0.0], [10.5, 0.0]).min(sd_segment(p, [0.0, -10.5], [0.0, 10.5])),
+        _ => f32::INFINITY,
+    }
+}
+
+/// Unsigned distance from `p` to the line segment `a..=b`.
+fn sd_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let pax = p[0] - a[0];
+    let pay = p[1] - a[1];
+    let bax = b[0] - a[0];
+    let bay = b[1] - a[1];
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 { ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0) } else { 0.0 };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+/// Unsigned distance from `p` to a circular arc around `c` with radius `r` spanning `[a0, a1]`.
+fn sd_arc(p: [f32; 2], c: [f32; 2], r: f32, a0: f32, a1: f32) -> f32 {
+    let mid = 0.5 * (a0 + a1);
+    let half_span = 0.5 * (a1 - a0).abs();
+    let dx = p[0] - c[0];
+    let dy = p[1] - c[1];
+    let (ms, mc) = mid.sin_cos();
+    let rx = dx * mc + dy * ms;
+    let ry = (-dx * ms + dy * mc).abs();
+    let (ss, sc) = half_span.sin_cos();
+    if ry * sc > rx * ss { (rx - r * sc).hypot(ry - r * ss) } else { (rx.hypot(ry) - r).abs() }
 }
 
 fn sd_round_rect(dx: f32, dy: f32, hx: f32, hy: f32, r: f32) -> f32 {
@@ -133,7 +295,29 @@ fn over(dst: &mut [f32; 4], rgb: [f32; 3], alpha: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::app_icon;
+    use hallway_notify::IconBadge;
+
+    use super::{app_icon, app_icon_with_badge};
+
+    fn badge_pixel_stats(rgba: &[u8]) -> (usize, usize, u32) {
+        let mut red = 0usize;
+        let mut white = 0usize;
+        let mut min_red_x = 256u32;
+        for y in 0..120u32 {
+            for x in 60..256u32 {
+                let i = ((y * 256 + x) * 4) as usize;
+                let (r, g, b, a) = (rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]);
+                if a > 200 && r > 170 && g < 90 && b < 90 {
+                    red += 1;
+                    min_red_x = min_red_x.min(x);
+                }
+                if a > 200 && r > 230 && g > 230 && b > 230 {
+                    white += 1;
+                }
+            }
+        }
+        (red, white, min_red_x)
+    }
 
     #[test]
     fn app_icon_has_expected_dimensions_transparent_corners_and_warm_portal_center() {
@@ -147,5 +331,46 @@ mod tests {
         let center = (160 * 256 + 128) * 4;
         assert_eq!(icon.rgba[center + 3], 255);
         assert!(icon.rgba[center] > icon.rgba[center + 2], "inner portal is warm amber (R > B)");
+    }
+
+    #[test]
+    fn badged_app_icons_render_dot_and_growing_numbered_pills() {
+        let plain = app_icon();
+        assert_eq!(app_icon_with_badge(IconBadge::None).rgba, plain.rgba);
+        assert_eq!(app_icon_with_badge(IconBadge::Count(0)).rgba, plain.rgba);
+
+        let (plain_red, plain_white, _) = badge_pixel_stats(&plain.rgba);
+        assert_eq!(plain_red, 0, "plain icon has no red badge pixels");
+        assert_eq!(plain_white, 0, "plain icon has no white numeral pixels");
+
+        let dot = app_icon_with_badge(IconBadge::Dot);
+        let (dot_red, dot_white, _) = badge_pixel_stats(&dot.rgba);
+        assert!(dot_red > 500, "dot badge paints a visible red circle: {dot_red}");
+        assert_eq!(dot_white, 0, "dot badge paints no numeral text");
+
+        let one = app_icon_with_badge(IconBadge::Count(3));
+        let (one_red, one_white, one_min_x) = badge_pixel_stats(&one.rgba);
+        assert!(one_red > dot_red, "numbered badge is larger than subtle unread dot");
+        assert!(one_white > 100, "single-digit badge paints crisp white glyph pixels: {one_white}");
+
+        let two = app_icon_with_badge(IconBadge::Count(42));
+        let (two_red, two_white, two_min_x) = badge_pixel_stats(&two.rgba);
+        assert!(two_min_x < one_min_x, "two-digit pill extends wider left than single digit");
+        assert!(two_red > one_red && two_white > one_white);
+
+        let overflow = app_icon_with_badge(IconBadge::Count(120));
+        let (_, over_white, over_min_x) = badge_pixel_stats(&overflow.rgba);
+        assert!(over_min_x < two_min_x, "99+ pill extends wider left than two digits");
+        assert!(over_white > two_white);
+
+        // Every numeral glyph 0..=9 renders visible white strokes.
+        for n in 1..=10 {
+            let icon = app_icon_with_badge(IconBadge::Count(n));
+            let (_, white, _) = badge_pixel_stats(&icon.rgba);
+            assert!(white > 100, "badge count {n} draws visible white numeral pixels: {white}");
+        }
+        // Center warm doorway stays unobstructed even under the widest 99+ pill.
+        let center = (160 * 256 + 128) * 4;
+        assert_eq!(&overflow.rgba[center..center + 4], &plain.rgba[center..center + 4]);
     }
 }

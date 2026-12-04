@@ -25,8 +25,9 @@ use hallway_automation::{Host, dispatch};
 use hallway_engine::Focus;
 use serde_json::{Value, json};
 
-pub use brand::app_icon;
+pub use brand::{app_icon, app_icon_with_badge};
 pub use draw::{Actions, draw};
+pub use hallway_notify::IconBadge;
 pub use keys::key_of;
 pub use theme::{Theme, contrast};
 
@@ -58,9 +59,10 @@ pub struct ChatApp {
     notifier: Option<Box<dyn hallway_notify::Notifier>>,
     /// Whether the last notification showed, so a change is said once.
     delivered: Option<bool>,
-    /// The window's own title, and the badge last put in front of it.
+    /// The window's own title, the count last put in front of it, and the icon badge last applied.
     pub title: String,
     badge: Option<usize>,
+    icon_badge: Option<IconBadge>,
     /// Optional native OS file picker invoked by the composer's Attach button (desktop binary only).
     #[cfg(not(target_arch = "wasm32"))]
     file_picker: Option<Box<dyn FnMut() -> Vec<std::path::PathBuf>>>,
@@ -89,6 +91,9 @@ impl ChatApp {
             delivered: None,
             title: "Hallway".into(),
             badge: None,
+            // The initial window icon is built unbadged (`app_icon()`), so avoid re-rendering on
+            // frame 1 when there is nothing unread.
+            icon_badge: Some(IconBadge::None),
             #[cfg(not(target_arch = "wasm32"))]
             file_picker: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -101,6 +106,7 @@ impl ChatApp {
     pub fn reset_account_cache(&mut self) {
         self.textures.clear();
         self.badge = None;
+        self.icon_badge = None;
     }
 
     /// Install a native file picker for the composer's Attach button (used by the desktop binary).
@@ -264,17 +270,32 @@ impl ChatApp {
                 }
             }
         }
-        let badge = self.host.session.view().badge;
+        let view = self.host.session.view();
+        let badge = view.badge;
         if self.badge != Some(badge) {
             self.badge = Some(badge);
             let title = if badge > 0 { format!("({badge}) {}", self.title) } else { self.title.clone() };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+        let icon_badge = IconBadge::from_counts(badge, view.has_unread);
+        if self.icon_badge != Some(icon_badge) {
+            self.icon_badge = Some(icon_badge);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let icon = std::sync::Arc::new(brand::app_icon_with_badge(icon_badge));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon)));
+            }
         }
     }
 
     /// The window title with the unread badge, as `deliver` last set it.
     pub fn badge(&self) -> usize {
         self.badge.unwrap_or(0)
+    }
+
+    /// The desktop app icon badge state (`None`, `Dot`, or `Count(n)`), as `deliver` last set it.
+    pub fn icon_badge(&self) -> IconBadge {
+        self.icon_badge.unwrap_or_default()
     }
 
     /// Upload the pictures the view says are ready and the GPU doesn't have yet, and leave the

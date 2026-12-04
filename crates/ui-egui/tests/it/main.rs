@@ -1179,3 +1179,40 @@ fn desktop_slash_call_invokes_native_url_opener() {
     assert_eq!(urls.len(), 1, "desktop URL opener receives the Teams call URL: {urls:?}");
     assert!(urls[0].contains("teams.microsoft.com/l/call/0/0?users="), "{}", urls[0]);
 }
+
+#[test]
+fn desktop_app_icon_badge_reflects_unreads_and_notifications() {
+    let mut h = harness("busy-org", (1260.0, 800.0));
+    // busy-org starts with unread DMs/mentions, so the desktop icon shows a numbered count.
+    let initial = h.state().icon_badge();
+    let initial_view = h.state().host.session.view();
+    assert_eq!(initial, hallway_ui_egui::IconBadge::Count(initial_view.badge));
+    assert!(initial_view.badge > 0);
+
+    // Clearing all unreads resets both the title badge and the icon badge to None.
+    h.state_mut().host.execute("chat.markAllRead", &serde_json::json!({})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().badge(), 0);
+    assert_eq!(h.state().icon_badge(), hallway_ui_egui::IconBadge::None);
+
+    // Marking a non-muted channel's newest message unread (with no mention) switches the icon badge to Dot.
+    let scenario = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let (chan_id, msg_id) = scenario
+        .conversations
+        .iter()
+        .filter(|c| matches!(c.kind, hallway_model::ConversationKind::Channel { .. }) && !c.muted)
+        .find_map(|c| {
+            let newest = scenario.messages.iter().filter(|m| m.conversation == c.id && m.reply_to.is_none() && !m.deleted).max_by_key(|m| m.sent)?;
+            (newest.author != scenario.me && !newest.mentions.contains(&scenario.me)).then(|| (c.id.clone(), newest.id.clone()))
+        })
+        .expect("a non-muted channel whose newest message is a non-mention from someone else");
+    let other_id = scenario.conversations.iter().find(|c| c.id != chan_id).expect("another conversation").id.clone();
+    // Open the channel to ensure it is loaded & in the sidebar, then switch away before marking unread.
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": chan_id})).unwrap();
+    h.run_steps(2);
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": other_id})).unwrap();
+    h.state_mut().host.execute("chat.markUnread", &serde_json::json!({"conversation": chan_id, "message": msg_id})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().badge(), 0, "non-mention channel unread does not add a number to the title");
+    assert_eq!(h.state().icon_badge(), hallway_ui_egui::IconBadge::Dot, "non-mention channel unread shows subtle dot on app icon");
+}

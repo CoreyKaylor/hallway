@@ -21,6 +21,42 @@ pub mod browser;
 pub mod desktop;
 pub mod terminal;
 
+/// Unread state shown on the desktop app icon (window icon, Linux launcher badge, macOS Dock badge).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IconBadge {
+    /// No unread activity: plain app icon.
+    #[default]
+    None,
+    /// Unread messages in non-muted channels or group chats, with no direct messages or @mentions.
+    Dot,
+    /// Unread direct messages and/or @mentions: shows this count (capped visually at `99+`).
+    Count(usize),
+}
+
+impl IconBadge {
+    /// Build an [`IconBadge`] from the engine's `badge` count (DMs + @mentions) and `has_unread` flag.
+    #[must_use]
+    pub fn from_counts(badge: usize, has_unread: bool) -> Self {
+        if badge > 0 {
+            Self::Count(badge)
+        } else if has_unread {
+            Self::Dot
+        } else {
+            Self::None
+        }
+    }
+
+    /// Short text label for badges that carry a count (`"1"`..`"99"`, `"99+"`), or `None` for dot/none.
+    #[must_use]
+    pub fn count_label(self) -> Option<String> {
+        match self {
+            Self::Count(n) if n > 99 => Some("99+".to_string()),
+            Self::Count(n) if n > 0 => Some(n.to_string()),
+            _ => None,
+        }
+    }
+}
+
 /// One notification. A later one with the same `key` (the conversation) replaces it where the
 /// platform can.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,4 +127,24 @@ pub fn native() -> Result<Box<dyn Notifier>, String> {
 /// could end the sequence or start another) become spaces.
 pub fn printable(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IconBadge;
+
+    #[test]
+    fn icon_badge_distinguishes_counts_dots_and_overflow() {
+        assert_eq!(IconBadge::from_counts(0, false), IconBadge::None);
+        assert_eq!(IconBadge::from_counts(0, true), IconBadge::Dot);
+        assert_eq!(IconBadge::from_counts(3, true), IconBadge::Count(3));
+        assert_eq!(IconBadge::from_counts(3, false), IconBadge::Count(3));
+
+        assert_eq!(IconBadge::None.count_label(), None);
+        assert_eq!(IconBadge::Dot.count_label(), None);
+        assert_eq!(IconBadge::Count(0).count_label(), None);
+        assert_eq!(IconBadge::Count(1).count_label().as_deref(), Some("1"));
+        assert_eq!(IconBadge::Count(99).count_label().as_deref(), Some("99"));
+        assert_eq!(IconBadge::Count(100).count_label().as_deref(), Some("99+"));
+    }
 }

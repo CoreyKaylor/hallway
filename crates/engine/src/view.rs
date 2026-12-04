@@ -119,8 +119,12 @@ pub struct View {
     /// What notifies, how this front-end shows it, and what it showed lately.
     pub notifications: NotificationsView,
     /// What waits for the person: unread one-to-one messages and mentions elsewhere (the
-    /// window title shows it).
+    /// window title and desktop app icon show it).
     pub badge: usize,
+    /// Whether any non-muted sidebar conversation has unread messages (the desktop app icon
+    /// shows a subtle dot when this is true and `badge` is 0).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_unread: bool,
     /// Multi-account & authentication state (used by the Sign-In screen, sidebar, and Settings).
     pub account: crate::account::AccountView,
     /// The open Settings modal (`settings.open`; Esc closes it).
@@ -3131,6 +3135,7 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
         can_set_status: data.has(Capability::SetStatus),
         focus: state.ui.focus,
         badge: badge(state),
+        has_unread: has_unread(state),
         confirm: state.ui.confirm_delete.as_ref().map(|(conv, id)| ConfirmView {
             question: "Delete this message? Enter deletes it, Esc keeps it.".into(),
             detail: data.message(conv, id).map(|m| crate::markup::plain(&m.body).chars().take(QUOTE_CHARS).collect()).unwrap_or_default(),
@@ -3517,6 +3522,12 @@ fn badge(state: &State) -> usize {
             if matches!(c.kind, ConversationKind::Direct) { unread } else { mentions }
         })
         .sum()
+}
+
+/// Whether any non-muted sidebar conversation has unread messages (excluding quiet meeting chats
+/// that don't mention the person).
+fn has_unread(state: &State) -> bool {
+    sidebar_order(state).iter().filter_map(|id| state.data.conversation(id)).any(|c| state.wants_attention(c))
 }
 
 pub(crate) fn messages_of(state: &State, now: DateTime<Utc>, conversation: &str, limit: usize) -> Option<Vec<MessageRow>> {

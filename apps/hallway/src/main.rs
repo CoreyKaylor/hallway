@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::Parser;
+use hallway_notify::IconBadge;
 use hallway_settings::manager::{AccountManager, LaunchOptions};
 use hallway_ui_egui::{ChatApp, answer, screenshot_reply};
 
@@ -44,10 +45,58 @@ struct Args {
     control_token: Option<String>,
 }
 
+/// Platform-native dock/launcher badge updater supplementing the dynamic RGBA window icon:
+/// - Linux: `com.canonical.Unity.LauncherEntry` D-Bus signal for `application://hallway.desktop`.
+/// - macOS: `NSApplication.dockTile.badgeLabel` (`"1"`..`"99"` / `"99+"`, `"•"`, or cleared).
+/// - Windows/other: handled directly by `egui::ViewportCommand::Icon`.
+struct PlatformBadge {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    launcher: Option<hallway_notify::desktop::LauncherBadge>,
+}
+
+impl PlatformBadge {
+    fn new() -> Self {
+        Self {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            launcher: hallway_notify::desktop::LauncherBadge::connect().ok(),
+        }
+    }
+
+    fn set(&mut self, badge: IconBadge) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if let Some(launcher) = self.launcher.as_mut() {
+            launcher.set(badge);
+        }
+        #[cfg(target_os = "macos")]
+        set_macos_dock_badge(badge);
+        #[cfg(not(any(unix, target_os = "macos")))]
+        let _ = badge;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_badge(badge: IconBadge) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let label = match badge {
+        IconBadge::None => None,
+        IconBadge::Dot => Some(NSString::from_str("•")),
+        IconBadge::Count(_) => badge.count_label().map(|s| NSString::from_str(&s)),
+    };
+    NSApplication::sharedApplication(mtm).dockTile().setBadgeLabel(label.as_deref());
+}
+
 struct Desktop {
     app: ChatApp,
     server: Option<hallway_control::Server>,
     manager: AccountManager,
+    platform_badge: PlatformBadge,
+    last_icon_badge: Option<IconBadge>,
 }
 
 impl eframe::App for Desktop {
@@ -79,6 +128,11 @@ impl eframe::App for Desktop {
         if self.manager.tick(&mut self.app.host) {
             self.app.reset_account_cache();
         }
+        let icon_badge = self.app.icon_badge();
+        if self.last_icon_badge != Some(icon_badge) {
+            self.last_icon_badge = Some(icon_badge);
+            self.platform_badge.set(icon_badge);
+        }
         if self.app.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -92,6 +146,7 @@ impl eframe::App for Desktop {
     }
 
     fn on_exit(&mut self) {
+        self.platform_badge.set(IconBadge::None);
         self.manager.shutdown(&mut self.app.host);
     }
 }
@@ -189,6 +244,7 @@ fn run(args: Args) -> Result<(), String> {
     // The desktop's notifications, or why there are none (macOS and Windows need the installed app).
     app.set_notifier(hallway_notify::native());
     let viewport = egui::ViewportBuilder::default()
+        .with_app_id("hallway")
         .with_title("Hallway")
         .with_icon(hallway_ui_egui::app_icon())
         .with_inner_size([1280.0, 800.0])
@@ -203,7 +259,7 @@ fn run(args: Args) -> Result<(), String> {
             // Before the first frame, so the installed fonts start indexing at once.
             hallway_ui_egui::fonts::install(&cc.egui_ctx, hallway_ui_egui::fonts::Installed::Background);
             let _ = window.set(cc.egui_ctx.clone());
-            Ok(Box::new(Desktop { app, server, manager }))
+            Ok(Box::new(Desktop { app, server, manager, platform_badge: PlatformBadge::new(), last_icon_badge: None }))
         }),
     )
     .map_err(|e| e.to_string())

@@ -32,7 +32,21 @@ pictures as "[image]" and files as "📎 name".
 
 The window title (the page's title in the browser, the terminal's title in the terminal app)
 starts with what waits for you: unread one-to-one messages plus mentions elsewhere, "(3)
-hallway". `view.badge` has the number.
+Hallway". `view.badge` has the number and `view.hasUnread` says whether any non-muted sidebar
+conversation has unread messages.
+
+On the desktop app, the application icon reflects both:
+
+- a red numbered badge (`1`–`99`, `99+`) when `view.badge > 0` (unread one-to-one messages and
+  @mentions);
+- a subtle unread dot when `view.badge == 0` and `view.hasUnread` is true (unread messages in
+  non-muted channels or group chats);
+- the plain Hallway icon when everything is read.
+
+This updates the dynamic window icon (`ViewportCommand::Icon` on Windows and X11), emits
+`com.canonical.Unity.LauncherEntry` D-Bus updates for `application://hallway.desktop` on Linux
+docks (Wayland and X11), and sets the native `NSDockTile` badge on macOS (`"•"` for the dot,
+the count for numbered badges).
 
 ## Choosing
 
