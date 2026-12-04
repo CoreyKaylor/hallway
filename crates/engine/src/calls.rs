@@ -261,11 +261,20 @@ fn observe_call_event(state: &mut State, m: &Message, ev: &CallEvent, live: bool
             {
                 let place = conversation_display(state, &m.conversation);
                 let who = initiator.as_ref().map(|id| state.data.person_name(id));
-                let title = match who {
-                    Some(name) => format!("Call from {name}"),
-                    None => format!("Call in {place}"),
+                let is_meeting = state.data.conversation(&m.conversation).is_some_and(|c| c.meeting);
+                let (title, detail) = if is_meeting {
+                    let detail = match who {
+                        Some(name) => format!("Meeting started by {name}"),
+                        None => "Meeting started".into(),
+                    };
+                    (place, detail)
+                } else {
+                    let title = match who {
+                        Some(name) => format!("Call from {name}"),
+                        None => format!("Call in {place}"),
+                    };
+                    (title, format!("Started in {place}"))
                 };
-                let detail = format!("Started in {place}");
                 let id = format!("call:{}:{}", m.conversation, call_id.as_deref().unwrap_or(m.id.as_str()));
                 push_alert(
                     state,

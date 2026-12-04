@@ -996,7 +996,7 @@ fn row_mark(r: &SidebarRow, style: Style, t: &Tokens, covered: bool) -> Vec<Span
 
 fn sidebar_badge(r: &SidebarRow) -> String {
     if r.active_call {
-        " [Call]".to_string()
+        if r.meeting { " [Join]".to_string() } else { " [Call]".to_string() }
     } else if r.mentions > 0 {
         format!(" {} ", r.mentions)
     } else if r.unread > 0 && !r.muted {
@@ -1092,11 +1092,23 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
             if let Some(p) = photo {
                 photos.push((lines.len(), p, presence_badge(r.presence, t)));
             }
-            clicks.push((lines.len(), 0, None, "nav.select".into(), serde_json::json!({"conversation": r.conversation})));
+            let row_line = lines.len();
+            clicks.push((row_line, 0, None, "nav.select".into(), serde_json::json!({"conversation": r.conversation})));
             let mark = row_mark(r, style, t, covered);
             let marked: usize = mark.iter().map(Span::width).sum();
             let used = 2 + marked + 1 + label.width() + status_emoji.width() + detail.width() + badge.width();
             let pad = " ".repeat(w.saturating_sub(used));
+            if r.active_call && r.active_call_can_join && !badge.is_empty() {
+                let badge_w = badge.trim_start().width();
+                let badge_x = w.saturating_sub(badge_w);
+                clicks.push((
+                    row_line,
+                    u16::try_from(badge_x).unwrap_or(0),
+                    Some(u16::try_from(badge_w).unwrap_or(0)),
+                    "call.join".into(),
+                    serde_json::json!({"conversation": r.conversation}),
+                ));
+            }
             let mut spans = vec![Span::styled(if r.selected { "› " } else { "  " }, style)];
             spans.extend(mark);
             spans.extend([

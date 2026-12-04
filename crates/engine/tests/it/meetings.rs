@@ -273,3 +273,59 @@ fn a_calendar_meeting_without_messages_shows_in_meetings_and_is_not_unread() {
     assert_eq!(b.rows[0].when.as_deref(), Some("Tomorrow"));
     assert!(!b.rows[0].unread, "a scheduled meeting with no messages is not unread");
 }
+
+#[test]
+fn active_meeting_exposes_joinable_meeting_metadata_and_wording() {
+    let mut s = Scenario::load("busy-org").unwrap();
+    let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
+    let meet_id = ConversationId::new("19:meeting_active@thread.v2");
+    let now = s.now;
+    s.conversations.push(hallway_model::Conversation {
+        id: meet_id.clone(),
+        kind: hallway_model::ConversationKind::Group,
+        name: Some("Architecture review".into()),
+        members: vec![s.me.clone(), other.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: None,
+        last_read_at: None,
+        meeting_url: Some("https://teams.microsoft.com/l/meetup-join/19%3aarch_review/0".into()),
+        meeting_at: Some(now + chrono::Duration::minutes(5)),
+        primary: false,
+        meeting: true,
+        last_message: None,
+    });
+    let mut h = Harness::with(s);
+    h.run("sidebar.toggleSection", json!({"section": "meetings"}));
+    h.open(meet_id.as_str());
+    let started = Message {
+        id: MessageId::new("sys-meet-live"),
+        conversation: meet_id.clone(),
+        author: other.clone(),
+        sent: now + chrono::Duration::minutes(1),
+        body: String::new(),
+        reply_to: None,
+        quotes: None,
+        mentions: Vec::new(),
+        channel_mentions: Vec::new(),
+        reactions: Vec::new(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        edited: false,
+        deleted: false,
+        web_url: None,
+        call_event: Some(CallEvent::Started { call_id: Some("meet-1".into()), call_type: Some("meeting".into()), initiator: Some(other) }),
+    };
+    h.session.apply(ProviderEvent::MessagePosted { message: started, client_ref: None });
+    let v = h.view();
+    let row = v.sidebar.sections.iter().flat_map(|sec| &sec.rows).find(|r| r.conversation == meet_id).expect("meeting row in sidebar");
+    assert!(row.meeting, "sidebar row identifies meeting conversations");
+    assert!(row.active_call, "sidebar row shows active call state");
+    assert!(row.active_call_can_join, "meeting with join URL is directly joinable from sidebar");
+    let ac = v.timeline.as_ref().unwrap().active_call.as_ref().expect("timeline shows active meeting");
+    assert!(ac.is_meeting);
+    assert!(ac.can_join);
+    assert!(ac.label.starts_with("Meeting in progress"), "{}", ac.label);
+    assert_eq!(v.call_alerts[0].title, "Architecture review");
+    assert!(v.call_alerts[0].detail.starts_with("Meeting started"), "{}", v.call_alerts[0].detail);
+}

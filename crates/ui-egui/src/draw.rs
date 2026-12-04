@@ -1477,29 +1477,32 @@ fn picker_cell(ui: &mut Ui, i: usize, item: &hallway_engine::PickerItem, actions
 
 fn sidebar(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     let sidebar_w = ui.available_width();
-    ui.horizontal(|ui| {
-        ui.set_max_width(sidebar_w);
-        ui.spacing_mut().item_spacing.x = 7.0;
-        crate::brand::paint_brand_icon(ui, 22.0);
-        let brand_title = if view.account.profiles.len() > 1 {
-            view.account.profiles.iter().find(|p| p.id == view.account.active_profile).map_or("Hallway", |p| p.label.as_str())
-        } else {
-            "Hallway"
-        };
+    let (head_rect, _) = ui.allocate_exact_size(egui::vec2(sidebar_w, 24.0), Sense::empty());
+    let mut head_ui = ui.new_child(egui::UiBuilder::new().max_rect(head_rect).layout(Layout::left_to_right(Align::Center)));
+    head_ui.set_clip_rect(ui.clip_rect().intersect(head_rect));
+    head_ui.spacing_mut().item_spacing.x = 7.0;
+    crate::brand::paint_brand_icon(&mut head_ui, 22.0);
+    let brand_title = if view.account.profiles.len() > 1 {
+        view.account.profiles.iter().find(|p| p.id == view.account.active_profile).map_or("Hallway", |p| p.label.as_str())
+    } else {
+        "Hallway"
+    };
+    let title_w = (sidebar_w - 22.0 - 24.0 - 14.0).max(40.0);
+    head_ui.allocate_ui_with_layout(egui::vec2(title_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
         let h = ui.add(egui::Label::new(strong(ui, RichText::new(brand_title).size(16.0)).color(theme.text)).truncate());
         h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, brand_title));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (rect, r) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
-            if r.hovered() {
-                ui.painter().rect_filled(rect, 5, theme.chip);
-            }
-            let col = if r.hovered() { theme.text } else { theme.muted };
-            crate::settings::paint_gear_icon(ui.painter(), rect.center(), col);
-            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Settings"));
-            if r.on_hover_text("Settings (Ctrl+,)").clicked() {
-                act(actions, "settings.open", json!({}));
-            }
-        });
+    });
+    head_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let (rect, r) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+        if r.hovered() {
+            ui.painter().rect_filled(rect, 5, theme.chip);
+        }
+        let col = if r.hovered() { theme.text } else { theme.muted };
+        crate::settings::paint_gear_icon(ui.painter(), rect.center(), col);
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Settings"));
+        if r.on_hover_text("Settings (Ctrl+,)").clicked() {
+            act(actions, "settings.open", json!({}));
+        }
     });
     if view.account.mode == hallway_engine::AccountMode::Demo {
         ui.add_space(4.0);
@@ -1602,17 +1605,18 @@ fn sidebar(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
             } else {
                 RichText::new(&s.label).size(BODY).color(theme.muted)
             };
-            let r = ui
-                .horizontal(|ui| {
-                    ui.set_min_height(COMPACT_ROW_HEIGHT);
-                    let w = ui.available_width() - 40.0;
-                    let b = row_button(ui, None, rich, None, s.selected, egui::vec2(w, COMPACT_ROW_HEIGHT), theme);
-                    if s.new > 0 {
-                        pill(ui, &s.new.to_string(), theme.on_accent, theme.accent);
-                    }
-                    b
-                })
-                .inner;
+            let row_w = ui.available_width();
+            let count = (s.new > 0).then(|| s.new.to_string());
+            let trailing_w = count.as_deref().map_or(0.0, |c| pill_size(ui, c).x + 4.0);
+            let (full_rect, _) = ui.allocate_exact_size(egui::vec2(row_w, COMPACT_ROW_HEIGHT), Sense::empty());
+            let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(full_rect).layout(Layout::left_to_right(Align::Center)));
+            row_ui.set_clip_rect(ui.clip_rect().intersect(full_rect));
+            row_ui.spacing_mut().item_spacing.x = 4.0;
+            let w = (row_w - trailing_w).max(40.0);
+            let r = row_button(&mut row_ui, None, rich, None, s.selected, egui::vec2(w, COMPACT_ROW_HEIGHT), theme);
+            if let Some(c) = count.as_deref() {
+                pill(&mut row_ui, c, theme.on_accent, theme.accent);
+            }
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &text));
             if r.clicked() {
                 act(actions, &s.command, s.params.clone());
@@ -1692,45 +1696,21 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
         let row_w = ui.available_width();
         let row_id = ui.make_persistent_id(("sidebar-row", s.id.as_str(), row.conversation.as_str()));
         let was_hovered: bool = ui.ctx().data(|d| d.get_temp(row_id)).unwrap_or(false);
-        let has_badge = row.mentions > 0 || unread;
+        let has_badge = row.active_call || row.mentions > 0 || unread;
         let show_remove = was_hovered && !has_badge;
-        let (r, row_rect, remove_hovered) = ui
-            .horizontal(|ui| {
-                // The line as tall as the row from the start, so the mark is centred on the
-                // row's text and not on a shorter line; and close to the name it marks.
-                ui.set_min_height(height);
-                ui.set_max_width(row_w);
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let trailing = if has_badge { 40.0 } else { 24.0 };
-                let w = (ui.available_width() - trailing).max(40.0);
-                let b = match &row.avatar {
-                    Some(a) => person_row_button(ui, a, row, text, egui::vec2(w, height), theme),
-                    None => row_button(ui, Some(row.prefix.as_str()), text, None, row.selected, egui::vec2(w, height), theme),
-                };
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let mut rm_hovered = false;
-                if show_remove {
-                    let rm = ui
-                        .add_sized(egui::vec2(20.0, height), egui::Button::new(RichText::new("x").size(SMALL).color(theme.muted)).frame(false))
-                        .on_hover_text("Remove from sidebar");
-                    rm.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {} from sidebar", row.label)));
-                    rm_hovered = rm.hovered();
-                    if pointed(ui, &rm) {
-                        act(actions, "sidebar.remove", json!({"conversation": row.conversation}));
-                    }
-                } else if row.active_call {
-                    pill(ui, "Call", theme.on_accent, theme.accent);
-                } else if row.mentions > 0 {
-                    pill(ui, &format!("@{}", row.mentions), theme.mention, theme.mention_bg);
-                } else if unread {
-                    pill(ui, &row.unread.to_string(), theme.on_accent, theme.accent);
-                } else if row.has_draft {
-                    draft_mark(ui, theme);
-                }
-                let full_rect = egui::Rect::from_min_size(b.rect.left_top(), egui::vec2(row_w, height));
-                (b, full_rect, rm_hovered)
-            })
-            .inner;
+        let trailing = sidebar_trailing(row, unread, show_remove);
+        let trailing_w = sidebar_trailing_width(ui, &trailing);
+        // Reserve the exact row rect so a badge or button can never expand the resizable sidebar.
+        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(row_w, height), Sense::empty());
+        let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(row_rect).layout(Layout::left_to_right(Align::Center)));
+        row_ui.set_clip_rect(ui.clip_rect().intersect(row_rect));
+        row_ui.spacing_mut().item_spacing.x = 4.0;
+        let w = (row_w - trailing_w).max(40.0);
+        let r = match &row.avatar {
+            Some(a) => person_row_button(&mut row_ui, a, row, text, egui::vec2(w, height), theme),
+            None => row_button(&mut row_ui, Some(row.prefix.as_str()), text, None, row.selected, egui::vec2(w, height), theme),
+        };
+        let remove_hovered = draw_sidebar_trailing(&mut row_ui, &trailing, row, height, theme, actions);
         let hovered_now = remove_hovered || r.hovered() || ui.rect_contains_pointer(row_rect);
         ui.ctx().data_mut(|d| d.insert_temp(row_id, hovered_now));
         // Read as shown, then the whole name where the row shortens it.
@@ -1754,7 +1734,7 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
             label.push_str(", has draft");
         }
         if row.active_call {
-            label.push_str(", call in progress");
+            label.push_str(if row.meeting { ", meeting in progress" } else { ", call in progress" });
         }
         r.widget_info(|| WidgetInfo::selected(Role::Button, true, row.selected, &label));
         // The whole name where the row shortens it ("#Leadership" is Leadership › General).
@@ -1939,10 +1919,124 @@ fn row_button(
     r
 }
 
+enum SidebarTrailing {
+    Remove,
+    ActiveCall { label: &'static str, can_join: bool },
+    Mentions(String),
+    Unread(String),
+    Draft,
+    None,
+}
+
+fn sidebar_trailing(row: &hallway_engine::SidebarRow, unread: bool, show_remove: bool) -> SidebarTrailing {
+    if show_remove {
+        SidebarTrailing::Remove
+    } else if row.active_call {
+        SidebarTrailing::ActiveCall { label: if row.meeting { "Join" } else { "Call" }, can_join: row.active_call_can_join }
+    } else if row.mentions > 0 {
+        SidebarTrailing::Mentions(format!("@{}", row.mentions))
+    } else if unread {
+        SidebarTrailing::Unread(row.unread.to_string())
+    } else if row.has_draft {
+        SidebarTrailing::Draft
+    } else {
+        SidebarTrailing::None
+    }
+}
+
+fn sidebar_trailing_width(ui: &Ui, trailing: &SidebarTrailing) -> f32 {
+    match trailing {
+        SidebarTrailing::Remove | SidebarTrailing::Draft | SidebarTrailing::None => 24.0,
+        SidebarTrailing::ActiveCall { label, .. } => (pill_size(ui, label).x + 4.0).max(24.0),
+        SidebarTrailing::Mentions(t) | SidebarTrailing::Unread(t) => (pill_size(ui, t).x + 4.0).max(24.0),
+    }
+}
+
+fn draw_sidebar_trailing(
+    ui: &mut Ui,
+    trailing: &SidebarTrailing,
+    row: &hallway_engine::SidebarRow,
+    height: f32,
+    theme: &Theme,
+    actions: &mut Actions,
+) -> bool {
+    match trailing {
+        SidebarTrailing::Remove => {
+            let rm = ui
+                .add_sized(egui::vec2(20.0, height), egui::Button::new(RichText::new("x").size(SMALL).color(theme.muted)).frame(false))
+                .on_hover_text("Remove from sidebar");
+            rm.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {} from sidebar", row.label)));
+            let hovered = rm.hovered();
+            if pointed(ui, &rm) {
+                act(actions, "sidebar.remove", json!({"conversation": row.conversation}));
+            }
+            hovered
+        }
+        SidebarTrailing::ActiveCall { label, can_join: true } => {
+            let tip = if row.meeting { "Join meeting in Teams" } else { "Join call in Teams" };
+            let btn = pill_button(ui, label, theme.on_accent, theme.accent).on_hover_text(tip);
+            let a11y = if row.meeting { format!("Join {}", row.label) } else { format!("Call in {}, join", row.label) };
+            btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a11y));
+            if pointed(ui, &btn) {
+                act(actions, "call.join", json!({"conversation": row.conversation}));
+            }
+            false
+        }
+        SidebarTrailing::ActiveCall { label, can_join: false } => {
+            pill(ui, label, theme.on_accent, theme.accent);
+            false
+        }
+        SidebarTrailing::Mentions(text) => {
+            pill(ui, text, theme.mention, theme.mention_bg);
+            false
+        }
+        SidebarTrailing::Unread(text) => {
+            pill(ui, text, theme.on_accent, theme.accent);
+            false
+        }
+        SidebarTrailing::Draft => {
+            draft_mark(ui, theme);
+            false
+        }
+        SidebarTrailing::None => false,
+    }
+}
+
+fn pill_galley(ui: &Ui, text: &str, fg: Color32) -> std::sync::Arc<egui::Galley> {
+    egui::WidgetText::from(strong(ui, RichText::new(text).size(SMALL)).color(fg)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    )
+}
+
+fn pill_size(ui: &Ui, text: &str) -> egui::Vec2 {
+    let g = pill_galley(ui, text, Color32::WHITE);
+    egui::vec2(g.size().x.ceil() + 12.0, (g.size().y.ceil() + 2.0).max(16.0))
+}
+
 fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
-    Frame::new().fill(bg).corner_radius(8).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
-        ui.label(strong(ui, RichText::new(text).size(SMALL)).color(fg));
-    });
+    let g = pill_galley(ui, text, fg);
+    let size = egui::vec2(g.size().x.ceil() + 12.0, (g.size().y.ceil() + 2.0).max(16.0));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, 8, bg);
+    let pos = egui::pos2(rect.center().x - g.size().x / 2.0, rect.center().y - g.size().y / 2.0);
+    ui.painter().galley(pos, g, fg);
+}
+
+fn pill_button(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
+    let g = pill_galley(ui, text, fg);
+    let size = egui::vec2(g.size().x.ceil() + 12.0, (g.size().y.ceil() + 2.0).max(16.0));
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.painter().rect_filled(rect, 8, bg);
+    if r.hovered() {
+        ui.painter().rect_stroke(rect, 8, Stroke::new(1.0, fg), egui::StrokeKind::Inside);
+    }
+    let pos = egui::pos2(rect.center().x - g.size().x / 2.0, rect.center().y - g.size().y / 2.0);
+    ui.painter().galley(pos, g, fg);
+    r
 }
 
 /// Compact painted pencil icon for sidebar rows with an unsent draft (fixed 18px width so it
@@ -2181,13 +2275,14 @@ fn timeline(
         Frame::new().fill(theme.chip).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                paint_status_icon(ui.painter(), ir.center(), "call", theme.accent);
+                let icon = if ac.is_meeting { "meeting" } else { "call" };
+                paint_status_icon(ui.painter(), ir.center(), icon, theme.accent);
                 ui.label(RichText::new(&ac.label).size(SMALL).color(theme.text));
                 if ac.can_join {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn = ui.add(
-                            egui::Button::new(RichText::new("Join call").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4),
-                        );
+                        let join_text = if ac.is_meeting { "Join meeting" } else { "Join call" };
+                        let btn = ui
+                            .add(egui::Button::new(RichText::new(join_text).size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4));
                         if btn.clicked() {
                             act(actions, "call.join", json!({"conversation": t.conversation}));
                         }

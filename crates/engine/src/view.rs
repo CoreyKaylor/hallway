@@ -165,6 +165,8 @@ pub struct CallAlertView {
 pub struct ActiveCallView {
     pub label: String,
     pub can_join: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_meeting: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -456,9 +458,15 @@ pub struct SidebarRow {
     /// Full active status text (with expiry when set) for hover tooltip and screen readers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_text: Option<String>,
+    /// True when this row represents a Teams meeting chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub meeting: bool,
     /// True when an active call is observed in this conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub active_call: bool,
+    /// True when the active call or meeting has a join link that can be launched directly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_call_can_join: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1786,7 +1794,9 @@ fn sidebar(state: &State) -> SidebarView {
                         status_icon: other_badge.as_ref().and_then(|b| b.icon.clone()),
                         status_emoji: other_badge.as_ref().map(|b| b.emoji.clone()),
                         status_text: other_badge.map(|b| b.text),
+                        meeting: c.meeting,
                         active_call: state.ui.calls.active.contains_key(&c.id),
+                        active_call_can_join: state.ui.calls.active.get(&c.id).is_some_and(|a| a.join_url.is_some() || c.meeting_url.is_some()),
                     }
                 })
                 .collect();
@@ -2867,11 +2877,12 @@ fn timeline(ctx: &Ctx<'_>, conv: &Conversation) -> TimelineView {
     let loading_older = data.loading_older.contains(&conv.id);
     let has_meetings = data.has(Capability::Meetings);
     let active_call = ctx.state.ui.calls.active.get(&conv.id).map(|a| {
+        let noun = if conv.meeting { "Meeting" } else { "Call" };
         let label = match &a.initiator {
-            Some(who) => format!("Call in progress · started by {}", data.person_name(who)),
-            None => "Call in progress".into(),
+            Some(who) => format!("{noun} in progress · started by {}", data.person_name(who)),
+            None => format!("{noun} in progress"),
         };
-        ActiveCallView { label, can_join: a.join_url.is_some() }
+        ActiveCallView { label, can_join: a.join_url.is_some() || conv.meeting_url.is_some(), is_meeting: conv.meeting }
     });
     let can_call = has_meetings && (conv.is_channel() || conv.meeting_url.is_some() || conv.members.iter().any(|m| !data.is_me(m)));
     let can_meet = has_meetings && !conv.meeting;

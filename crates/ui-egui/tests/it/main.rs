@@ -1216,3 +1216,108 @@ fn desktop_app_icon_badge_reflects_unreads_and_notifications() {
     assert_eq!(h.state().badge(), 0, "non-mention channel unread does not add a number to the title");
     assert_eq!(h.state().icon_badge(), hallway_ui_egui::IconBadge::Dot, "non-mention channel unread shows subtle dot on app icon");
 }
+
+#[test]
+fn active_meeting_in_sidebar_shows_join_without_widening_sidebar() {
+    let mut s = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
+    let meet_id = hallway_model::ConversationId::new("19:meeting_sidebar_width@thread.v2");
+    let join_url = "https://teams.microsoft.com/l/meetup-join/19%3asidebar_width/0";
+    let now = s.now;
+    s.conversations.push(hallway_model::Conversation {
+        id: meet_id.clone(),
+        kind: hallway_model::ConversationKind::Group,
+        name: Some("Quarterly design sync".into()),
+        members: vec![s.me.clone(), other.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: None,
+        last_read_at: None,
+        meeting_url: Some(join_url.into()),
+        meeting_at: Some(now),
+        primary: false,
+        meeting: true,
+        last_message: None,
+    });
+    s.messages.push(hallway_model::Message {
+        id: hallway_model::MessageId::new("sys-meet-start"),
+        conversation: meet_id.clone(),
+        author: other.clone(),
+        sent: now,
+        body: String::new(),
+        reply_to: None,
+        quotes: None,
+        mentions: Vec::new(),
+        channel_mentions: Vec::new(),
+        reactions: Vec::new(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        edited: false,
+        deleted: false,
+        web_url: None,
+        call_event: Some(hallway_model::CallEvent::Started {
+            call_id: Some("meet-call-1".into()),
+            call_type: Some("meeting".into()),
+            initiator: Some(other),
+        }),
+    });
+    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let opened_log = opened.clone();
+    let mut app = ChatApp::new(Host::from_scenario(s));
+    app.set_url_opener(move |url| {
+        opened_log.lock().unwrap().push(url.to_string());
+        Ok(())
+    });
+    let mut h = Harness::builder().with_size(egui::vec2(1260.0, 800.0)).build_ui_state(
+        |ui, app: &mut ChatApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    hallway_ui_egui::fonts::install(&h.ctx, hallway_ui_egui::fonts::Installed::Off);
+    // Dismiss the calendar reminder floating alert so only the sidebar Join button is under test.
+    let _ = h.state_mut().host.execute("call.dismiss", &serde_json::json!({}));
+    // Collapse channels/direct and expand Meetings so the upcoming meeting is visible in the sidebar viewport.
+    h.state_mut().host.execute("sidebar.toggleSection", &serde_json::json!({"section": "channels"})).unwrap();
+    h.state_mut().host.execute("sidebar.toggleSection", &serde_json::json!({"section": "direct"})).unwrap();
+    h.state_mut().host.execute("sidebar.toggleSection", &serde_json::json!({"section": "meetings"})).unwrap();
+    h.run_steps(4);
+
+    let sidebar_width_before = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Jump to…  Ctrl+K")).rect().width();
+
+    // Selecting the meeting loads its messages (including callStarted), lighting up the sidebar Join pill.
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": meet_id})).unwrap();
+    // Run many frames: before the fix, the sidebar grew every frame until it hit max width.
+    h.run_steps(16);
+
+    let sidebar_width_after = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Jump to…  Ctrl+K")).rect().width();
+    assert!(
+        (sidebar_width_after - sidebar_width_before).abs() < 1.0,
+        "active meeting Join pill must not widen the sidebar: before={sidebar_width_before}, after={sidebar_width_after}"
+    );
+
+    // Sidebar row exposes a Join button (not Call), and clicking it launches the meeting link.
+    let join_btn = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Join Quarterly design sync"));
+    assert!(
+        h.query_by(|n| n.role() == Role::Button && n.label().as_deref().is_some_and(|l| l.starts_with("Call") && l.contains("Quarterly design sync")))
+            .is_none(),
+        "meetings show Join rather than Call in the sidebar"
+    );
+    join_btn.click();
+    h.run_steps(3);
+    let urls = opened.lock().unwrap().clone();
+    assert_eq!(urls.len(), 1, "clicking sidebar Join launches the meeting: {urls:?}");
+    assert!(urls[0].contains("meetup-join"), "{}", urls[0]);
+
+    // The open meeting's active-meeting banner says "Join meeting" (not "Join call").
+    assert!(
+        h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Join meeting")).is_some(),
+        "active meeting timeline banner uses 'Join meeting'"
+    );
+    assert!(
+        h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Join call")).is_none(),
+        "active meeting timeline banner does not say 'Join call'"
+    );
+}
