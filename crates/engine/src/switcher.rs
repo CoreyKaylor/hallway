@@ -234,7 +234,13 @@ pub(crate) fn browse(state: &State, kind: BrowseKind, query: &str) -> Vec<Conver
             (score > 0).then(|| (score, newest, label, detail, c.id.clone()))
         })
         .collect();
-    if kind == BrowseKind::Chats && grouped(query) {
+    if kind == BrowseKind::Meetings {
+        scored.sort_by(|a, b| {
+            let ka = data.conversation(&a.4).map(|c| crate::view::meeting_sort_key(state, c));
+            let kb = data.conversation(&b.4).map(|c| crate::view::meeting_sort_key(state, c));
+            b.0.cmp(&a.0).then_with(|| ka.cmp(&kb)).then_with(|| a.4.cmp(&b.4))
+        });
+    } else if kind == BrowseKind::Chats && grouped(query) {
         // Searching: people, then group chats, then meetings; in each the best match (a name
         // before someone in it), then the newest.
         let group = |id: &ConversationId| data.conversation(id).map(Group::of);

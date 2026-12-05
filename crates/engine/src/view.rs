@@ -1688,6 +1688,27 @@ pub(crate) fn in_sidebar(state: &State, c: &Conversation) -> bool {
         || (!c.is_channel() && current_chats(state).contains(&c.id))
 }
 
+/// Sort key for meetings in the sidebar and Meetings browser:
+/// 1. Live meetings with an active call right now (soonest scheduled first).
+/// 2. Starting-now and upcoming meetings (`meeting_at >= now - 10m`), chronologically ascending
+///    (soonest first — today before tomorrow before next week).
+/// 3. Past and message-only meeting chats, reverse-chronologically (most recent activity first).
+pub(crate) fn meeting_sort_key(state: &State, c: &Conversation) -> (u8, i64, std::cmp::Reverse<i64>, String) {
+    let slug = !state.ui.channel_slugs_off;
+    let label = conversation_label(&state.data, c, slug).1.to_lowercase();
+    let active = state.ui.calls.active.contains_key(&c.id);
+    let upcoming = c.meeting_at.filter(|t| *t >= state.now - Duration::minutes(10));
+    let recent = state.data.last_activity(&c.id).map_or(i64::MIN, |t| t.timestamp());
+    if active {
+        let at = c.meeting_at.map_or(i64::MAX, |t| t.timestamp());
+        (0, at, std::cmp::Reverse(recent), label)
+    } else if let Some(at) = upcoming {
+        (1, at.timestamp(), std::cmp::Reverse(recent), label)
+    } else {
+        (2, 0, std::cmp::Reverse(recent), label)
+    }
+}
+
 fn sections(state: &State) -> Sections {
     let data = &state.data;
     let exists = |id: &ConversationId| data.conversation(id).is_some();
@@ -1710,7 +1731,7 @@ fn sections(state: &State) -> Sections {
     let newest_first = |c: &&Conversation| (std::cmp::Reverse(data.last_activity(&c.id)), conversation_label(data, c, slug).1.to_lowercase());
     let (mut meetings, mut direct): (Vec<&Conversation>, Vec<&Conversation>) = shown.into_iter().filter(|c| !c.is_channel()).partition(|c| c.meeting);
     direct.sort_by_cached_key(newest_first);
-    meetings.sort_by_cached_key(newest_first);
+    meetings.sort_by_cached_key(|c| meeting_sort_key(state, c));
     let ids = |v: Vec<&Conversation>| v.into_iter().map(|c| c.id.clone()).collect();
     Sections { starred, custom, channels: ids(channels), direct: ids(direct), meetings: ids(meetings) }
 }

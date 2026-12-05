@@ -329,3 +329,72 @@ fn active_meeting_exposes_joinable_meeting_metadata_and_wording() {
     assert_eq!(v.call_alerts[0].title, "Architecture review");
     assert!(v.call_alerts[0].detail.starts_with("Meeting started"), "{}", v.call_alerts[0].detail);
 }
+
+#[test]
+fn meetings_sort_active_then_upcoming_soonest_first_then_past_most_recent_first() {
+    let mut s = Scenario::load("new-user").unwrap();
+    let now = s.now;
+    let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
+    let mk = |id: &str, name: &str, meeting_at: Option<chrono::DateTime<chrono::Utc>>, last_activity: Option<chrono::DateTime<chrono::Utc>>| {
+        hallway_model::Conversation {
+            id: ConversationId::new(id),
+            kind: hallway_model::ConversationKind::Group,
+            name: Some(name.into()),
+            members: vec![s.me.clone(), other.clone()],
+            last_read: None,
+            muted: false,
+            last_activity,
+            last_read_at: None,
+            meeting_url: Some(format!("https://teams.microsoft.com/l/meetup-join/{id}/0")),
+            meeting_at,
+            primary: false,
+            meeting: true,
+            last_message: None,
+        }
+    };
+    // Insert intentionally out of order.
+    s.conversations.push(mk("m-next-week", "Next week planning", Some(now + chrono::Duration::days(7)), None));
+    s.conversations.push(mk("m-past-older", "Last week retro", Some(now - chrono::Duration::days(5)), None));
+    s.conversations.push(mk("m-tomorrow", "Tomorrow standup", Some(now + chrono::Duration::days(1)), None));
+    s.conversations.push(mk("m-past-recent", "Morning triage", None, Some(now - chrono::Duration::hours(2))));
+    s.conversations.push(mk("m-soon", "Starting in 15m", Some(now + chrono::Duration::minutes(15)), None));
+    s.conversations.push(mk("m-live", "Live incident bridge", Some(now + chrono::Duration::minutes(30)), None));
+
+    let mut h = Harness::with(s);
+    h.run("sidebar.toggleSection", json!({"section": "meetings"}));
+    // Mark `m-live` as having an active call.
+    h.session.apply(ProviderEvent::MessagePosted {
+        message: Message {
+            id: MessageId::new("sys-live-1"),
+            conversation: ConversationId::new("m-live"),
+            author: other.clone(),
+            sent: now,
+            body: String::new(),
+            reply_to: None,
+            quotes: None,
+            mentions: Vec::new(),
+            channel_mentions: Vec::new(),
+            reactions: Vec::new(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+            edited: false,
+            deleted: false,
+            web_url: None,
+            call_event: Some(CallEvent::Started { call_id: Some("c1".into()), call_type: Some("meeting".into()), initiator: Some(other) }),
+        },
+        client_ref: None,
+    });
+
+    let expected = vec!["m-live", "m-soon", "m-tomorrow", "m-next-week", "m-past-recent", "m-past-older"];
+
+    // Sidebar Meetings section order.
+    let v = h.view();
+    let sidebar_ids: Vec<&str> =
+        v.sidebar.sections.iter().find(|sec| sec.id == "meetings").expect("meetings section").rows.iter().map(|r| r.conversation.as_str()).collect();
+    assert_eq!(sidebar_ids, expected, "sidebar meetings order");
+
+    // Meetings browser order matches.
+    h.run("browse.open", json!({"kind": "meetings"}));
+    let browser_ids: Vec<String> = h.view().browser.expect("browser").rows.into_iter().map(|r| r.conversation.to_string()).collect();
+    assert_eq!(browser_ids, expected, "browser meetings order");
+}
