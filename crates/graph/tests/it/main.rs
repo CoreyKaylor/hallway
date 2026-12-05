@@ -1920,3 +1920,45 @@ fn graph_call_system_events_and_member_email_direct_ring_work() {
     assert_eq!(opened.len(), 1);
     assert_eq!(opened[0], "https://teams.microsoft.com/l/call/0/0?users=bo@contoso.test&source=hallway");
 }
+
+#[test]
+fn hiding_an_upcoming_calendar_meeting_calls_hide_for_user_and_survives_calendar_refresh() {
+    let meet_id = "19:meeting_standup@thread.v2";
+    let both = json!({"value": [
+        {"id": "c-dm", "chatType": "oneOnOne", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T09:00:00Z", "messageType": "message", "body": {"contentType": "text", "content": "hi"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T09:05:00Z"}},
+        {"id": meet_id, "chatType": "meeting", "topic": "Morning standup", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T09:30:00Z", "messageType": "message", "body": {"contentType": "text", "content": "see you"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T09:35:00Z"}}
+    ]});
+    let cal_events = json!({"value": [
+        {"id": "ev-standup", "subject": "Morning standup",
+         "start": {"dateTime": "2026-11-25T09:30:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-11-25T09:45:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": false, "onlineMeetingProvider": "teamsForBusiness",
+         "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_standup%40thread.v2/0"}}
+    ]});
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Post, &format!("/chats/{meet_id}/hideForUser"), 204, "")
+        .on(Method::Get, "/me/chats?$expand=members,lastMessagePreview", 200, &both.to_string())
+        .on(Method::Get, "/me/calendarView?", 200, &cal_events.to_string())
+        .on(Method::Get, &format!("/chats/{meet_id}/messages"), 200, &json!({"value": []}).to_string());
+
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("sidebar.toggleSection", json!({"section": "meetings"}));
+    assert!(row(&r.view(), meet_id).is_some(), "upcoming recurring meeting shows in Meetings");
+
+    r.run("nav.select", json!({"conversation": meet_id}));
+    r.run("chat.hide", json!({"conversation": meet_id}));
+    assert_eq!(r.requests_to("hideForUser").len(), 1, "hideForUser posted to Graph");
+    assert!(row(&r.view(), meet_id).is_none(), "hidden meeting disappears from sidebar immediately");
+
+    // Periodic calendar refresh 15 minutes later must not bring the hidden meeting back.
+    r.clock.advance(Duration::seconds(901));
+    r.settle();
+    assert!(row(&r.view(), meet_id).is_none(), "hidden meeting stays hidden after calendar refresh");
+}

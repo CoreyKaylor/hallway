@@ -398,3 +398,70 @@ fn meetings_sort_active_then_upcoming_soonest_first_then_past_most_recent_first(
     let browser_ids: Vec<String> = h.view().browser.expect("browser").rows.into_iter().map(|r| r.conversation.to_string()).collect();
     assert_eq!(browser_ids, expected, "browser meetings order");
 }
+
+#[test]
+fn hiding_or_removing_an_upcoming_meeting_takes_it_out_of_the_sidebar_until_a_new_message_arrives() {
+    let mut s = Scenario::load("new-user").unwrap();
+    let now = s.now;
+    let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
+    let upcoming = ConversationId::new("19:meeting_tomorrow@thread.v2");
+    let recurring = ConversationId::new("19:meeting_recurring@thread.v2");
+    let mk = |id: &ConversationId, name: &str, meeting_at: chrono::DateTime<chrono::Utc>, last_activity: Option<chrono::DateTime<chrono::Utc>>| {
+        hallway_model::Conversation {
+            id: id.clone(),
+            kind: hallway_model::ConversationKind::Group,
+            name: Some(name.into()),
+            members: vec![s.me.clone(), other.clone()],
+            last_read: None,
+            muted: false,
+            last_activity,
+            last_read_at: None,
+            meeting_url: Some(format!("https://teams.microsoft.com/l/meetup-join/{id}/0")),
+            meeting_at: Some(meeting_at),
+            primary: false,
+            meeting: true,
+            last_message: None,
+        }
+    };
+    s.conversations.push(mk(&upcoming, "Tomorrow sync", now + chrono::Duration::days(1), None));
+    s.conversations.push(mk(&recurring, "Weekly standup", now + chrono::Duration::days(3), Some(now - chrono::Duration::hours(2))));
+
+    let mut h = Harness::with(s);
+    h.run("sidebar.toggleSection", json!({"section": "meetings"}));
+    let in_meetings = |h: &Harness, id: &ConversationId| h.view().sidebar.sections.iter().flat_map(|sec| &sec.rows).any(|r| &r.conversation == id);
+    assert!(in_meetings(&h, &upcoming) && in_meetings(&h, &recurring), "both upcoming meetings start in the sidebar");
+
+    // Tapping `x` (`sidebar.remove`) removes an upcoming messageless meeting immediately.
+    h.run("sidebar.remove", json!({"conversation": upcoming}));
+    assert!(!in_meetings(&h, &upcoming), "sidebar.remove hides an upcoming meeting despite future meeting_at");
+
+    // Opening a recurring meeting and clicking Hide in the header (`chat.hide`) removes it and switches away.
+    h.open(recurring.as_str());
+    h.run("chat.hide", json!({"conversation": recurring}));
+    assert!(!in_meetings(&h, &recurring), "chat.hide removes a recurring meeting despite future meeting_at");
+    assert!(h.view().timeline.is_some_and(|t| t.conversation != recurring), "hiding the open meeting selects another conversation");
+
+    // A genuinely new message sent after hiding brings the meeting back into the sidebar.
+    h.session.apply(ProviderEvent::MessagePosted {
+        message: Message {
+            id: MessageId::new("m-after-hide"),
+            conversation: upcoming.clone(),
+            author: other,
+            sent: now + chrono::Duration::minutes(5),
+            body: "Agenda is posted".into(),
+            reply_to: None,
+            quotes: None,
+            mentions: Vec::new(),
+            channel_mentions: Vec::new(),
+            reactions: Vec::new(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+            edited: false,
+            deleted: false,
+            web_url: None,
+            call_event: None,
+        },
+        client_ref: None,
+    });
+    assert!(in_meetings(&h, &upcoming), "a new message brings a hidden meeting back");
+}

@@ -1868,6 +1868,8 @@ const TOUCHED_DAYS: i64 = 60;
 
 fn take_out(state: &mut crate::State, conv: &ConversationId) {
     let now = state.now;
+    let hidden_at = state.data.last_message_activity(conv).map_or(now, |a| a.max(now));
+    let is_chat = state.data.conversation(conv).is_some_and(|c| !c.is_channel());
     let ui = &mut state.ui;
     ui.sidebar.retain(|c| c != conv);
     ui.touched.remove(conv);
@@ -1875,8 +1877,8 @@ fn take_out(state: &mut crate::State, conv: &ConversationId) {
     for sec in &mut ui.sections {
         sec.members.retain(|c| c != conv);
     }
-    if state.data.conversation(conv).is_some_and(|c| !c.is_channel()) {
-        ui.hidden.insert(conv.clone(), now);
+    if is_chat {
+        ui.hidden.insert(conv.clone(), hidden_at);
     }
     ui.settings_dirty = true;
 }

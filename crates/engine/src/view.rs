@@ -1670,10 +1670,13 @@ fn current_meeting(state: &State, c: &Conversation) -> bool {
     if !c.meeting {
         return false;
     }
-    let activity = chat_activity(state, &c.id);
-    if state.ui.hidden.get(&c.id).is_some_and(|at| activity.is_none_or(|a| a <= *at)) {
+    // A future scheduled time (`meeting_at`) keeps upcoming meetings in the list, but must not
+    // override `ui.hidden`: only a newer message (or reopening the meeting) brings it back.
+    let message_activity = state.data.last_message_activity(&c.id).max(state.ui.touched.get(&c.id).copied());
+    if state.ui.hidden.get(&c.id).is_some_and(|at| message_activity.is_none_or(|a| a <= *at)) {
         return false;
     }
+    let activity = chat_activity(state, &c.id);
     activity.is_some_and(|a| state.now - a < Duration::days(MEETING_DAYS)) || state.data.unread(c).1 > 0
 }
 

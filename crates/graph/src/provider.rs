@@ -242,7 +242,9 @@ enum Job {
         message: MessageId,
         root: Option<MessageId>,
     },
-    HideChat,
+    HideChat {
+        chat_id: String,
+    },
     Profile {
         person: PersonId,
     },
@@ -909,7 +911,14 @@ impl GraphProvider {
                 self.changed(&conversation, &message, root.as_ref(), None);
                 Ok(())
             }
-            Job::HideChat => {
+            Job::HideChat { chat_id } => {
+                for map in [&mut self.chats, &mut self.previews] {
+                    if let Some(chat) = map.get_mut(&chat_id) {
+                        chat.viewpoint
+                            .get_or_insert(wire::Viewpoint { is_hidden: false, last_message_read_date_time: None })
+                            .is_hidden = true;
+                    }
+                }
                 self.out.push(ProviderEvent::Confirmed { request: "hideChat".into(), detail: "Chat hidden in Teams.".into() });
                 Ok(())
             }
@@ -2583,7 +2592,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::Subscribe { .. } | Job::RenewSubscription { .. } | Job::DeleteSubscription => "relay",
         Job::Edit { .. } => "editMessage",
         Job::Delete { .. } => "deleteMessage",
-        Job::HideChat => "hideChat",
+        Job::HideChat { .. } => "hideChat",
         Job::Profile { .. } => "loadProfile",
         Job::Pinned { .. } => "loadPinned",
         Job::ChannelInfo { .. } | Job::ChannelMembers { .. } | Job::ChannelFilesFolder { .. } | Job::ChannelFiles { .. } => "loadChannelDetails",

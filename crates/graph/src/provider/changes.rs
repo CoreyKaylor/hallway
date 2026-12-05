@@ -200,7 +200,8 @@ impl GraphProvider {
 
     /// `hideChat`: hide a chat in Teams for the signed-in user (`hideForUser`).
     pub(super) fn hide_chat(&mut self, conversation: &ConversationId) {
-        let Some(Target::Chat(id)) = self.targets.get(conversation).cloned() else {
+        let Some(target) = self.target(conversation, "hideChat", None) else { return };
+        let Target::Chat(id) = target else {
             self.out.push(ProviderEvent::Failed {
                 request: "hideChat".into(),
                 client_ref: None,
@@ -218,7 +219,7 @@ impl GraphProvider {
         };
         let body = json!({ "user": { "id": me.as_str(), "tenantId": tenant } });
         let request = Request::post_json(self.url(&format!("/chats/{}/hideForUser", seg(&id))), &body);
-        self.start(Job::HideChat, request);
+        self.start(Job::HideChat { chat_id: id }, request);
     }
 
     /// `deleteMessage`: `softDelete` (a chat's under the signed-in user).
