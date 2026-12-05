@@ -7,28 +7,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hallway_graph::{RelayFeed, RelayInput};
-use hallway_relay_protocol::{CreateChannelResponse, ResyncPayload, SseParser};
+use hallway_relay_protocol::{CreateChannelResponse, PokePayload, ResyncPayload, SseParser, WatchConversationsRequest};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::web::js_error;
 
+type WatchTarget = Arc<Mutex<Option<(String, String, String)>>>;
+
 /// Browser background SSE client implementing [`RelayFeed`].
 pub struct WebRelayFeed {
     inbox: Arc<Mutex<Vec<RelayInput>>>,
+    watch_target: WatchTarget,
+    watched: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
 }
 
 impl WebRelayFeed {
     pub fn connect(url: String, token: Option<String>) -> Self {
         let inbox = Arc::new(Mutex::new(Vec::new()));
+        let watch_target: WatchTarget = Arc::new(Mutex::new(None));
+        let watched = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let tx = Arc::clone(&inbox);
+        let wt = Arc::clone(&watch_target);
+        let wlist = Arc::clone(&watched);
         let flag = Arc::clone(&stop);
         wasm_bindgen_futures::spawn_local(async move {
-            run_web_relay(url, token, tx, flag).await;
+            run_web_relay(url, token, tx, wt, wlist, flag).await;
         });
-        Self { inbox, stop }
+        Self { inbox, watch_target, watched, stop }
     }
 }
 
@@ -42,13 +50,32 @@ impl RelayFeed for WebRelayFeed {
     fn poll(&mut self) -> Vec<RelayInput> {
         std::mem::take(&mut *self.inbox.lock().unwrap_or_else(PoisonError::into_inner))
     }
+
+    fn set_watched(&mut self, conversations: Vec<String>) {
+        *self.watched.lock().unwrap_or_else(PoisonError::into_inner) = conversations.clone();
+        let target = self.watch_target.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some((base_url, channel_id, stream_token)) = target
+            && !conversations.is_empty()
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = put_watched(&base_url, &channel_id, &stream_token, conversations).await;
+            });
+        }
+    }
 }
 
 fn push(inbox: &Arc<Mutex<Vec<RelayInput>>>, input: RelayInput) {
     inbox.lock().unwrap_or_else(PoisonError::into_inner).push(input);
 }
 
-async fn run_web_relay(raw_url: String, token: Option<String>, inbox: Arc<Mutex<Vec<RelayInput>>>, stop: Arc<AtomicBool>) {
+async fn run_web_relay(
+    raw_url: String,
+    token: Option<String>,
+    inbox: Arc<Mutex<Vec<RelayInput>>>,
+    watch_target: WatchTarget,
+    watched: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+) {
     let base_url = raw_url.trim().trim_end_matches('/').to_string();
     if !base_url.starts_with("https://") && !base_url.starts_with("http://localhost") && !base_url.starts_with("http://127.0.0.1") {
         push(&inbox, RelayInput::Reconnecting { reason: "relay URL must start with https://".into() });
@@ -66,7 +93,18 @@ async fn run_web_relay(raw_url: String, token: Option<String>, inbox: Arc<Mutex<
             None => match register_channel(&base_url, token.as_deref()).await {
                 Ok(created) => {
                     last_event_id = None;
-                    push(&inbox, RelayInput::Ready { hook_url: created.hook_url.clone() });
+                    if created.org_fanout {
+                        let cid = created.channel_id.to_string();
+                        let stok = created.stream_token.clone();
+                        *watch_target.lock().unwrap_or_else(PoisonError::into_inner) = Some((base_url.clone(), cid.clone(), stok.clone()));
+                        let existing = watched.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                        if !existing.is_empty() {
+                            let _ = put_watched(&base_url, &cid, &stok, existing).await;
+                        }
+                    } else {
+                        *watch_target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    }
+                    push(&inbox, RelayInput::Ready { hook_url: created.hook_url.clone(), org_fanout: created.org_fanout });
                     channel = Some(created.clone());
                     created
                 }
@@ -220,6 +258,11 @@ async fn stream_once(
             }
             match frame.event.as_deref().unwrap_or("notification") {
                 "notification" => push(inbox, RelayInput::Notification { payload: frame.data }),
+                "poke" => {
+                    if let Ok(poke) = serde_json::from_str::<PokePayload>(&frame.data) {
+                        push(inbox, RelayInput::Poke { conversation: poke.conversation, change_type: poke.change_type });
+                    }
+                }
                 "resync" => {
                     let reason = serde_json::from_str::<ResyncPayload>(&frame.data).map(|r| r.reason).unwrap_or_else(|_| "resync".into());
                     push(inbox, RelayInput::Resync { reason });
@@ -229,6 +272,23 @@ async fn stream_once(
             }
         }
     }
+}
+
+async fn put_watched(base_url: &str, channel_id: &str, stream_token: &str, conversations: Vec<String>) -> Result<(), String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let init = web_sys::RequestInit::new();
+    init.set_method("PUT");
+    init.set_mode(web_sys::RequestMode::Cors);
+    let headers = web_sys::Headers::new().map_err(|e| js_error(&e))?;
+    headers.set("Content-Type", "application/json").map_err(|e| js_error(&e))?;
+    headers.set("Authorization", &format!("Bearer {stream_token}")).map_err(|e| js_error(&e))?;
+    init.set_headers(&headers);
+    let payload = serde_json::to_vec(&WatchConversationsRequest { conversations }).map_err(|e| e.to_string())?;
+    init.set_body(&js_sys::Uint8Array::from(payload.as_slice()));
+    let url = format!("{base_url}/v1/channels/{channel_id}/watch");
+    let req = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|e| js_error(&e))?;
+    let _ = JsFuture::from(window.fetch_with_request(&req)).await.map_err(|e| js_error(&e))?;
+    Ok(())
 }
 
 async fn sleep_ms(ms: i32) {

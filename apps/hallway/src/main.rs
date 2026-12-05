@@ -214,10 +214,22 @@ return out"#;
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let (manager, host, _) =
-        AccountManager::start(LaunchOptions { scenario: args.scenario, client_id: args.client_id, tenant: args.tenant, theme: args.theme })?;
-    // The window, once it exists: a control request wakes it, so it needn't look every frame.
+    // The window, once it exists: relay pushes and control requests wake it immediately instead
+    // of waiting for the idle repaint timer.
     let window: Arc<OnceLock<egui::Context>> = Arc::default();
+    let relay_window = window.clone();
+    let relay_wake: hallway_net::WakeCallback = Arc::new(move || {
+        if let Some(ctx) = relay_window.get() {
+            ctx.request_repaint();
+        }
+    });
+    let (manager, host, _) = AccountManager::start(LaunchOptions {
+        scenario: args.scenario,
+        client_id: args.client_id,
+        tenant: args.tenant,
+        theme: args.theme,
+        wake: Some(relay_wake),
+    })?;
     let server = match args.control {
         Some(port) => {
             let w = window.clone();

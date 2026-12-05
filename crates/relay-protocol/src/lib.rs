@@ -16,5 +16,5 @@ pub use sse::{SseFrame, SseParser, format_sse_frame};
 pub use token::{ChannelId, HookSecret, KeyRing, TokenError, VerifiedHook, parse_secret};
 pub use wire::{
     CreateChannelRequest, CreateChannelResponse, GraphEncryptedContent, GraphNotification, GraphNotificationEnvelope, GraphResourceData,
-    PROTOCOL_VERSION, ReconnectPayload, RenewChannelResponse, ResyncPayload,
+    PROTOCOL_VERSION, PokePayload, ReconnectPayload, RenewChannelResponse, ResyncPayload, WatchConversationsRequest, parse_graph_conversation_id,
 };

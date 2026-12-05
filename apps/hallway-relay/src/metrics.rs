@@ -14,6 +14,9 @@ pub struct Metrics {
     pub webhooks_accepted: AtomicU64,
     pub webhooks_rejected: AtomicU64,
     pub webhooks_rate_limited: AtomicU64,
+    pub tenant_webhooks_accepted: AtomicU64,
+    pub tenant_webhooks_rejected: AtomicU64,
+    pub pokes_sent: AtomicU64,
     pub resyncs_sent: AtomicU64,
 }
 
@@ -50,6 +53,15 @@ impl Metrics {
         let _ = writeln!(out, "# HELP hallway_relay_resyncs_sent_total SSE resync frames emitted due to lag or replay gaps.");
         let _ = writeln!(out, "# TYPE hallway_relay_resyncs_sent_total counter");
         let _ = writeln!(out, "hallway_relay_resyncs_sent_total {}", self.resyncs_sent.load(Ordering::Relaxed));
+
+        let _ = writeln!(out, "# HELP hallway_relay_tenant_webhooks_total Org fan-out Graph webhook deliveries.");
+        let _ = writeln!(out, "# TYPE hallway_relay_tenant_webhooks_total counter");
+        let _ = writeln!(out, "hallway_relay_tenant_webhooks_total{{result=\"accepted\"}} {}", self.tenant_webhooks_accepted.load(Ordering::Relaxed));
+        let _ = writeln!(out, "hallway_relay_tenant_webhooks_total{{result=\"rejected\"}} {}", self.tenant_webhooks_rejected.load(Ordering::Relaxed));
+
+        let _ = writeln!(out, "# HELP hallway_relay_pokes_sent_total Lightweight conversation pokes fanned out to watching channels.");
+        let _ = writeln!(out, "# TYPE hallway_relay_pokes_sent_total counter");
+        let _ = writeln!(out, "hallway_relay_pokes_sent_total {}", self.pokes_sent.load(Ordering::Relaxed));
 
         out
     }

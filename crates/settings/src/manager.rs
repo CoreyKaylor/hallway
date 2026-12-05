@@ -8,13 +8,13 @@
 use hallway_auth::Config;
 use hallway_automation::Host;
 use hallway_engine::{AccountAction, AccountMode, AccountProfileState, AccountState, Session};
-use hallway_net::{Keychain, RelayClientConfig, RelayKeychain, SignInHandle, SignInUpdate, SystemClock};
+use hallway_net::{Keychain, RelayClientConfig, RelayKeychain, SignInHandle, SignInUpdate, SystemClock, WakeCallback};
 use hallway_provider::{CapabilitySet, PROTOCOL_VERSION, Provider, ProviderEvent, ProviderInfo, ProviderRequest};
 
 use crate::{AccountProfile, Settings, saved};
 
 /// Launch options parsed by the desktop or terminal binary.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct LaunchOptions {
     /// Explicit `--scenario <name>` (offline fixture/demo mode). `None` launches account-managed mode.
     pub scenario: Option<String>,
@@ -24,6 +24,20 @@ pub struct LaunchOptions {
     pub tenant: Option<String>,
     /// Optional `--theme` override.
     pub theme: Option<String>,
+    /// Optional UI wakeup callback fired when a live relay event arrives.
+    pub wake: Option<WakeCallback>,
+}
+
+impl std::fmt::Debug for LaunchOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchOptions")
+            .field("scenario", &self.scenario)
+            .field("client_id", &self.client_id)
+            .field("tenant", &self.tenant)
+            .field("theme", &self.theme)
+            .field("wake", &self.wake.is_some())
+            .finish()
+    }
 }
 
 /// Zero-I/O placeholder provider used while the user is on the Welcome / Sign-In screen.
@@ -55,6 +69,7 @@ pub struct AccountManager {
     managed: bool,
     cli_client_id: Option<String>,
     cli_tenant: Option<String>,
+    wake: Option<WakeCallback>,
     in_flight: Option<InFlightSignIn>,
 }
 
@@ -66,7 +81,7 @@ impl AccountManager {
     pub fn start(opts: LaunchOptions) -> Result<(Self, Host, Vec<String>), String> {
         let (settings, problems) = Settings::open();
         let managed = opts.scenario.is_none();
-        let mut manager = Self { settings, managed, cli_client_id: opts.client_id, cli_tenant: opts.tenant, in_flight: None };
+        let mut manager = Self { settings, managed, cli_client_id: opts.client_id, cli_tenant: opts.tenant, wake: opts.wake, in_flight: None };
 
         let mut host = if let Some(scenario) = opts.scenario {
             manager.settings.keep_saved_in(None);
@@ -221,7 +236,8 @@ impl AccountManager {
 
     fn live_graph_host(&self, profile: &AccountProfile, config: Config, tokens: hallway_auth::Tokens) -> Host {
         let relay = self.resolve_relay();
-        let provider = hallway_net::with_web_previews(hallway_net::graph_provider_with_relay(&profile.id, config, tokens, relay));
+        let provider =
+            hallway_net::with_web_previews(hallway_net::graph_provider_with_relay_wake(&profile.id, config, tokens, relay, self.wake.clone()));
         let session = Session::new(SystemClock);
         let mut host = Host::new(session, Box::new(provider), "graph");
         host.local_files = true;

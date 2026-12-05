@@ -17,8 +17,8 @@ mod live;
 mod relay;
 use changes::Reads;
 use live::Live;
-use relay::{RELAY_PRESENCE_SAFETY_SECONDS, RelayState, SubTarget};
 pub use relay::{RelayFeed, RelayInput, RelayStatus};
+use relay::{RelayState, SubTarget, relay_presence_safety_seconds};
 
 /// Graph v1.0.
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
@@ -38,6 +38,10 @@ const MAX_PUMP: usize = 64;
 const MAX_RETRY_AFTER: i64 = 120;
 /// How often watched people's availability is checked without live updates.
 const PRESENCE_EVERY_SECONDS: i64 = 60;
+/// Gentle periodic calendar refresh while the user is Active (15 minutes).
+const CALENDAR_EVERY_SECONDS: i64 = 900;
+/// Wall-clock gap between consecutive `poll()` calls that indicates the host slept (3 minutes).
+const SLEEP_JUMP_SECONDS: i64 = 180;
 
 /// Teams whose channels are listed at once while the person works: few, so what they ask for
 /// (opening a conversation, sending) never waits long behind the listing.
@@ -417,6 +421,9 @@ pub struct GraphProvider {
     previews: HashMap<String, wire::Chat>,
     /// Teams meetings found on the user's calendar (`/me/calendarView`), keyed by chat id.
     calendar: HashMap<String, CalendarMeeting>,
+    calendar_at: Option<DateTime<Utc>>,
+    calendar_denied: bool,
+    last_poll_at: Option<DateTime<Utc>>,
     me: Option<PersonId>,
     tenant: Option<String>,
     targets: HashMap<ConversationId, Target>,
@@ -518,6 +525,9 @@ impl GraphProvider {
             chats: HashMap::new(),
             previews: HashMap::new(),
             calendar: HashMap::new(),
+            calendar_at: None,
+            calendar_denied: false,
+            last_poll_at: None,
             me: None,
             tenant: None,
             targets: HashMap::new(),
@@ -765,6 +775,7 @@ impl GraphProvider {
             // Calendar enrichment is best-effort: tenants or existing tokens without
             // `Calendars.Read` silently keep chat-listed meetings without failing the listing.
             Job::CalendarView { round } => {
+                self.calendar_denied = true;
                 self.finish_calendar(round);
             }
             // Associated teams (via shared channels) are best-effort: never fail the snapshot if
@@ -1413,7 +1424,7 @@ impl GraphProvider {
     /// then the provider asks every minute.
     fn check_presence(&mut self) {
         let now = self.clock.now();
-        let every = if self.relay.covers_presence() { RELAY_PRESENCE_SAFETY_SECONDS } else { PRESENCE_EVERY_SECONDS };
+        let every = if self.relay.covers_presence() { relay_presence_safety_seconds(self.live.activity) } else { PRESENCE_EVERY_SECONDS };
         let due = self.presence_at.is_none_or(|at| now - at >= Duration::seconds(every));
         let asking = self.inflight.values().any(|c| matches!(c.job, Job::Presence));
         if self.watched.is_empty() || !due || asking || self.tokens.is_none() || self.build.is_some() {
@@ -1424,6 +1435,25 @@ impl GraphProvider {
         let base = self.base.clone();
         for chunk in self.watched.clone().chunks(PRESENCE_BATCH) {
             self.start(Job::Presence, Request::post_json(format!("{base}/communications/getPresencesByUserId"), &json!({ "ids": chunk })));
+        }
+    }
+
+    /// Gently refresh `/me/calendarView` while the user is Active so newly scheduled or moved
+    /// meetings and 2-minute reminders appear without a manual refresh.
+    fn check_calendar(&mut self) {
+        if self.calendar_denied
+            || !self.live.watching
+            || self.live.activity != hallway_provider::Activity::Active
+            || self.listing.running
+            || self.listing.calendar_calls > 0
+            || self.tokens.is_none()
+            || self.build.is_some()
+        {
+            return;
+        }
+        let Some(last) = self.calendar_at else { return };
+        if self.clock.now() - last >= Duration::seconds(CALENDAR_EVERY_SECONDS) {
+            self.start_calendar(self.listing.round);
         }
     }
 
@@ -1467,6 +1497,7 @@ impl GraphProvider {
         for (list, url) in next {
             self.start(Job::MoreChats { list, round }, Request::get(url));
         }
+        self.calendar_denied = false;
         self.start_calendar(round);
         self.pump_listing();
     }
@@ -1478,6 +1509,7 @@ impl GraphProvider {
         self.listing.calendar_pages = 0;
         self.listing.calendar_calls = 1;
         let now = self.clock.now();
+        self.calendar_at = Some(now);
         let start = (now - Duration::days(CALENDAR_PAST_DAYS)).min(self.listing.since.unwrap_or(now));
         let end = now + Duration::days(CALENDAR_AHEAD_DAYS);
         let fmt = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -2488,11 +2520,21 @@ impl Provider for GraphProvider {
     }
 
     fn poll(&mut self) -> Vec<ProviderEvent> {
+        let now = self.clock.now();
+        if self.relay.configured()
+            && let Some(prev) = self.last_poll_at
+            && now - prev > Duration::seconds(SLEEP_JUMP_SECONDS)
+        {
+            self.expire_stale_subscriptions(now);
+            self.trigger_resync_check();
+        }
+        self.last_poll_at = Some(now);
         self.poll_relay();
         if !self.photos.is_empty() {
             self.send_photos();
         }
         self.check_presence();
+        self.check_calendar();
         self.check_live();
         self.flush_reads(false);
         let now = self.clock.now();

@@ -16,17 +16,28 @@ use serde_json::json;
 use super::{AllowAll, TestClock, row, t0, tenant, tokens};
 
 #[derive(Clone, Default)]
-struct ScriptedFeed(Arc<Mutex<Vec<RelayInput>>>);
+struct ScriptedFeed {
+    inputs: Arc<Mutex<Vec<RelayInput>>>,
+    watched: Arc<Mutex<Vec<Vec<String>>>>,
+}
 
 impl ScriptedFeed {
     fn push(&self, input: RelayInput) {
-        self.0.lock().unwrap().push(input);
+        self.inputs.lock().unwrap().push(input);
+    }
+
+    fn watched_updates(&self) -> Vec<Vec<String>> {
+        self.watched.lock().unwrap().clone()
     }
 }
 
 impl RelayFeed for ScriptedFeed {
     fn poll(&mut self) -> Vec<RelayInput> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut *self.inputs.lock().unwrap())
+    }
+
+    fn set_watched(&mut self, conversations: Vec<String>) {
+        self.watched.lock().unwrap().push(conversations);
     }
 }
 
@@ -73,7 +84,7 @@ fn relay_e2e_encrypted_chat_and_presence_arrive_without_extra_graph_get() {
     session.settle(&mut provider);
 
     // Relay becomes ready with a signed hook URL.
-    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into() });
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: false });
     session.settle(&mut provider);
 
     assert!(provider.info().capabilities.has(Capability::Realtime));
@@ -215,7 +226,7 @@ fn relay_chats_all_403_falls_back_to_per_chat_and_disconnect_restores_polling() 
     session.execute("nav.select", &json!({"conversation": "c-group"})).unwrap();
     session.settle(&mut provider);
 
-    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into() });
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: false });
     session.settle(&mut provider);
 
     // Fallback created a per-chat subscription for /chats/c-group/messages.
@@ -243,4 +254,105 @@ fn relay_chats_all_403_falls_back_to_per_chat_and_disconnect_restores_polling() 
     assert!(matches!(provider.relay_status(), RelayStatus::Reconnecting { .. }));
     let checks_after_disconnect = seen.lock().unwrap().iter().filter(|r| r.url.contains("/chats/c-group/messages")).count();
     assert!(checks_after_disconnect > checks_while_live_after, "disconnect immediately triggers catch-up check");
+}
+
+#[test]
+fn org_fanout_skips_chat_channel_subs_suppresses_polls_and_fetches_on_poke() {
+    let seed = [0x91; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+
+    let poked_page = json!({
+        "value": [{
+            "id": "m-poked-1",
+            "chatId": "c-group",
+            "messageType": "message",
+            "createdDateTime": "2026-11-24T15:31:00Z",
+            "lastModifiedDateTime": "2026-11-24T15:31:00Z",
+            "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+            "body": {"contentType": "html", "content": "<p>Fetched right after org poke!</p>"}
+        }]
+    });
+
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Get, "/me/calendarView?", 200, &json!({"value": []}).to_string())
+        .on(Method::Post, "/v1.0/subscriptions", 201, &json!({"id": "sub-presence", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string())
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        // Filtered check triggered by the org fan-out poke returns the new message.
+        .instead(Method::Get, "/chats/c-group/messages?$top=50&$orderby=lastModifiedDateTime", 200, &poked_page.to_string());
+
+    let seen = transport.seen.clone();
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+
+    // Load both a chat and a channel so both are in `live.loaded`.
+    session.execute("nav.select", &json!({"conversation": "c-group"})).unwrap();
+    session.settle(&mut provider);
+    session.execute("nav.select", &json!({"conversation": "t-1/ch-gen"})).unwrap();
+    session.settle(&mut provider);
+
+    // Org fan-out relay connects.
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: true });
+    session.settle(&mut provider);
+
+    assert!(matches!(provider.relay_status(), RelayStatus::Live { org_fanout: true, presence: true, chats: 0, channels: 0, chats_all: false, .. }));
+
+    // Client created ONLY the presence subscription (zero per-chat or per-channel subs).
+    let sub_resources: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == Method::Post && r.url.ends_with("/v1.0/subscriptions"))
+        .map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body.clone().unwrap_or_default()).unwrap()["resource"].as_str().unwrap_or("").to_string()
+        })
+        .collect();
+    assert_eq!(sub_resources.len(), 1, "only presence subscription created in org fan-out mode: {sub_resources:?}");
+    assert!(sub_resources[0].contains("/communications/presences"));
+
+    // Watched conversation list was sent to the relay feed.
+    let watched = feed.watched_updates();
+    assert!(!watched.is_empty(), "org fan-out pushes watched conversations to relay");
+    assert!(watched.last().unwrap().iter().any(|c| c == "c-group"));
+    assert!(watched.last().unwrap().iter().any(|c| c == "t-1/ch-gen"));
+
+    // Switching back to an already-loaded conversation while org fan-out is live skips redundant GET.
+    let gets_before_switch = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/chats/c-group/messages")).count();
+    session.execute("nav.select", &json!({"conversation": "c-group"})).unwrap();
+    session.settle(&mut provider);
+    let gets_after_switch = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/chats/c-group/messages")).count();
+    assert_eq!(gets_after_switch, gets_before_switch, "switching loaded chats with live org fan-out does not immediately re-poll");
+
+    // 130s passing does NOT trigger routine background channel polling in org fan-out mode.
+    let chan_gets_before = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/channels/ch-gen/messages")).count();
+    clock.advance(Duration::seconds(130));
+    session.settle(&mut provider);
+    let chan_gets_after = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/channels/ch-gen/messages")).count();
+    assert_eq!(chan_gets_after, chan_gets_before, "org fan-out disables routine round-robin channel polling");
+
+    // Receiving a Poke immediately runs a single filtered GET and delivers the message to the timeline.
+    feed.push(RelayInput::Poke { conversation: "c-group".into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
+    let tl = session.view().timeline.expect("timeline");
+    assert!(
+        tl.rows.iter().any(|row| matches!(row, TimelineRow::Message(m) if m.body.contains("Fetched right after org poke!"))),
+        "poke fetched and delivered the new message"
+    );
+
+    // Simulating a laptop wake clock jump (> 180s) triggers an immediate catch-up resync (including channels).
+    clock.advance(Duration::seconds(200));
+    session.settle(&mut provider);
+    let chan_gets_after_wake = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/channels/ch-gen/messages")).count();
+    assert!(chan_gets_after_wake > chan_gets_after, "sleep/wake clock jump triggers catch-up check across loaded channels");
 }

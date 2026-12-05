@@ -59,6 +59,7 @@ fn test_config(tokens: &[&str], ring_capacity: usize, hook_burst: u32) -> RelayC
         key_ring: KeyRing::single(HookSecret::from_bytes([0x55; 32])),
         ephemeral_secret: false,
         max_channels: 1000,
+        max_watched_per_channel: 500,
         default_channel_ttl: Duration::from_secs(3600),
         idle_evict: Duration::from_secs(60),
         ring_capacity,
@@ -70,6 +71,7 @@ fn test_config(tokens: &[&str], ring_capacity: usize, hook_burst: u32) -> RelayC
         cors_origins: vec!["*".into()],
         metrics_addr: None,
         tls: None,
+        org_graph: None,
     }
 }
 
@@ -438,4 +440,155 @@ async fn end_to_end_native_relay_feed_drives_graph_provider_and_session() {
 
     relay.stop().await;
     result.expect("e2e blocking task");
+}
+
+#[tokio::test]
+async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and_cleans_up() {
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path as AxumPath, State as AxumState};
+    use axum::http::StatusCode;
+    use axum::routing::{delete as axum_delete, get as axum_get, post as axum_post};
+    use axum::{Json, Router};
+    use hallway_relay::config::OrgGraphConfig;
+    use hallway_relay_protocol::{PokePayload, WatchConversationsRequest};
+    use serde_json::json;
+
+    #[derive(Default)]
+    struct MockGraph {
+        created: Mutex<Vec<serde_json::Value>>,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    let mock = Arc::new(MockGraph::default());
+    let mock_router = Router::new()
+        .route("/oauth2/v2.0/token", axum_post(|| async { Json(json!({"access_token": "mock-app-token", "expires_in": 3600})) }))
+        .route(
+            "/v1.0/subscriptions",
+            axum_get(|| async {
+                Json(json!({
+                    "value": [{"id": "sub-stale", "resource": "/chats/getAllMessages"}]
+                }))
+            })
+            .post(|AxumState(m): AxumState<Arc<MockGraph>>, Json(body): Json<serde_json::Value>| async move {
+                let mut created = m.created.lock().expect("lock");
+                let idx = created.len() + 1;
+                created.push(body);
+                (StatusCode::CREATED, Json(json!({"id": format!("sub-live-{idx}"), "expirationDateTime": "2026-12-06T12:00:00Z"})))
+            }),
+        )
+        .route(
+            "/v1.0/subscriptions/{id}",
+            axum_delete(|AxumState(m): AxumState<Arc<MockGraph>>, AxumPath(id): AxumPath<String>| async move {
+                m.deleted.lock().expect("lock").push(id);
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .with_state(Arc::clone(&mock));
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock graph");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let mut cfg = test_config(&["org-token"], 16, 100);
+    cfg.org_graph = Some(OrgGraphConfig {
+        tenant_id: "tenant-1".into(),
+        client_id: "client-1".into(),
+        client_secret: "secret-1".into(),
+        sub_ttl: Duration::from_secs(3600),
+        graph_base_url: format!("http://{mock_addr}/v1.0"),
+        token_url: format!("http://{mock_addr}/oauth2/v2.0/token"),
+    });
+    let relay = RunningRelay::start(cfg).await;
+
+    // Wait for startup reconciliation + creation of both tenant-wide subscriptions.
+    for _ in 0..100 {
+        if mock.created.lock().expect("lock").len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let created = mock.created.lock().expect("lock").clone();
+    assert_eq!(created.len(), 2, "created /chats/getAllMessages and /teams/getAllMessages: {created:?}");
+    assert!(created.iter().all(|c| c["includeResourceData"] == json!(false)), "org fan-out never requests message bodies");
+    assert!(mock.deleted.lock().expect("lock").contains(&"sub-stale".to_string()), "startup reconciled stale subscription");
+
+    let tenant_hook_url = created[0]["notificationUrl"].as_str().expect("tenant hook url").to_string();
+    let client_state = created[0]["clientState"].as_str().expect("clientState").to_string();
+
+    let base_url = relay.url("");
+    let fanout_check = tokio::task::spawn_blocking(move || {
+        let agent = http_agent();
+
+        // Validation handshake on the tenant webhook URL echoes validationToken.
+        let mut val = agent.post(format!("{tenant_hook_url}?validationToken=tenant-ok")).send("").expect("validate");
+        assert_eq!(val.status().as_u16(), 200);
+        assert_eq!(val.body_mut().read_to_string().expect("body"), "tenant-ok");
+
+        // Two separate users register channels and both watch the same shared channel `t1/c1`.
+        let register = || -> CreateChannelResponse {
+            let mut resp = agent
+                .post(format!("{base_url}/v1/channels"))
+                .header("Authorization", "Bearer org-token")
+                .header("Content-Type", "application/json")
+                .send("{}")
+                .expect("create");
+            assert_eq!(resp.status().as_u16(), 201);
+            let ch: CreateChannelResponse = serde_json::from_str(&resp.body_mut().read_to_string().expect("json")).expect("parse");
+            assert!(ch.org_fanout, "org fan-out advertised to clients");
+            let watch = agent
+                .put(format!("{base_url}/v1/channels/{}/watch", ch.channel_id))
+                .header("Authorization", format!("Bearer {}", ch.stream_token))
+                .header("Content-Type", "application/json")
+                .send(serde_json::to_string(&WatchConversationsRequest { conversations: vec!["t1/c1".into()] }).expect("json").as_str())
+                .expect("watch");
+            assert_eq!(watch.status().as_u16(), 204);
+            ch
+        };
+        let ch1 = register();
+        let ch2 = register();
+
+        let mut sse1 =
+            agent.get(format!("{base_url}{}", ch1.stream_url)).header("Authorization", format!("Bearer {}", ch1.stream_token)).call().expect("sse1");
+        let mut sse2 =
+            agent.get(format!("{base_url}{}", ch2.stream_url)).header("Authorization", format!("Bearer {}", ch2.stream_token)).call().expect("sse2");
+
+        // Single Graph webhook delivery fans out `event: poke` to BOTH clients watching `t1/c1`.
+        let envelope = GraphNotificationEnvelope {
+            value: vec![GraphNotification {
+                subscription_id: "sub-live-2".into(),
+                client_state: Some(client_state),
+                change_type: Some("created".into()),
+                resource: Some("teams('t1')/channels('c1')/messages('m-42')".into()),
+                ..GraphNotification::default()
+            }],
+            validation_tokens: Vec::new(),
+        };
+        let hook = agent
+            .post(&tenant_hook_url)
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_string(&envelope).expect("json").as_str())
+            .expect("post tenant hook");
+        assert_eq!(hook.status().as_u16(), 202);
+
+        for sse in [&mut sse1, &mut sse2] {
+            let frames = read_sse_frames(sse, 1);
+            assert_eq!(frames[0].event.as_deref(), Some("poke"));
+            let poke: PokePayload = serde_json::from_str(&frames[0].data).expect("poke json");
+            assert_eq!(poke.conversation, "t1/c1");
+            assert_eq!(poke.change_type.as_deref(), Some("created"));
+        }
+    })
+    .await;
+
+    relay.stop().await;
+    fanout_check.expect("fanout task");
+
+    let deleted = mock.deleted.lock().expect("lock").clone();
+    assert!(deleted.contains(&"sub-live-1".to_string()), "shutdown deleted first tenant sub: {deleted:?}");
+    assert!(deleted.contains(&"sub-live-2".to_string()), "shutdown deleted second tenant sub: {deleted:?}");
+    mock_task.abort();
 }

@@ -33,20 +33,45 @@ a tenant restricts a delegated subscription.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /v1/channels` | `Bearer <RELAY_TOKEN>` (optional when unauthenticated mode is enabled) | Register a channel; returns `channelId`, `hookToken`, `hookUrl`, `streamUrl`, `streamToken`, `expiresAt`. |
+| `POST /v1/channels` | `Bearer <RELAY_TOKEN>` (optional when unauthenticated mode is enabled) | Register a channel; returns `channelId`, `hookToken`, `hookUrl`, `streamUrl`, `streamToken`, `expiresAt`, `orgFanout`. |
 | `POST /v1/channels/{id}/renew` | `Bearer <streamToken>` | Extend channel expiry and mint a fresh `hookToken` without dropping the SSE stream. |
+| `PUT /v1/channels/{id}/watch` | `Bearer <streamToken>` | Register canonical conversation IDs (`chat_id` or `team_id/channel_id`) to receive org fan-out `poke` events for. |
 | `DELETE /v1/channels/{id}` | `Bearer <streamToken>` | Tear down the channel and free memory immediately. |
 | `GET /v1/stream/{id}` | `Bearer <streamToken>` | SSE stream (`text/event-stream`). Supports `Last-Event-ID` replay from the channel's bounded ring buffer; sends `: keepalive` every 25s. |
-| `POST /hook/{hookToken}` | HMAC signature on `hookToken` | Public Microsoft Graph webhook and lifecycle endpoint (`200 text/plain` for `?validationToken=`, `202 Accepted` for deliveries). |
+| `POST /hook/{hookToken}` | HMAC signature on `hookToken` | Public Microsoft Graph webhook and lifecycle endpoint for per-client subscriptions (`200 text/plain` for `?validationToken=`, `202 Accepted` for deliveries). |
+| `POST /hook/tenant/{token}` | Startup random secret path + `clientState` | Org-wide Graph webhook endpoint when tenant fan-out mode is enabled (`includeResourceData: false`). |
 | `GET /healthz`, `GET /readyz` | None | Liveness and readiness probes. |
-| `GET /metrics` | Separate internal listener (`--metrics-addr`) | Prometheus text metrics (active channels, streams, webhook rate, lag/resync count, rate-limit hits). |
+| `GET /metrics` | Separate internal listener (`--metrics-addr`) | Prometheus text metrics (active channels, streams, webhook rate, pokes sent, lag/resync count, rate-limit hits). |
 
 SSE event types:
 
-- `notification` (`id: <u64>`): Raw Microsoft Graph webhook JSON envelope.
-- `resync`: Sent when a client's `Last-Event-ID` aged out of the ring buffer or a slow consumer
-  lagged behind; tells the client to run one immediate catch-up check.
+- `notification` (`id: <u64>`): Raw Microsoft Graph webhook JSON envelope (delegated subscriptions such as presence).
+- `poke` (`id: <u64>`): Lightweight org fan-out signal (`{ "conversation": "...", "changeType": "created" }`) carrying no message body; clients immediately fetch the conversation delta directly from Microsoft Graph using their own delegated token.
+- `resync`: Sent when a client's `Last-Event-ID` aged out of the ring buffer, a slow consumer lagged behind, or Graph reported a `missed` / `subscriptionRemoved` lifecycle event; tells the client to run one immediate catch-up check.
 - `reconnect`: Sent during graceful shutdown so connected clients reconnect promptly.
+
+## Multi-user organization fan-out mode
+
+Microsoft Graph enforces a hard limit of **1 active subscription per `(app, chat)` or `(app, channel)`** across a tenant, plus a cumulative **10,000 Teams subscription** tenant cap. For an organization where multiple people share channels or chats, configure `hallway-relay` with an internal Entra app registration holding admin-consented Application permissions (`Chat.Read.All` and `ChannelMessage.Read.All`):
+
+```sh
+RELAY_PUBLIC_URL=https://relay.example.com \
+RELAY_TOKENS=replace-with-a-random-token \
+RELAY_SECRET=$(openssl rand -hex 32) \
+RELAY_TENANT_ID=<tenant-id> \
+RELAY_CLIENT_ID=<app-id> \
+RELAY_CLIENT_SECRET=<app-secret> \
+RELAY_GRAPH_SUB_TTL_MINUTES=1440 \
+hallway-relay --listen 0.0.0.0:8080
+```
+
+For local testing over Tailscale Funnel, use a shorter TTL (e.g., `RELAY_GRAPH_SUB_TTL_MINUTES=60`); `hallway-relay` reconciles any stale `/chats/getAllMessages` or `/teams/getAllMessages` subscriptions owned by its app on startup and deletes them on graceful shutdown.
+
+In org fan-out mode:
+
+- `hallway-relay` maintains just **2** Graph subscriptions for the entire organization (`/chats/getAllMessages` and `/teams/getAllMessages`) with **`includeResourceData: false`** so message bodies never touch the relay.
+- Each connected Hallway client receives `orgFanout: true`, skips creating per-chat and per-channel Graph subscriptions, keeps its **1** delegated E2E-encrypted presence subscription (up to 650 watched people), and registers its watched conversation IDs via `PUT /v1/channels/{id}/watch`.
+- Total Graph subscriptions for a 680-user org stay at **682** (`2` message + `680` presence), with zero collisions and sub-second delivery.
 
 ## Hosting & deployment (`deploy/relay/`)
 

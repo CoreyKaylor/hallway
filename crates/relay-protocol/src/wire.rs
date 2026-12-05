@@ -41,6 +41,32 @@ pub struct CreateChannelResponse {
     pub stream_token: String,
     /// When the channel and its `hook_token` expire unless renewed.
     pub expires_at: DateTime<Utc>,
+    /// True when the relay maintains org-wide Graph message subscriptions (`/chats/getAllMessages`
+    /// and `/teams/getAllMessages`) and fans out lightweight `poke` events instead of per-client
+    /// chat/channel subscriptions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub org_fanout: bool,
+}
+
+/// Request body for `PUT /v1/channels/{id}/watch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchConversationsRequest {
+    /// Canonical conversation IDs (`chat_id` or `team_id/channel_id`) to receive `poke` events for.
+    #[serde(default)]
+    pub conversations: Vec<String>,
+}
+
+/// Payload for SSE `event: poke`: lightweight notification that a conversation changed on Graph
+/// without passing message bodies through the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PokePayload {
+    /// Canonical conversation ID (`chat_id` or `team_id/channel_id`).
+    pub conversation: String,
+    /// Graph change type (`"created"`, `"updated"`, `"deleted"`), if supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_type: Option<String>,
 }
 
 /// Response body from `POST /v1/channels/{id}/renew`.
@@ -126,4 +152,107 @@ pub struct GraphEncryptedContent {
     /// Optional thumbprint reported by Graph.
     #[serde(default)]
     pub encryption_certificate_thumbprint: Option<String>,
+}
+
+/// Extract Hallway's canonical conversation ID (`chat_id` or `team_id/channel_id`) from a
+/// Microsoft Graph notification `resource` or `resourceData.@odata.id` string.
+///
+/// Recognizes OData parenthesized (`chats('id')/...`, `teams('t')/channels('c')/...`) and
+/// slash-delimited (`chats/id/...`, `teams/t/channels/c/...`) forms, with or without a leading
+/// `https://graph.microsoft.com/v1.0/` or `users('...')/` prefix.
+#[must_use]
+pub fn parse_graph_conversation_id(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if let Some((_, after)) = s.split_once("/v1.0/") {
+        s = after;
+    } else if let Some((_, after)) = s.split_once("/beta/") {
+        s = after;
+    }
+    s = s.trim_start_matches('/');
+    // Strip optional `users('...')/` or `users/.../` prefix.
+    if let Some(rest) = s.strip_prefix("users('") {
+        let (_, after) = rest.split_once("')/")?;
+        s = after;
+    } else if let Some(rest) = s.strip_prefix("users/") {
+        let (_, after) = rest.split_once('/')?;
+        s = after;
+    }
+
+    if let Some((chat_id, _)) = take_odata_segment(s, "chats") {
+        return (!chat_id.is_empty()).then_some(chat_id);
+    }
+    if let Some((team_id, rest)) = take_odata_segment(s, "teams")
+        && let Some((channel_id, _)) = take_odata_segment(rest, "channels")
+        && !team_id.is_empty()
+        && !channel_id.is_empty()
+    {
+        return Some(format!("{team_id}/{channel_id}"));
+    }
+    None
+}
+
+fn take_odata_segment<'a>(input: &'a str, name: &str) -> Option<(String, &'a str)> {
+    let rest = input.strip_prefix(name)?;
+    if let Some(after_open) = rest.strip_prefix("('") {
+        let (id, tail) = after_open.split_once("')")?;
+        let next = tail.strip_prefix('/').unwrap_or(tail);
+        return Some((percent_decode(id), next));
+    }
+    if let Some(after_slash) = rest.strip_prefix('/') {
+        let (id, next) = match after_slash.split_once('/') {
+            Some((id, tail)) => (id, tail),
+            None => (after_slash, ""),
+        };
+        return Some((percent_decode(id), next));
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_graph_conversation_id;
+
+    #[test]
+    fn parses_chat_and_channel_odata_and_slash_resources() {
+        assert_eq!(parse_graph_conversation_id("chats('19:abc@thread.v2')/messages('123')").as_deref(), Some("19:abc@thread.v2"));
+        assert_eq!(parse_graph_conversation_id("/chats/19:abc@thread.v2/messages/123").as_deref(), Some("19:abc@thread.v2"));
+        assert_eq!(parse_graph_conversation_id("users('u-1')/chats('19:abc%40thread.v2')/messages('1')").as_deref(), Some("19:abc@thread.v2"));
+        assert_eq!(
+            parse_graph_conversation_id("teams('team-1')/channels('19:chan@thread.tacv2')/messages('m1')/replies('r1')").as_deref(),
+            Some("team-1/19:chan@thread.tacv2")
+        );
+        assert_eq!(parse_graph_conversation_id("https://graph.microsoft.com/v1.0/teams/t1/channels/c1/messages/m1").as_deref(), Some("t1/c1"));
+        assert_eq!(parse_graph_conversation_id("communications/presences/u-1"), None);
+    }
 }

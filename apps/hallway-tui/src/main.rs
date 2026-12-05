@@ -155,6 +155,7 @@ fn run(args: Args) -> Result<(), String> {
         client_id: args.client_id,
         tenant: args.tenant,
         theme: args.theme,
+        wake: None,
     })?;
     let server = match args.control {
         Some(port) => {

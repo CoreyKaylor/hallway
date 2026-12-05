@@ -27,7 +27,7 @@ use hallway_model::Clock;
 use hallway_provider::{Network, Provider};
 
 pub use previews::{WEB_IMAGE_PREFIX, WebPreviewProvider, check_public_url, is_public_ip, parse_html, resolve_url};
-pub use relay::{NativeRelayFeed, RelayClientConfig, RelayKeychain, validate_relay_url};
+pub use relay::{NativeRelayFeed, RelayClientConfig, RelayKeychain, WakeCallback, validate_relay_url};
 pub use signin::{SignIn, SignInHandle, SignInUpdate, open_browser, open_url, sign_in_browser, sign_in_device_code};
 
 /// Longest answer read, in bytes.
@@ -261,6 +261,18 @@ pub fn graph_provider_with_tokens(profile_id: &str, config: Config, tokens: Toke
 /// Build a live [`GraphProvider`] optionally attached to a self-hosted `hallway-relay` SSE stream
 /// for sub-second push updates with client-side E2E decryption.
 pub fn graph_provider_with_relay(profile_id: &str, config: Config, tokens: Tokens, relay: Option<RelayClientConfig>) -> GraphProvider {
+    graph_provider_with_relay_wake(profile_id, config, tokens, relay, None)
+}
+
+/// Like [`graph_provider_with_relay`], with an optional UI wakeup callback invoked whenever a live
+/// relay event arrives so the front-end can repaint immediately.
+pub fn graph_provider_with_relay_wake(
+    profile_id: &str,
+    config: Config,
+    tokens: Tokens,
+    relay: Option<RelayClientConfig>,
+    wake: Option<WakeCallback>,
+) -> GraphProvider {
     let sink = Keychain::for_profile(profile_id, &config);
     let on_tokens = Box::new(move |t: Option<&Tokens>| {
         // A failed save costs a sign-in next time, nothing now.
@@ -273,7 +285,7 @@ pub fn graph_provider_with_relay(profile_id: &str, config: Config, tokens: Token
     match relay {
         Some(cfg) => {
             if let Ok(seed) = random32() {
-                provider.with_relay(Box::new(NativeRelayFeed::connect(cfg)), seed)
+                provider.with_relay(Box::new(NativeRelayFeed::connect_with_wake(cfg, wake)), seed)
             } else {
                 provider
             }

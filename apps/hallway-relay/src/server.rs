@@ -14,14 +14,14 @@ use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use hallway_relay_protocol::wire::{MAX_VALIDATION_TOKEN_BYTES, PROTOCOL_VERSION, ReconnectPayload, ResyncPayload};
-use hallway_relay_protocol::{ChannelId, CreateChannelRequest, CreateChannelResponse, RenewChannelResponse};
+use hallway_relay_protocol::{ChannelId, CreateChannelRequest, CreateChannelResponse, RenewChannelResponse, WatchConversationsRequest};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
@@ -39,12 +39,14 @@ use tracing::{info, warn};
 use crate::broker::{Broker, BrokerError, BrokerEvent, InMemoryBroker, InMemoryBrokerConfig, PublishOutcome, ReplayPlan};
 use crate::config::{RelayConfig, TlsPaths, clamp_ttl, hash_token};
 use crate::metrics::Metrics;
+use crate::tenant::TenantHandle;
 
 /// Shared server state passed to axum handlers.
 pub struct AppState {
     pub config: RelayConfig,
     pub broker: Arc<dyn Broker>,
     pub metrics: Arc<Metrics>,
+    pub tenant: std::sync::RwLock<Option<Arc<TenantHandle>>>,
 }
 
 impl AppState {
@@ -53,6 +55,7 @@ impl AppState {
         let broker: Arc<dyn Broker> = Arc::new(InMemoryBroker::new(
             InMemoryBrokerConfig {
                 max_channels: config.max_channels,
+                max_watched_per_channel: config.max_watched_per_channel,
                 ring_capacity: config.ring_capacity,
                 ring_max_bytes: config.ring_max_bytes,
                 hook_rate_per_min: config.hook_rate_per_min,
@@ -60,7 +63,7 @@ impl AppState {
             },
             Arc::clone(&metrics),
         ));
-        Arc::new(Self { config, broker, metrics })
+        Arc::new(Self { config, broker, metrics, tenant: std::sync::RwLock::new(None) })
     }
 }
 
@@ -74,8 +77,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/readyz", get(healthz))
         .route("/v1/channels", post(create_channel))
         .route("/v1/channels/{id}/renew", post(renew_channel))
+        .route("/v1/channels/{id}/watch", put(watch_channel))
         .route("/v1/channels/{id}", axum::routing::delete(delete_channel))
         .route("/v1/stream/{id}", get(stream_channel))
+        .route("/hook/tenant/{token}", post(tenant_graph_webhook))
         .route("/hook/{token}", post(graph_webhook))
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state);
@@ -90,7 +95,7 @@ fn build_cors(origins: &[String]) -> Option<CorsLayer> {
     if origins.is_empty() {
         return None;
     }
-    let layer = CorsLayer::new().allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS]).allow_headers([
+    let layer = CorsLayer::new().allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS]).allow_headers([
         header::AUTHORIZATION,
         header::CONTENT_TYPE,
         header::ACCEPT,
@@ -136,14 +141,32 @@ where
         spawn_metrics_listener(metrics_addr, Arc::clone(&state.metrics)).await?;
     }
 
+    let tenant_task = if let Some(org_cfg) = state.config.org_graph.clone() {
+        let (handle, task) = crate::tenant::spawn(org_cfg, state.config.public_url.clone(), Arc::clone(&state.broker), Arc::clone(&state.metrics))?;
+        if let Ok(mut guard) = state.tenant.write() {
+            *guard = Some(handle);
+        }
+        Some(task)
+    } else {
+        None
+    };
+
     let reaper = spawn_reaper(Arc::clone(&state.broker), state.config.idle_evict);
     let app = build_router(Arc::clone(&state));
     let protocol = if tls_acceptor.is_some() { "https" } else { "http" };
-    info!(%local_addr, public_url = %state.config.public_url, protocol, "hallway-relay listening");
+    let org_fanout = state.config.org_graph.is_some();
+    info!(%local_addr, public_url = %state.config.public_url, protocol, org_fanout, "hallway-relay listening");
 
     let shutdown_rx = spawn_shutdown_watcher(Arc::clone(&state.broker), shutdown);
     accept_loop(listener, app, tls_acceptor, shutdown_rx).await;
 
+    let tenant_handle = state.tenant.read().ok().and_then(|g| g.clone());
+    if let Some(handle) = tenant_handle {
+        handle.shutdown().await;
+    }
+    if let Some(task) = tenant_task {
+        task.abort();
+    }
     reaper.abort();
     Ok(())
 }
@@ -293,11 +316,33 @@ async fn create_channel(
     let hook_token = state.config.key_ring.sign(channel_id, expires_at);
     let hook_url = format!("{}/hook/{hook_token}", state.config.public_url);
     let stream_url = format!("/v1/stream/{channel_id}");
+    let org_fanout = state.config.org_graph.is_some();
 
     Ok((
         StatusCode::CREATED,
-        Json(CreateChannelResponse { protocol_version: PROTOCOL_VERSION, channel_id, hook_token, hook_url, stream_url, stream_token, expires_at }),
+        Json(CreateChannelResponse {
+            protocol_version: PROTOCOL_VERSION,
+            channel_id,
+            hook_token,
+            hook_url,
+            stream_url,
+            stream_token,
+            expires_at,
+            org_fanout,
+        }),
     ))
+}
+
+async fn watch_channel(
+    State(state): State<Arc<AppState>>,
+    Path(id_str): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<WatchConversationsRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let channel_id: ChannelId = id_str.parse().map_err(|_| StatusCode::NOT_FOUND)?;
+    let token_hash = bearer_hash(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    state.broker.set_watched(channel_id, &token_hash, req.conversations).map_err(map_broker_err)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn renew_channel(
@@ -349,10 +394,10 @@ fn build_sse_stream(sub: crate::broker::Subscription, metrics: Arc<Metrics>) -> 
 
     match sub.replay {
         ReplayPlan::Events(events) => {
-            for (id, payload) in events {
+            for (id, kind, payload) in events {
                 high_water = high_water.max(id);
                 if let Ok(text) = std::str::from_utf8(&payload) {
-                    initial.push(Event::default().id(id.to_string()).event("notification").data(text));
+                    initial.push(Event::default().id(id.to_string()).event(kind.sse_name()).data(text));
                 }
             }
         }
@@ -374,15 +419,21 @@ fn build_sse_stream(sub: crate::broker::Subscription, metrics: Arc<Metrics>) -> 
         }
         loop {
             match rx.recv().await {
-                Ok(BrokerEvent::Notification { id, payload }) => {
+                Ok(BrokerEvent::Event { id, kind, payload }) => {
                     if id <= hw {
                         continue;
                     }
                     hw = id;
                     if let Ok(text) = std::str::from_utf8(&payload) {
-                        let ev = Event::default().id(id.to_string()).event("notification").data(text);
+                        let ev = Event::default().id(id.to_string()).event(kind.sse_name()).data(text);
                         return Some((Ok(ev), (init, rx, hw, guard, metrics, false)));
                     }
+                }
+                Ok(BrokerEvent::Resync { reason }) => {
+                    metrics.resyncs_sent.fetch_add(1, Ordering::Relaxed);
+                    let data = serde_json::to_string(&ResyncPayload { reason }).unwrap_or_else(|_| "{}".to_string());
+                    let ev = Event::default().event("resync").data(data);
+                    return Some((Ok(ev), (init, rx, hw, guard, metrics, false)));
                 }
                 Ok(BrokerEvent::Reconnect { reason }) => {
                     let data = serde_json::to_string(&ReconnectPayload { reason }).unwrap_or_else(|_| "{}".to_string());
@@ -399,6 +450,40 @@ fn build_sse_stream(sub: crate::broker::Subscription, metrics: Arc<Metrics>) -> 
             }
         }
     })
+}
+
+async fn tenant_graph_webhook(
+    State(state): State<Arc<AppState>>,
+    Path(hook_token): Path<String>,
+    Query(query): Query<ValidationQuery>,
+    body: Bytes,
+) -> Response {
+    let Some(tenant) = state.tenant.read().ok().and_then(|g| g.clone()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !tenant.verify_hook_token(&hook_token) {
+        if query.validation_token.is_some() {
+            state.metrics.validations_rejected.fetch_add(1, Ordering::Relaxed);
+        } else {
+            state.metrics.tenant_webhooks_rejected.fetch_add(1, Ordering::Relaxed);
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(val_token) = query.validation_token {
+        if val_token.is_empty() || val_token.len() > MAX_VALIDATION_TOKEN_BYTES {
+            state.metrics.validations_rejected.fetch_add(1, Ordering::Relaxed);
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        state.metrics.validations_ok.fetch_add(1, Ordering::Relaxed);
+        return ([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))], val_token).into_response();
+    }
+    match tenant.ingest_webhook(&body) {
+        Some(_) => StatusCode::ACCEPTED.into_response(),
+        None => {
+            state.metrics.tenant_webhooks_rejected.fetch_add(1, Ordering::Relaxed);
+            StatusCode::BAD_REQUEST.into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]

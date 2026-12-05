@@ -10,7 +10,7 @@ use hallway_http::Request;
 use hallway_model::{ConversationId, Message};
 use hallway_provider::{Activity, ProviderEvent};
 
-use super::relay::RELAY_CONVERSATION_SAFETY_SECONDS;
+use super::relay::{relay_chats_safety_seconds, relay_conversation_safety_seconds};
 use super::{ChatList, GraphProvider, Job, Target, seg};
 use crate::{map, wire};
 
@@ -72,16 +72,18 @@ fn presence_rank(a: Activity) -> u8 {
 #[derive(Default)]
 pub(super) struct Live {
     /// Told what to keep current: no checks before the first `watchConversations`.
-    watching: bool,
+    pub(super) watching: bool,
     pub(super) open: Option<ConversationId>,
-    activity: Activity,
+    pub(super) activity: Activity,
     pub(super) open_at: Option<DateTime<Utc>>,
     /// When a message last arrived in the open conversation (or was sent there).
     pub(super) lively_at: Option<DateTime<Utc>>,
     pub(super) chats_at: Option<DateTime<Utc>>,
     pub(super) channels_at: Option<DateTime<Utc>>,
+    /// One-shot catch-up pass across loaded channels after a relay disconnect/resync/wake.
+    pub(super) resync_channels: bool,
     /// Conversations whose newest messages were loaded: a check reports only what is new.
-    loaded: HashSet<ConversationId>,
+    pub(super) loaded: HashSet<ConversationId>,
     /// Per chat, the newest change seen (`lastModifiedDateTime`): the next check asks after it.
     pub(super) since: HashMap<ConversationId, DateTime<Utc>>,
     /// Loaded channels, in the order they are checked.
@@ -102,20 +104,27 @@ fn newest_change(page: &[wire::ChatMessage]) -> Option<DateTime<Utc>> {
 impl GraphProvider {
     /// `watchConversations`: what is open and how present the person is.
     pub(super) fn watch(&mut self, open: Option<&ConversationId>, activity: Activity) {
+        let open_covered = open.is_some_and(|o| self.relay.covers_conversation(o));
         let live = &mut self.live;
         live.watching = true;
         // Leaving the chat or the window: what was read there is reported at once.
         let left = live.open.as_ref() != open || presence_rank(activity) > presence_rank(live.activity);
         if live.open.as_ref() != open {
             live.open = open.cloned();
-            // A conversation opened again is checked at once; its pace starts from its newest message.
-            live.open_at = None;
+            // Without live relay coverage, check a newly opened conversation at once; with a
+            // healthy relay covering it, skip the redundant immediate GET.
+            if !open_covered {
+                live.open_at = None;
+            }
             live.lively_at = open.and_then(|o| self.cache.iter().filter(|((c, _), _)| c == o).map(|(_, m)| m.sent).max());
         }
-        // Back at the window: check now rather than at the slower pace.
+        // Back at the window: refresh the chat list (for cross-device read state) and check the
+        // open conversation immediately only if the relay isn't covering it.
         if presence_rank(activity) < presence_rank(live.activity) {
-            live.open_at = None;
             live.chats_at = None;
+            if !open_covered {
+                live.open_at = None;
+            }
         }
         live.activity = activity;
         if left {
@@ -177,7 +186,7 @@ impl GraphProvider {
             && !self.checking(&open)
         {
             let base = if self.relay.covers_conversation(&open) {
-                RELAY_CONVERSATION_SAFETY_SECONDS
+                relay_conversation_safety_seconds(activity)
             } else {
                 open_every(activity, self.live.lively_at.map(|t| now - t))
             };
@@ -186,27 +195,26 @@ impl GraphProvider {
                 self.check(&open);
             }
         }
-        let chats_base = if self.relay.is_live() && self.relay.covers_conversation(&ConversationId::new("chat-probe")) {
-            RELAY_CONVERSATION_SAFETY_SECONDS
-        } else {
-            chats_every(activity)
-        };
+        let chats_base = if self.relay.covers_all_chats() { relay_chats_safety_seconds(activity) } else { chats_every(activity) };
         if due(self.live.chats_at, every(chats_base)) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
             self.live.chats_at = Some(now);
             let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
             let url = self.url(list.path());
             self.start(Job::CheckChats { list }, Request::get(url));
         }
-        if due(self.live.channels_at, every(channels_every(activity))) {
+        let resync_channels = std::mem::take(&mut self.live.resync_channels);
+        let check_channels = resync_channels || (!self.relay.covers_all_channels() && due(self.live.channels_at, every(channels_every(activity))));
+        if check_channels {
             self.live.channels_at = Some(now);
             let mut turn = 0;
             for _ in 0..self.live.channels.len() {
-                if turn == CHANNELS_PER_ROUND {
+                if !resync_channels && turn == CHANNELS_PER_ROUND {
                     break;
                 }
                 let Some(c) = self.live.channels.pop_front() else { break };
                 self.live.channels.push_back(c.clone());
-                if self.live.open.as_ref() != Some(&c) && !self.checking(&c) {
+                let covered = !resync_channels && self.relay.covers_conversation(&c);
+                if !covered && self.live.open.as_ref() != Some(&c) && !self.checking(&c) {
                     self.check(&c);
                     turn += 1;
                 }
@@ -219,7 +227,7 @@ impl GraphProvider {
         self.inflight.values().map(|c| &c.job).chain(self.parked.iter().map(|c| &c.job)).chain(self.delayed.iter().map(|(_, c)| &c.job)).any(job)
     }
 
-    fn checking(&self, conversation: &ConversationId) -> bool {
+    pub(super) fn checking(&self, conversation: &ConversationId) -> bool {
         self.pending(|j| matches!(j, Job::Check { conversation: c, .. } if c == conversation))
     }
 

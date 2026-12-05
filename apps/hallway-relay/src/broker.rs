@@ -4,7 +4,7 @@
 //! All HTTP/SSE handlers talk exclusively to [`Broker`], so horizontal multi-replica fanout
 //! (Redis/Valkey or NATS) can drop in without altering webhook validation, auth, or wire formats.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -19,10 +19,27 @@ use crate::metrics::Metrics;
 
 const SHARDS: usize = 64;
 
+/// SSE event type carried in a channel's replay ring and live broadcast stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    Notification,
+    Poke,
+}
+
+impl EventKind {
+    pub const fn sse_name(self) -> &'static str {
+        match self {
+            Self::Notification => "notification",
+            Self::Poke => "poke",
+        }
+    }
+}
+
 /// Item broadcast from webhook ingest to connected SSE subscribers.
 #[derive(Clone, Debug)]
 pub enum BrokerEvent {
-    Notification { id: u64, payload: Bytes },
+    Event { id: u64, kind: EventKind, payload: Bytes },
+    Resync { reason: String },
     Reconnect { reason: String },
 }
 
@@ -36,7 +53,7 @@ pub struct Subscription {
 
 #[derive(Debug)]
 pub enum ReplayPlan {
-    Events(Vec<(u64, Bytes)>),
+    Events(Vec<(u64, EventKind, Bytes)>),
     Resync { reason: &'static str },
 }
 
@@ -59,9 +76,12 @@ pub trait Broker: Send + Sync {
     fn register(&self, id: ChannelId, stream_token_hash: [u8; 32], expires_at: DateTime<Utc>) -> Result<(), BrokerError>;
     fn renew(&self, id: ChannelId, stream_token_hash: &[u8; 32], new_expiry: DateTime<Utc>) -> Result<(), BrokerError>;
     fn remove(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError>;
+    fn set_watched(&self, id: ChannelId, stream_token_hash: &[u8; 32], conversations: Vec<String>) -> Result<usize, BrokerError>;
     fn subscribe(&self, id: ChannelId, stream_token_hash: &[u8; 32], last_event_id: Option<u64>) -> Result<Subscription, BrokerError>;
     fn publish(&self, id: ChannelId, payload: Bytes) -> PublishOutcome;
+    fn publish_poke(&self, conversation: &str, payload: Bytes) -> usize;
     fn sweep(&self, now: DateTime<Utc>, idle_evict: Duration) -> usize;
+    fn broadcast_resync(&self, reason: &str);
     fn broadcast_reconnect(&self, reason: &str);
 }
 
@@ -69,6 +89,7 @@ pub trait Broker: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct InMemoryBrokerConfig {
     pub max_channels: usize,
+    pub max_watched_per_channel: usize,
     pub ring_capacity: usize,
     pub ring_max_bytes: usize,
     pub hook_rate_per_min: u32,
@@ -78,6 +99,7 @@ pub struct InMemoryBrokerConfig {
 /// 64-shard in-memory broker with bounded per-channel replay rings and token-bucket rate limits.
 pub struct InMemoryBroker {
     shards: Vec<RwLock<HashMap<ChannelId, Arc<ChannelSlot>>>>,
+    watchers: RwLock<HashMap<String, HashSet<ChannelId>>>,
     total_channels: AtomicUsize,
     cfg: InMemoryBrokerConfig,
     metrics: Arc<Metrics>,
@@ -87,6 +109,7 @@ struct ChannelSlot {
     stream_token_hash: [u8; 32],
     expires_at: RwLock<DateTime<Utc>>,
     ring: Mutex<RingState>,
+    watched: Mutex<HashSet<String>>,
     tx: broadcast::Sender<BrokerEvent>,
     rate: Mutex<TokenBucket>,
     metrics: Arc<Metrics>,
@@ -95,7 +118,7 @@ struct ChannelSlot {
 struct RingState {
     next_id: u64,
     oldest_evicted: bool,
-    events: VecDeque<(u64, Bytes)>,
+    events: VecDeque<(u64, EventKind, Bytes)>,
     total_bytes: usize,
     subscribers: usize,
     last_detached: Option<DateTime<Utc>>,
@@ -156,7 +179,7 @@ impl Drop for StreamGuard {
 impl InMemoryBroker {
     pub fn new(cfg: InMemoryBrokerConfig, metrics: Arc<Metrics>) -> Self {
         let shards = (0..SHARDS).map(|_| RwLock::new(HashMap::new())).collect();
-        Self { shards, total_channels: AtomicUsize::new(0), cfg, metrics }
+        Self { shards, watchers: RwLock::new(HashMap::new()), total_channels: AtomicUsize::new(0), cfg, metrics }
     }
 
     fn shard(&self, id: &ChannelId) -> &RwLock<HashMap<ChannelId, Arc<ChannelSlot>>> {
@@ -170,6 +193,43 @@ impl InMemoryBroker {
             return Err(BrokerError::Unauthorized);
         }
         Ok(slot)
+    }
+
+    fn detach_watched(&self, id: ChannelId, slot: &ChannelSlot) {
+        let old: Vec<String> = slot.watched.lock().map(|mut w| w.drain().collect()).unwrap_or_default();
+        if old.is_empty() {
+            return;
+        }
+        if let Ok(mut idx) = self.watchers.write() {
+            for conv in old {
+                if let Some(set) = idx.get_mut(&conv) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        idx.remove(&conv);
+                    }
+                }
+            }
+        }
+    }
+
+    fn deliver_to_slot(&self, slot: &ChannelSlot, kind: EventKind, payload: Bytes) -> Option<(u64, usize)> {
+        let event_id = {
+            let mut ring = slot.ring.lock().ok()?;
+            let assigned = ring.next_id;
+            ring.next_id = ring.next_id.saturating_add(1);
+            let len = payload.len();
+            ring.events.push_back((assigned, kind, payload.clone()));
+            ring.total_bytes = ring.total_bytes.saturating_add(len);
+            while ring.events.len() > self.cfg.ring_capacity || (ring.events.len() > 1 && ring.total_bytes > self.cfg.ring_max_bytes) {
+                if let Some((_, _, dropped)) = ring.events.pop_front() {
+                    ring.total_bytes = ring.total_bytes.saturating_sub(dropped.len());
+                    ring.oldest_evicted = true;
+                }
+            }
+            assigned
+        };
+        let subscribers = slot.tx.send(BrokerEvent::Event { id: event_id, kind, payload }).unwrap_or(0);
+        Some((event_id, subscribers))
     }
 }
 
@@ -192,6 +252,7 @@ impl Broker for InMemoryBroker {
                 subscribers: 0,
                 last_detached: Some(Utc::now()),
             }),
+            watched: Mutex::new(HashSet::new()),
             tx,
             rate: Mutex::new(TokenBucket::new(self.cfg.hook_rate_per_min, self.cfg.hook_burst)),
             metrics: Arc::clone(&self.metrics),
@@ -221,17 +282,60 @@ impl Broker for InMemoryBroker {
     }
 
     fn remove(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError> {
-        let mut guard = self.shard(&id).write().map_err(|_| BrokerError::NotFound)?;
-        let Some(slot) = guard.get(&id) else {
-            return Err(BrokerError::NotFound);
+        let removed = {
+            let mut guard = self.shard(&id).write().map_err(|_| BrokerError::NotFound)?;
+            let Some(slot) = guard.get(&id) else {
+                return Err(BrokerError::NotFound);
+            };
+            if !bool::from(slot.stream_token_hash.ct_eq(stream_token_hash)) {
+                return Err(BrokerError::Unauthorized);
+            }
+            guard.remove(&id)
         };
-        if !bool::from(slot.stream_token_hash.ct_eq(stream_token_hash)) {
-            return Err(BrokerError::Unauthorized);
+        if let Some(slot) = removed {
+            self.detach_watched(id, &slot);
+            self.total_channels.fetch_sub(1, Ordering::Relaxed);
+            self.metrics.active_channels.fetch_sub(1, Ordering::Relaxed);
         }
-        guard.remove(&id);
-        self.total_channels.fetch_sub(1, Ordering::Relaxed);
-        self.metrics.active_channels.fetch_sub(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn set_watched(&self, id: ChannelId, stream_token_hash: &[u8; 32], conversations: Vec<String>) -> Result<usize, BrokerError> {
+        let slot = self.get_authorized(&id, stream_token_hash)?;
+        let mut next: HashSet<String> = HashSet::new();
+        for c in conversations {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 {
+                next.insert(trimmed.to_string());
+                if next.len() >= self.cfg.max_watched_per_channel {
+                    break;
+                }
+            }
+        }
+        let (added, removed): (Vec<String>, Vec<String>) = {
+            let mut prev = slot.watched.lock().map_err(|_| BrokerError::NotFound)?;
+            let added = next.difference(&prev).cloned().collect();
+            let removed = prev.difference(&next).cloned().collect();
+            *prev = next;
+            (added, removed)
+        };
+        if (!added.is_empty() || !removed.is_empty())
+            && let Ok(mut idx) = self.watchers.write()
+        {
+            for conv in removed {
+                if let Some(set) = idx.get_mut(&conv) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        idx.remove(&conv);
+                    }
+                }
+            }
+            for conv in added {
+                idx.entry(conv).or_default().insert(id);
+            }
+        }
+        let count = slot.watched.lock().map(|w| w.len()).unwrap_or(0);
+        Ok(count)
     }
 
     fn subscribe(&self, id: ChannelId, stream_token_hash: &[u8; 32], last_event_id: Option<u64>) -> Result<Subscription, BrokerError> {
@@ -264,43 +368,54 @@ impl Broker for InMemoryBroker {
             return PublishOutcome::RateLimited { retry_after_secs };
         }
 
-        let event_id = {
-            let Ok(mut ring) = slot.ring.lock() else {
-                return PublishOutcome::NotFound;
-            };
-            let assigned = ring.next_id;
-            ring.next_id = ring.next_id.saturating_add(1);
-            let len = payload.len();
-            ring.events.push_back((assigned, payload.clone()));
-            ring.total_bytes = ring.total_bytes.saturating_add(len);
-            while ring.events.len() > self.cfg.ring_capacity || (ring.events.len() > 1 && ring.total_bytes > self.cfg.ring_max_bytes) {
-                if let Some((_, dropped)) = ring.events.pop_front() {
-                    ring.total_bytes = ring.total_bytes.saturating_sub(dropped.len());
-                    ring.oldest_evicted = true;
-                }
-            }
-            assigned
-        };
+        match self.deliver_to_slot(&slot, EventKind::Notification, payload) {
+            Some((id, subscribers)) => PublishOutcome::Delivered { id, subscribers },
+            None => PublishOutcome::NotFound,
+        }
+    }
 
-        let subscribers = slot.tx.send(BrokerEvent::Notification { id: event_id, payload }).unwrap_or(0);
-        PublishOutcome::Delivered { id: event_id, subscribers }
+    fn publish_poke(&self, conversation: &str, payload: Bytes) -> usize {
+        let channel_ids: Vec<ChannelId> = match self.watchers.read() {
+            Ok(idx) => idx.get(conversation).map(|set| set.iter().copied().collect()).unwrap_or_default(),
+            Err(_) => return 0,
+        };
+        let mut delivered = 0usize;
+        for cid in channel_ids {
+            let slot = self.shard(&cid).read().ok().and_then(|g| g.get(&cid).cloned());
+            if let Some(slot) = slot
+                && self.deliver_to_slot(&slot, EventKind::Poke, payload.clone()).is_some()
+            {
+                delivered += 1;
+            }
+        }
+        if delivered > 0 {
+            self.metrics.pokes_sent.fetch_add(delivered as u64, Ordering::Relaxed);
+        }
+        delivered
     }
 
     fn sweep(&self, now: DateTime<Utc>, idle_evict: Duration) -> usize {
         let idle_limit = chrono::Duration::seconds(idle_evict.as_secs() as i64);
-        let mut removed = 0usize;
+        let mut evicted: Vec<(ChannelId, Arc<ChannelSlot>)> = Vec::new();
         for shard in &self.shards {
             let Ok(mut map) = shard.write() else { continue };
-            let before = map.len();
-            map.retain(|_, slot| {
-                let expired = slot.expires_at.read().is_ok_and(|exp| *exp <= now);
-                if expired {
-                    return false;
+            let dead: Vec<ChannelId> = map
+                .iter()
+                .filter_map(|(id, slot)| {
+                    let expired = slot.expires_at.read().is_ok_and(|exp| *exp <= now);
+                    let idle = slot.ring.lock().is_ok_and(|ring| ring.subscribers == 0 && ring.last_detached.is_some_and(|t| now - t >= idle_limit));
+                    (expired || idle).then_some(*id)
+                })
+                .collect();
+            for id in dead {
+                if let Some(slot) = map.remove(&id) {
+                    evicted.push((id, slot));
                 }
-                let idle = slot.ring.lock().is_ok_and(|ring| ring.subscribers == 0 && ring.last_detached.is_some_and(|t| now - t >= idle_limit));
-                !idle
-            });
-            removed += before.saturating_sub(map.len());
+            }
+        }
+        let removed = evicted.len();
+        for (id, slot) in evicted {
+            self.detach_watched(id, &slot);
         }
         if removed > 0 {
             self.total_channels.fetch_sub(removed, Ordering::Relaxed);
@@ -308,6 +423,15 @@ impl Broker for InMemoryBroker {
             self.metrics.channels_evicted.fetch_add(removed as u64, Ordering::Relaxed);
         }
         removed
+    }
+
+    fn broadcast_resync(&self, reason: &str) {
+        for shard in &self.shards {
+            let Ok(map) = shard.read() else { continue };
+            for slot in map.values() {
+                let _ = slot.tx.send(BrokerEvent::Resync { reason: reason.to_string() });
+            }
+        }
     }
 
     fn broadcast_reconnect(&self, reason: &str) {
@@ -328,12 +452,12 @@ fn compute_replay(ring: &RingState, last_event_id: Option<u64>) -> ReplayPlan {
     if last >= latest_assigned {
         return ReplayPlan::Events(Vec::new());
     }
-    if let Some(&(first_kept, _)) = ring.events.front()
+    if let Some(&(first_kept, _, _)) = ring.events.front()
         && last.saturating_add(1) < first_kept
         && ring.oldest_evicted
     {
         return ReplayPlan::Resync { reason: "replay_gap" };
     }
-    let missed: Vec<(u64, Bytes)> = ring.events.iter().filter(|(id, _)| *id > last).cloned().collect();
+    let missed: Vec<(u64, EventKind, Bytes)> = ring.events.iter().filter(|(id, _, _)| *id > last).cloned().collect();
     ReplayPlan::Events(missed)
 }

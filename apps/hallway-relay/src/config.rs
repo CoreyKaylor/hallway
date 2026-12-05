@@ -11,6 +11,9 @@ use sha2::{Digest, Sha256};
 
 const MIN_CHANNEL_TTL_SECS: u64 = 60;
 const MAX_CHANNEL_TTL_SECS: u64 = 7 * 24 * 3600;
+const MIN_GRAPH_SUB_TTL_MINS: u64 = 15;
+const MAX_GRAPH_SUB_TTL_MINS: u64 = 4200;
+const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
 
 /// CLI arguments (every option can also be supplied via `RELAY_*` environment variables).
 #[derive(Parser, Debug, Clone)]
@@ -100,6 +103,52 @@ pub struct RelayArgs {
     /// Optional PEM private key for native TLS termination via `rustls`.
     #[arg(long, env = "RELAY_TLS_KEY")]
     pub tls_key: Option<PathBuf>,
+
+    /// Microsoft Entra tenant ID for org-wide fan-out subscriptions (`/chats/getAllMessages` and
+    /// `/teams/getAllMessages` with `includeResourceData: false`). Requires `--client-id` and
+    /// `--client-secret` with admin-consented `Chat.Read.All` and `ChannelMessage.Read.All`.
+    #[arg(long, env = "RELAY_TENANT_ID")]
+    pub tenant_id: Option<String>,
+
+    /// Microsoft Entra application (client) ID for org-wide fan-out subscriptions.
+    #[arg(long, env = "RELAY_CLIENT_ID")]
+    pub client_id: Option<String>,
+
+    /// Microsoft Entra client secret for org-wide fan-out subscriptions (never logged).
+    #[arg(long, env = "RELAY_CLIENT_SECRET")]
+    pub client_secret: Option<String>,
+
+    /// Lifetime in minutes requested for org-wide Graph subscriptions (15..=4200; use 60 for dev).
+    #[arg(long, env = "RELAY_GRAPH_SUB_TTL_MINUTES", default_value_t = 1440)]
+    pub graph_sub_ttl_minutes: u64,
+
+    /// Maximum number of watched conversation IDs a single client channel may register.
+    #[arg(long, env = "RELAY_MAX_WATCHED_PER_CHANNEL", default_value_t = 500)]
+    pub max_watched_per_channel: usize,
+}
+
+/// Optional org-wide Microsoft Graph application credentials for tenant-level poke fan-out.
+#[derive(Clone)]
+pub struct OrgGraphConfig {
+    pub tenant_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub sub_ttl: Duration,
+    pub graph_base_url: String,
+    pub token_url: String,
+}
+
+impl std::fmt::Debug for OrgGraphConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrgGraphConfig")
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("sub_ttl", &self.sub_ttl)
+            .field("graph_base_url", &self.graph_base_url)
+            .field("token_url", &self.token_url)
+            .finish()
+    }
 }
 
 /// Validated runtime configuration.
@@ -112,6 +161,7 @@ pub struct RelayConfig {
     pub key_ring: KeyRing,
     pub ephemeral_secret: bool,
     pub max_channels: usize,
+    pub max_watched_per_channel: usize,
     pub default_channel_ttl: Duration,
     pub idle_evict: Duration,
     pub ring_capacity: usize,
@@ -123,6 +173,7 @@ pub struct RelayConfig {
     pub cors_origins: Vec<String>,
     pub metrics_addr: Option<SocketAddr>,
     pub tls: Option<TlsPaths>,
+    pub org_graph: Option<OrgGraphConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +219,9 @@ impl RelayArgs {
         let ttl_secs = self.channel_ttl_seconds.clamp(MIN_CHANNEL_TTL_SECS, MAX_CHANNEL_TTL_SECS);
         let cors_origins: Vec<String> = self.cors_origins.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
+        let org_graph =
+            build_org_graph(self.tenant_id.as_deref(), self.client_id.as_deref(), self.client_secret.as_deref(), self.graph_sub_ttl_minutes)?;
+
         Ok(RelayConfig {
             listen: self.listen,
             public_url,
@@ -176,6 +230,7 @@ impl RelayArgs {
             key_ring,
             ephemeral_secret,
             max_channels: self.max_channels.max(1),
+            max_watched_per_channel: self.max_watched_per_channel.clamp(1, 5000),
             default_channel_ttl: Duration::from_secs(ttl_secs),
             idle_evict: Duration::from_secs(self.idle_evict_seconds.max(5)),
             ring_capacity: self.ring_capacity.clamp(4, 4096),
@@ -187,7 +242,33 @@ impl RelayArgs {
             cors_origins,
             metrics_addr: self.metrics_addr,
             tls,
+            org_graph,
         })
+    }
+}
+
+fn build_org_graph(
+    tenant_id: Option<&str>,
+    client_id: Option<&str>,
+    client_secret: Option<&str>,
+    sub_ttl_minutes: u64,
+) -> Result<Option<OrgGraphConfig>, String> {
+    let norm = |opt: Option<&str>| opt.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    match (norm(tenant_id), norm(client_id), norm(client_secret)) {
+        (None, None, None) => Ok(None),
+        (Some(tenant_id), Some(client_id), Some(client_secret)) => {
+            let mins = sub_ttl_minutes.clamp(MIN_GRAPH_SUB_TTL_MINS, MAX_GRAPH_SUB_TTL_MINS);
+            let token_url = format!("https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token");
+            Ok(Some(OrgGraphConfig {
+                tenant_id,
+                client_id,
+                client_secret,
+                sub_ttl: Duration::from_secs(mins * 60),
+                graph_base_url: DEFAULT_GRAPH_BASE_URL.to_string(),
+                token_url,
+            }))
+        }
+        _ => Err("RELAY_TENANT_ID, RELAY_CLIENT_ID, and RELAY_CLIENT_SECRET must all be set together to enable org fan-out".to_string()),
     }
 }
 

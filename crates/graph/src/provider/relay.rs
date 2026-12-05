@@ -10,12 +10,12 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hallway_http::Request;
 use hallway_model::ConversationId;
-use hallway_provider::ProviderEvent;
-use hallway_relay_protocol::{EphemeralKey, GraphNotification, GraphNotificationEnvelope};
+use hallway_provider::{Activity, ProviderEvent};
+use hallway_relay_protocol::{EphemeralKey, GraphNotification, GraphNotificationEnvelope, parse_graph_conversation_id};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 
-use super::{GraphProvider, Job, PRESENCE_BATCH, Target, channel_id, seg};
+use super::{ChatList, GraphProvider, Job, PRESENCE_BATCH, Target, channel_id, seg};
 use crate::{map, wire};
 
 /// Requested lifetime of every Graph subscription (under the 60-minute cap for presence and
@@ -27,22 +27,54 @@ const RENEW_BEFORE_MINUTES: i64 = 15;
 const MAX_CHAT_SUBS: usize = 12;
 /// Maximum concurrent channel subscriptions to protect tenant-wide subscription quotas.
 const MAX_CHANNEL_SUBS: usize = 12;
-/// Fallback safety-net polling interval (seconds) for conversations covered by a live subscription.
-pub(super) const RELAY_CONVERSATION_SAFETY_SECONDS: i64 = 300;
+/// Debounce before tearing down and recreating an active presence subscription as `watched` grows.
+const PRESENCE_RESUB_DEBOUNCE_SECONDS: i64 = 5;
+/// Coalesce window for bursts of `Poke` events on the same conversation.
+const POKE_COALESCE_MILLIS: i64 = 250;
+
+/// Fallback safety-net polling interval (seconds) for an open conversation covered by the relay.
+pub(super) fn relay_conversation_safety_seconds(activity: Activity) -> i64 {
+    match activity {
+        Activity::Active => 300,
+        Activity::Idle => 600,
+        Activity::Away => 1200,
+    }
+}
+
+/// Fallback safety-net polling interval (seconds) for the chat list when covered by the relay
+/// (keeps cross-device read state and newly created chats in sync).
+pub(super) fn relay_chats_safety_seconds(activity: Activity) -> i64 {
+    match activity {
+        Activity::Active => 240,
+        Activity::Idle => 600,
+        Activity::Away => 1800,
+    }
+}
+
 /// Fallback safety-net polling interval (seconds) for presence covered by a live subscription.
-pub(super) const RELAY_PRESENCE_SAFETY_SECONDS: i64 = 600;
+pub(super) fn relay_presence_safety_seconds(activity: Activity) -> i64 {
+    match activity {
+        Activity::Active => 600,
+        Activity::Idle => 1200,
+        Activity::Away => 1800,
+    }
+}
 
 /// Events delivered from the relay SSE client to [`GraphProvider`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayInput {
     /// Connected to the relay and ready to receive webhooks at `hook_url`.
-    Ready { hook_url: String },
+    /// When `org_fanout` is true, the relay holds tenant-wide message subscriptions and delivers
+    /// lightweight `Poke` events, so the client only registers its delegated presence subscription.
+    Ready { hook_url: String, org_fanout: bool },
     /// Temporarily disconnected (reconnecting); fallback polling resumes automatically.
     Reconnecting { reason: String },
     /// Relay stopped or disabled.
     Disconnected,
     /// Raw Microsoft Graph webhook JSON envelope delivered over SSE.
     Notification { payload: String },
+    /// Org fan-out lightweight poke: fetch latest changes for `conversation` directly from Graph.
+    Poke { conversation: String, change_type: Option<String> },
     /// Relay reported a replay gap or slow-consumer lag; trigger an immediate catch-up check.
     Resync { reason: String },
 }
@@ -50,6 +82,8 @@ pub enum RelayInput {
 /// Non-blocking stream of relay events polled by [`GraphProvider::poll`].
 pub trait RelayFeed: Send {
     fn poll(&mut self) -> Vec<RelayInput>;
+    /// Tell an org fan-out relay which canonical conversation IDs this client wants pokes for.
+    fn set_watched(&mut self, _conversations: Vec<String>) {}
 }
 
 /// Live relay diagnostic state surfaced to settings and diagnostics.
@@ -60,6 +94,7 @@ pub enum RelayStatus {
     Connecting,
     Live {
         subscriptions: usize,
+        org_fanout: bool,
         presence: bool,
         chats_all: bool,
         chats: usize,
@@ -95,7 +130,9 @@ pub(super) struct RelayState {
     key: Option<EphemeralKey>,
     key_failed: bool,
     hook_url: Option<String>,
+    org_fanout: bool,
     connected: bool,
+    had_disconnect: bool,
     reconnecting: Option<String>,
     next_seq: u64,
     active: HashMap<String, ActiveSub>,
@@ -104,6 +141,10 @@ pub(super) struct RelayState {
     refused: HashSet<SubTarget>,
     chats_all_refused: bool,
     presence_covered: Vec<String>,
+    presence_dirty_since: Option<DateTime<Utc>>,
+    watched_sent: Vec<String>,
+    last_poke_check: HashMap<ConversationId, DateTime<Utc>>,
+    recheck_pokes: HashSet<ConversationId>,
 }
 
 impl RelayState {
@@ -112,8 +153,13 @@ impl RelayState {
         self.crypto_seed = crypto_seed;
         self.key = None;
         self.key_failed = false;
+        self.org_fanout = false;
         self.connected = false;
+        self.had_disconnect = false;
         self.reconnecting = None;
+        self.watched_sent.clear();
+        self.last_poke_check.clear();
+        self.recheck_pokes.clear();
     }
 
     pub(super) fn configured(&self) -> bool {
@@ -121,16 +167,27 @@ impl RelayState {
     }
 
     pub(super) fn is_live(&self) -> bool {
-        self.connected && !self.active.is_empty()
+        self.connected && (self.org_fanout || !self.active.is_empty())
     }
 
     pub(super) fn covers_presence(&self) -> bool {
         self.connected && self.by_target.contains_key(&SubTarget::Presence)
     }
 
+    pub(super) fn covers_all_chats(&self) -> bool {
+        self.connected && (self.org_fanout || self.by_target.contains_key(&SubTarget::ChatsAll))
+    }
+
+    pub(super) fn covers_all_channels(&self) -> bool {
+        self.connected && self.org_fanout
+    }
+
     pub(super) fn covers_conversation(&self, conv: &ConversationId) -> bool {
         if !self.connected {
             return false;
+        }
+        if self.org_fanout {
+            return true;
         }
         if self.by_target.contains_key(&SubTarget::Channel(conv.clone())) || self.by_target.contains_key(&SubTarget::Chat(conv.clone())) {
             return true;
@@ -152,7 +209,7 @@ impl RelayState {
         let chats_all = self.by_target.contains_key(&SubTarget::ChatsAll);
         let chats = self.by_target.keys().filter(|k| matches!(k, SubTarget::Chat(_))).count();
         let channels = self.by_target.keys().filter(|k| matches!(k, SubTarget::Channel(_))).count();
-        RelayStatus::Live { subscriptions: self.active.len(), presence, chats_all, chats, channels }
+        RelayStatus::Live { subscriptions: self.active.len(), org_fanout: self.org_fanout, presence, chats_all, chats, channels }
     }
 
     fn next_client_state(&mut self) -> String {
@@ -204,33 +261,54 @@ impl GraphProvider {
         for input in inputs {
             self.handle_relay_input(input);
         }
+        self.flush_coalesced_pokes();
         self.sync_subscriptions();
         self.renew_expiring_subscriptions();
     }
 
+    /// Drop any locally tracked subscription whose expiry already passed (e.g. after sleep/wake)
+    /// so `sync_subscriptions` recreates them immediately.
+    pub(super) fn expire_stale_subscriptions(&mut self, now: DateTime<Utc>) {
+        let expired: Vec<String> = self.relay.active.values().filter(|s| s.expires_at <= now).map(|s| s.id.clone()).collect();
+        for id in expired {
+            if let Some(sub) = self.relay.active.remove(&id) {
+                self.relay.by_target.remove(&sub.target);
+            }
+        }
+    }
+
     fn handle_relay_input(&mut self, input: RelayInput) {
         match input {
-            RelayInput::Ready { hook_url } => {
+            RelayInput::Ready { hook_url, org_fanout } => {
                 let hook_changed = self.relay.hook_url.as_deref() != Some(hook_url.as_str());
+                let mode_changed = self.relay.org_fanout != org_fanout;
                 self.relay.hook_url = Some(hook_url);
+                self.relay.org_fanout = org_fanout;
                 self.relay.connected = true;
                 self.relay.reconnecting = None;
-                if hook_changed {
-                    // Existing Graph subscriptions point to an older hook URL; clean them up and recreate.
+                if hook_changed || mode_changed {
+                    // Existing Graph subscriptions point to an older hook URL or mode; recreate cleanly.
                     self.shutdown_subscriptions();
                     self.relay.refused.clear();
                     self.relay.chats_all_refused = false;
+                    self.relay.watched_sent.clear();
+                }
+                if std::mem::take(&mut self.relay.had_disconnect) {
+                    // Catch up anything missed while disconnected or while subscriptions re-registered.
+                    self.trigger_resync_check();
                 }
                 self.ensure_ephemeral_key();
             }
             RelayInput::Reconnecting { reason } => {
                 self.relay.connected = false;
+                self.relay.had_disconnect = true;
                 self.relay.reconnecting = Some(reason);
                 // Immediately catch up via polling while reconnecting.
                 self.trigger_resync_check();
             }
             RelayInput::Disconnected => {
                 self.relay.connected = false;
+                self.relay.had_disconnect = true;
                 self.relay.reconnecting = None;
             }
             RelayInput::Resync { .. } => {
@@ -238,6 +316,62 @@ impl GraphProvider {
             }
             RelayInput::Notification { payload } => {
                 self.on_relay_notification(&payload);
+            }
+            RelayInput::Poke { conversation, .. } => {
+                self.on_relay_poke(ConversationId::new(conversation));
+            }
+        }
+    }
+
+    fn on_relay_poke(&mut self, conv: ConversationId) {
+        if self.tokens.is_none() || self.build.is_some() || self.me.is_none() {
+            return;
+        }
+        if self.live.loaded.contains(&conv) {
+            let now = self.clock.now();
+            let recently = self.relay.last_poke_check.get(&conv).is_some_and(|t| now - *t < Duration::milliseconds(POKE_COALESCE_MILLIS));
+            if self.checking(&conv) || recently {
+                self.relay.recheck_pokes.insert(conv);
+                return;
+            }
+            self.relay.last_poke_check.insert(conv.clone(), now);
+            if self.live.open.as_ref() == Some(&conv) {
+                self.live.open_at = Some(now);
+            }
+            self.check(&conv);
+            return;
+        }
+        // Unloaded chat: refresh the chat list previews immediately so unread counts update.
+        if !conv.as_str().contains('/') && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
+            self.live.chats_at = Some(self.clock.now());
+            let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
+            let url = self.url(list.path());
+            self.start(Job::CheckChats { list }, Request::get(url));
+        }
+    }
+
+    fn flush_coalesced_pokes(&mut self) {
+        if self.relay.recheck_pokes.is_empty() || self.tokens.is_none() || self.build.is_some() || self.me.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let ready: Vec<ConversationId> = self
+            .relay
+            .recheck_pokes
+            .iter()
+            .filter(|c| {
+                !self.checking(c) && self.relay.last_poke_check.get(*c).is_none_or(|t| now - *t >= Duration::milliseconds(POKE_COALESCE_MILLIS))
+            })
+            .cloned()
+            .collect();
+        for conv in ready {
+            self.relay.recheck_pokes.remove(&conv);
+            if self.live.loaded.contains(&conv) {
+                self.relay.last_poke_check.insert(conv.clone(), now);
+                if self.live.open.as_ref() == Some(&conv) {
+                    self.live.open_at = Some(now);
+                }
+                self.check(&conv);
             }
         }
     }
@@ -272,7 +406,14 @@ impl GraphProvider {
         // 1. Presence subscription (1 delegated subscription covering up to 650 watched people).
         self.sync_presence_subscription();
 
-        // 2. Chat messages: probe `/users/{me}/chats/getAllMessages`, fallback to top active chats.
+        // 2. When the relay maintains org-wide message subscriptions, push our watched conversation
+        //    list to the relay instead of creating colliding per-chat / per-channel Graph subscriptions.
+        if self.relay.org_fanout {
+            self.sync_watched_conversations();
+            return;
+        }
+
+        // 3. Delegated-only relay: probe `/users/{me}/chats/getAllMessages`, fallback to top active chats.
         if !self.relay.chats_all_refused {
             self.ensure_subscription(SubTarget::ChatsAll);
         } else {
@@ -282,9 +423,25 @@ impl GraphProvider {
             }
         }
 
-        // 3. Channel messages for open and loaded channels (within quota cap).
+        // 4. Channel messages for open and loaded channels (within quota cap).
         for conv in self.desired_channel_targets() {
             self.ensure_subscription(SubTarget::Channel(conv));
+        }
+    }
+
+    fn sync_watched_conversations(&mut self) {
+        let mut desired: Vec<String> = self.targets.keys().map(|id| id.as_str().to_string()).collect();
+        if let Some(open) = &self.live.open {
+            desired.push(open.as_str().to_string());
+        }
+        desired.sort();
+        desired.dedup();
+        if desired.is_empty() || desired == self.relay.watched_sent {
+            return;
+        }
+        self.relay.watched_sent = desired.clone();
+        if let Some(feed) = self.relay.feed.as_mut() {
+            feed.set_watched(desired);
         }
     }
 
@@ -298,12 +455,20 @@ impl GraphProvider {
         if desired.is_empty() {
             return;
         }
-        // If watched set expanded beyond what the active presence subscription covers, replace it.
+        // If watched set expanded beyond what the active presence subscription covers, debounce
+        // replacement briefly so scrolling does not churn DELETE/POST on Graph.
         if let Some(existing_id) = self.relay.by_target.get(&SubTarget::Presence).cloned() {
             let covered_all = desired.iter().all(|id| self.relay.presence_covered.binary_search(id).is_ok());
             if covered_all {
+                self.relay.presence_dirty_since = None;
                 return;
             }
+            let now = self.clock.now();
+            let dirty_since = *self.relay.presence_dirty_since.get_or_insert(now);
+            if now - dirty_since < Duration::seconds(PRESENCE_RESUB_DEBOUNCE_SECONDS) {
+                return;
+            }
+            self.relay.presence_dirty_since = None;
             self.remove_subscription(&existing_id);
         }
         self.relay.presence_covered = desired;
@@ -317,13 +482,25 @@ impl GraphProvider {
         {
             out.push(open.clone());
         }
-        for conv in self.targets.keys() {
+        // Prefer the most recently active chats instead of arbitrary HashMap iteration order.
+        let mut candidates: Vec<(Option<DateTime<Utc>>, ConversationId)> =
+            self.targets
+                .keys()
+                .filter(|c| !c.as_str().contains('/') && !out.contains(c))
+                .map(|c| {
+                    let recency =
+                        self.live.since.get(c).copied().or_else(|| {
+                            self.previews.get(c.as_str()).and_then(|w| w.last_message_preview.as_ref()).and_then(|p| p.created_date_time)
+                        });
+                    (recency, c.clone())
+                })
+                .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, conv) in candidates {
             if out.len() >= MAX_CHAT_SUBS {
                 break;
             }
-            if !conv.as_str().contains('/') && !out.contains(conv) {
-                out.push(conv.clone());
-            }
+            out.push(conv);
         }
         out
     }
@@ -591,10 +768,11 @@ impl GraphProvider {
         }
     }
 
-    fn trigger_resync_check(&mut self) {
+    pub(super) fn trigger_resync_check(&mut self) {
         self.live.open_at = None;
         self.live.chats_at = None;
         self.live.channels_at = None;
+        self.live.resync_channels = true;
         self.presence_at = None;
     }
 }
@@ -614,26 +792,7 @@ fn resolve_message_conversation(target: &SubTarget, msg: &wire::ChatMessage, res
 fn resolve_fallback_conversation(target: &SubTarget, resource: Option<&str>) -> Option<ConversationId> {
     match target {
         SubTarget::Chat(c) | SubTarget::Channel(c) => Some(c.clone()),
-        SubTarget::ChatsAll => resource.and_then(parse_conversation_from_resource),
+        SubTarget::ChatsAll => resource.and_then(parse_graph_conversation_id).map(ConversationId::new),
         SubTarget::Presence => None,
     }
-}
-
-/// Extract a chat or channel conversation id from a Graph notification `resource` string such as
-/// `chats('19:abc')/messages('123')` or `chats/19:abc/messages/123`.
-fn parse_conversation_from_resource(resource: &str) -> Option<ConversationId> {
-    let trimmed = resource.trim_start_matches('/');
-    if let Some(rest) = trimmed.strip_prefix("chats('") {
-        let id = rest.split("')").next()?;
-        if !id.is_empty() {
-            return Some(ConversationId::new(id));
-        }
-    }
-    if let Some(rest) = trimmed.strip_prefix("chats/") {
-        let id = rest.split('/').next()?;
-        if !id.is_empty() {
-            return Some(ConversationId::new(id));
-        }
-    }
-    None
 }

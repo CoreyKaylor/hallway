@@ -10,7 +10,10 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use hallway_graph::{RelayFeed, RelayInput};
-use hallway_relay_protocol::{CreateChannelResponse, SseFrame, SseParser};
+use hallway_relay_protocol::{CreateChannelResponse, PokePayload, SseFrame, SseParser, WatchConversationsRequest};
+
+/// Optional UI wakeup callback fired when a relay SSE event arrives (e.g. `egui::Context::request_repaint`).
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 use crate::KEYCHAIN_SERVICE;
 
@@ -105,22 +108,41 @@ impl RelayKeychain {
     }
 }
 
+enum WatchMsg {
+    ChannelReady { base_url: String, channel_id: String, stream_token: String },
+    Conversations(Vec<String>),
+}
+
 /// Native background SSE client implementing [`RelayFeed`].
 pub struct NativeRelayFeed {
     rx: Receiver<RelayInput>,
+    watch_tx: Sender<WatchMsg>,
     stop: Arc<AtomicBool>,
 }
 
 impl NativeRelayFeed {
     /// Start connecting to `config` on a dedicated background thread.
     pub fn connect(config: RelayClientConfig) -> Self {
+        Self::connect_with_wake(config, None)
+    }
+
+    /// Start connecting to `config`, invoking `wake` whenever a live relay event arrives so the
+    /// UI can repaint immediately instead of waiting for an idle timer.
+    pub fn connect_with_wake(config: RelayClientConfig, wake: Option<WakeCallback>) -> Self {
         let (tx, rx) = channel::<RelayInput>();
+        let (watch_tx, watch_rx) = channel::<WatchMsg>();
         let stop = Arc::new(AtomicBool::new(false));
+        let https_only = config.url.trim().starts_with("https://");
         let thread_stop = Arc::clone(&stop);
+        let loop_watch_tx = watch_tx.clone();
         let _ = std::thread::Builder::new().name("hallway-relay-sse".into()).spawn(move || {
-            run_relay_loop(config, tx, thread_stop);
+            run_relay_loop(config, tx, loop_watch_tx, wake, thread_stop);
         });
-        Self { rx, stop }
+        let watch_stop = Arc::clone(&stop);
+        let _ = std::thread::Builder::new().name("hallway-relay-watch".into()).spawn(move || {
+            run_watch_loop(https_only, watch_rx, watch_stop);
+        });
+        Self { rx, watch_tx, stop }
     }
 }
 
@@ -133,6 +155,59 @@ impl Drop for NativeRelayFeed {
 impl RelayFeed for NativeRelayFeed {
     fn poll(&mut self) -> Vec<RelayInput> {
         self.rx.try_iter().collect()
+    }
+
+    fn set_watched(&mut self, conversations: Vec<String>) {
+        let _ = self.watch_tx.send(WatchMsg::Conversations(conversations));
+    }
+}
+
+fn notify_wake(wake: &Option<WakeCallback>) {
+    if let Some(cb) = wake {
+        cb();
+    }
+}
+
+fn run_watch_loop(https_only: bool, rx: Receiver<WatchMsg>, stop: Arc<AtomicBool>) {
+    let agent = control_agent(https_only);
+    let mut target: Option<(String, String, String)> = None;
+    let mut conversations: Vec<String> = Vec::new();
+    while let Ok(msg) = rx.recv() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match msg {
+            WatchMsg::ChannelReady { base_url, channel_id, stream_token } => {
+                target = Some((base_url, channel_id, stream_token));
+            }
+            WatchMsg::Conversations(list) => {
+                conversations = list;
+            }
+        }
+        // Coalesce any queued updates before issuing the PUT.
+        while let Ok(more) = rx.try_recv() {
+            match more {
+                WatchMsg::ChannelReady { base_url, channel_id, stream_token } => {
+                    target = Some((base_url, channel_id, stream_token));
+                }
+                WatchMsg::Conversations(list) => {
+                    conversations = list;
+                }
+            }
+        }
+        if let Some((base_url, channel_id, stream_token)) = &target
+            && !conversations.is_empty()
+        {
+            let url = format!("{base_url}/v1/channels/{channel_id}/watch");
+            let body = WatchConversationsRequest { conversations: conversations.clone() };
+            if let Ok(json) = serde_json::to_string(&body) {
+                let _ = agent
+                    .put(&url)
+                    .header("Authorization", format!("Bearer {stream_token}"))
+                    .header("Content-Type", "application/json")
+                    .send(json.as_bytes());
+            }
+        }
     }
 }
 
@@ -162,12 +237,13 @@ fn stream_agent(https_only: bool) -> ureq::Agent {
         .into()
 }
 
-fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, stop: Arc<AtomicBool>) {
+fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, watch_tx: Sender<WatchMsg>, wake: Option<WakeCallback>, stop: Arc<AtomicBool>) {
     let base_url = match validate_relay_url(&config.url) {
         Ok(u) => u,
         Err(reason) => {
             let _ = tx.send(RelayInput::Reconnecting { reason });
             let _ = tx.send(RelayInput::Disconnected);
+            notify_wake(&wake);
             return;
         }
     };
@@ -184,12 +260,21 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, stop: Arc<A
             None => match register_channel(&ctrl, &base_url, config.token.as_deref()) {
                 Ok(created) => {
                     last_event_id = None;
-                    let _ = tx.send(RelayInput::Ready { hook_url: created.hook_url.clone() });
+                    if created.org_fanout {
+                        let _ = watch_tx.send(WatchMsg::ChannelReady {
+                            base_url: base_url.clone(),
+                            channel_id: created.channel_id.to_string(),
+                            stream_token: created.stream_token.clone(),
+                        });
+                    }
+                    let _ = tx.send(RelayInput::Ready { hook_url: created.hook_url.clone(), org_fanout: created.org_fanout });
+                    notify_wake(&wake);
                     active_channel = Some(created.clone());
                     created
                 }
                 Err(reason) => {
                     let _ = tx.send(RelayInput::Reconnecting { reason });
+                    notify_wake(&wake);
                     sleep_with_stop(&stop, Duration::from_secs(backoff_secs));
                     backoff_secs = (backoff_secs * 2).min(30);
                     continue;
@@ -198,7 +283,7 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, stop: Arc<A
         };
 
         let stream_url = resolve_stream_url(&base_url, &channel.stream_url);
-        let outcome = run_sse_stream(&sse_client, &stream_url, &channel.stream_token, last_event_id.as_deref(), &tx, &stop);
+        let outcome = run_sse_stream(&sse_client, &stream_url, &channel.stream_token, last_event_id.as_deref(), &tx, &wake, &stop);
         match outcome {
             StreamOutcome::Stopped => break,
             StreamOutcome::Reconnect => {
@@ -208,6 +293,7 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, stop: Arc<A
                 active_channel = None;
                 last_event_id = None;
                 let _ = tx.send(RelayInput::Reconnecting { reason });
+                notify_wake(&wake);
                 sleep_with_stop(&stop, Duration::from_secs(backoff_secs));
                 backoff_secs = (backoff_secs * 2).min(30);
             }
@@ -216,6 +302,7 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, stop: Arc<A
                     last_event_id = Some(id);
                 }
                 let _ = tx.send(RelayInput::Reconnecting { reason });
+                notify_wake(&wake);
                 sleep_with_stop(&stop, Duration::from_secs(backoff_secs));
                 backoff_secs = (backoff_secs * 2).min(30);
             }
@@ -261,6 +348,7 @@ fn run_sse_stream(
     stream_token: &str,
     last_event_id: Option<&str>,
     tx: &Sender<RelayInput>,
+    wake: &Option<WakeCallback>,
     stop: &Arc<AtomicBool>,
 ) -> StreamOutcome {
     let mut req = agent.get(stream_url).header("Authorization", format!("Bearer {stream_token}")).header("Accept", "text/event-stream");
@@ -298,14 +386,14 @@ fn run_sse_stream(
             Err(e) => return StreamOutcome::Error { reason: e.to_string(), seen_id },
         };
         for frame in frames {
-            if let Some(outcome) = dispatch_frame(frame, tx, &mut seen_id) {
+            if let Some(outcome) = dispatch_frame(frame, tx, wake, &mut seen_id) {
                 return outcome;
             }
         }
     }
 }
 
-fn dispatch_frame(frame: SseFrame, tx: &Sender<RelayInput>, seen_id: &mut Option<String>) -> Option<StreamOutcome> {
+fn dispatch_frame(frame: SseFrame, tx: &Sender<RelayInput>, wake: &Option<WakeCallback>, seen_id: &mut Option<String>) -> Option<StreamOutcome> {
     if let Some(id) = frame.id {
         *seen_id = Some(id);
     }
@@ -314,6 +402,15 @@ fn dispatch_frame(frame: SseFrame, tx: &Sender<RelayInput>, seen_id: &mut Option
             if tx.send(RelayInput::Notification { payload: frame.data }).is_err() {
                 return Some(StreamOutcome::Stopped);
             }
+            notify_wake(wake);
+        }
+        "poke" => {
+            if let Ok(poke) = serde_json::from_str::<PokePayload>(&frame.data) {
+                if tx.send(RelayInput::Poke { conversation: poke.conversation, change_type: poke.change_type }).is_err() {
+                    return Some(StreamOutcome::Stopped);
+                }
+                notify_wake(wake);
+            }
         }
         "resync" => {
             let reason =
@@ -321,6 +418,7 @@ fn dispatch_frame(frame: SseFrame, tx: &Sender<RelayInput>, seen_id: &mut Option
             if tx.send(RelayInput::Resync { reason }).is_err() {
                 return Some(StreamOutcome::Stopped);
             }
+            notify_wake(wake);
         }
         "reconnect" => return Some(StreamOutcome::Reconnect),
         _ => {}
