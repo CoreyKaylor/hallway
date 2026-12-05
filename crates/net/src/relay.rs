@@ -223,12 +223,13 @@ fn control_agent(https_only: bool) -> ureq::Agent {
 }
 
 fn stream_agent(https_only: bool) -> ureq::Agent {
-    // No global timeout on SSE streams; recv_body timeout (65s) detects dead TCP sockets since
-    // hallway-relay sends `: keepalive` every 25s.
+    // No global or whole-body timeout on SSE streams; per-read timeout (40s) detects dead or
+    // half-open TCP sockets (e.g. after host sleep) since hallway-relay sends `: keepalive`
+    // every 25s, while keeping healthy long-lived streams open indefinitely.
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(65)))
+        .timeout_per_read(Some(Duration::from_secs(40)))
         .http_status_as_error(false)
         .https_only(https_only)
         .max_redirects(0)
