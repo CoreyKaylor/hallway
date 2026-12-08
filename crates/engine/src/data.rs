@@ -454,11 +454,15 @@ fn forget_pictures(data: &mut Data, wanted: &[ImageId]) {
     }
 }
 
-/// A person as newly reported, keeping the availability and status already known when the report
-/// doesn't carry presence (a chat list names people, not whether they're around or what their
-/// status is), so neither flickers away until the next presence poll.
-fn keep_presence(known: Option<&Person>, mut p: Person) -> Person {
+/// Merge a newly reported person with what is already known: keep resolved display names (never
+/// regressing to `"Unknown"` or a shortened first-name prefix), and keep availability, status,
+/// photo, and email when the new report omits them (a chat list names people, not whether they're
+/// around or what their status is), so nothing flickers away until the next presence poll.
+fn merge_person(known: Option<&Person>, mut p: Person) -> Person {
     if let Some(k) = known {
+        if !Person::prefer_name(&k.display_name, &p.display_name, &p.id) {
+            p.display_name.clone_from(&k.display_name);
+        }
         if p.presence == Presence::Unknown {
             p.presence = k.presence;
             if p.activity.is_none() {
@@ -468,6 +472,9 @@ fn keep_presence(known: Option<&Person>, mut p: Person) -> Person {
                 p.status_text.clone_from(&k.status_text);
                 p.status_expires_at = k.status_expires_at;
             }
+        }
+        if p.photo.is_none() {
+            p.photo.clone_from(&k.photo);
         }
         if p.email.is_none() {
             p.email.clone_from(&k.email);
@@ -627,12 +634,21 @@ impl Data {
                         c.last_read.clone_from(&old.last_read);
                         c.last_read_at = old.last_read_at;
                     }
-                    // A summary the listing doesn't give (a channel's last activity) stays. A chat's
-                    // comes with it each time: an older one may have been an event's.
-                    if c.is_channel() {
+                    // A summary the listing doesn't give (a channel's last activity, or a messageless
+                    // calendar refresh for an existing meeting chat) stays.
+                    if c.is_channel() || (c.meeting && c.last_activity.is_none() && c.last_message.is_none()) {
                         c.last_activity = c.last_activity.or(old.last_activity);
+                        if c.last_message.is_none() {
+                            c.last_message.clone_from(&old.last_message);
+                        }
+                    }
+                    // Keep previously resolved members if a partial update (e.g. calendar or
+                    // memberless chat refresh) omits them.
+                    if c.members.is_empty() || (c.meeting && c.last_activity.is_none() && old.members.len() > c.members.len()) {
+                        c.members.clone_from(&old.members);
                     }
                     // Calendar metadata (scheduled start, join link, subject) survives chat updates.
+                    c.meeting |= old.meeting;
                     c.meeting_at = c.meeting_at.or(old.meeting_at);
                     c.meeting_url = c.meeting_url.or_else(|| old.meeting_url.clone());
                     if c.meeting && c.name.is_none() {
@@ -873,8 +889,12 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
             // A refresh tries every conversation again.
             data.unreadable.clear();
             data.me = Some(me);
-            let known = std::mem::take(&mut data.people);
-            data.people = people.into_iter().map(|p| (p.id.clone(), keep_presence(known.get(&p.id), p))).collect();
+            // Keep previously cached people (from the saved copy or earlier listing) and merge
+            // snapshot updates into them so older chats/channels never flash "Unknown" or GUIDs.
+            for p in people {
+                let merged = merge_person(data.people.get(&p.id), p);
+                data.people.insert(merged.id.clone(), merged);
+            }
             data.teams = teams.into_iter().map(|t| (t.id.clone(), t)).collect();
             // The snapshot may leave conversations out (channels, older chats): keep the ones
             // known from before until the listing says whether they are still there.
@@ -1065,10 +1085,13 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
         ProviderEvent::Profile { profile } => {
             let pid = profile.id.clone();
             state.data.loading_profile.remove(&pid);
-            if let Some(email) = profile.user_principal_name.as_ref().or(profile.mail.as_ref())
-                && let Some(person) = state.data.people.get_mut(&pid)
-            {
-                person.email = Some(email.clone());
+            if let Some(person) = state.data.people.get_mut(&pid) {
+                if Person::prefer_name(&person.display_name, &profile.display_name, &pid) {
+                    person.display_name.clone_from(&profile.display_name);
+                }
+                if let Some(email) = profile.user_principal_name.as_ref().or(profile.mail.as_ref()) {
+                    person.email = Some(email.clone());
+                }
             }
             state.data.profiles.insert(pid.clone(), profile);
             crate::calls::maybe_finish_pending_call(state, Some(&pid));
@@ -1080,7 +1103,7 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
         ProviderEvent::ChannelDetails { details } => {
             state.data.loading_channel_details.remove(&details.conversation);
             for p in &details.members {
-                let p = keep_presence(state.data.people.get(&p.id), p.clone());
+                let p = merge_person(state.data.people.get(&p.id), p.clone());
                 state.data.people.insert(p.id.clone(), p);
             }
             if !details.members.is_empty()
@@ -1094,7 +1117,7 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
         ProviderEvent::MessagePosted { message, client_ref } => message_posted(state, message, client_ref.as_deref()),
         ProviderEvent::People { people } => {
             for p in people {
-                let p = keep_presence(state.data.people.get(&p.id), p);
+                let p = merge_person(state.data.people.get(&p.id), p);
                 state.data.people.insert(p.id.clone(), p);
             }
         }

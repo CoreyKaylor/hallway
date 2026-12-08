@@ -356,3 +356,82 @@ fn org_fanout_skips_chat_channel_subs_suppresses_polls_and_fetches_on_poke() {
     let chan_gets_after_wake = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/channels/ch-gen/messages")).count();
     assert!(chan_gets_after_wake > chan_gets_after, "sleep/wake clock jump triggers catch-up check across loaded channels");
 }
+
+#[test]
+fn org_fanout_poke_on_unloaded_calendar_meeting_loads_comments_and_notifies() {
+    let seed = [0xa5; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+    let meet_id = "19:meeting_cal_poke@thread.v2";
+
+    let cal_events = json!({"value": [
+        {
+            "id": "ev-live",
+            "subject": "Architecture sync",
+            "start": {"dateTime": "2026-11-24T15:15:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-11-24T16:15:00.0000000", "timeZone": "UTC"},
+            "isOnlineMeeting": true,
+            "isCancelled": false,
+            "onlineMeetingProvider": "teamsForBusiness",
+            "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_cal_poke%40thread.v2/0"}
+        }
+    ]});
+    let meet_chat = json!({
+        "id": meet_id,
+        "chatType": "meeting",
+        "topic": "Architecture sync",
+        "members": [
+            {"userId": "u-me", "displayName": "Rosa Quill"},
+            {"userId": "u-bo", "displayName": "Bo Lindqvist"}
+        ],
+        "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:00:00Z"}
+    });
+    let meet_messages = json!({"value": [
+        {
+            "id": "m-meet-poke-1",
+            "chatId": meet_id,
+            "messageType": "message",
+            "createdDateTime": "2026-11-24T15:31:00Z",
+            "lastModifiedDateTime": "2026-11-24T15:31:00Z",
+            "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+            "body": {"contentType": "html", "content": "<p>Can we share the diagram?</p>"}
+        }
+    ]});
+
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Get, "/me/calendarView?", 200, &cal_events.to_string())
+        .on(Method::Post, "/v1.0/subscriptions", 201, &json!({"id": "sub-presence", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string())
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        .on(Method::Get, &format!("/chats/{meet_id}?$expand=members"), 200, &meet_chat.to_string())
+        .on(Method::Get, &format!("/chats/{meet_id}/messages"), 200, &meet_messages.to_string());
+
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+
+    // Org fan-out relay connects and watches the calendar meeting even though it was never opened.
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: true });
+    session.settle(&mut provider);
+    assert!(feed.watched_updates().last().is_some_and(|w| w.iter().any(|c| c == meet_id)));
+
+    // Receiving a poke for the unloaded calendar meeting immediately loads its messages and notifies,
+    // even though `/me/chats` has not been updated with the meeting chat yet.
+    feed.push(RelayInput::Poke { conversation: meet_id.into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
+
+    let v = session.view();
+    let meet_row = row(&v, meet_id).expect("poked meeting pops up in collapsed Meetings section");
+    assert_eq!(meet_row.unread, 1);
+    let notes = session.take_notifications();
+    assert!(notes.iter().any(|n| n.conversation.as_str() == meet_id && n.body.contains("diagram")), "meeting comment notified: {notes:?}");
+}

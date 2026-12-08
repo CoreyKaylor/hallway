@@ -84,6 +84,7 @@ fn wanted(state: &State, m: &Message) -> bool {
     let read = c.last_read_at.is_some_and(|r| m.sent <= r) || c.last_read.as_ref() == Some(&m.id);
     let asked = match c.kind {
         ConversationKind::Direct => prefs.direct,
+        ConversationKind::Group if c.meeting => prefs.direct || (prefs.mentions && m.mentions.contains(me)),
         ConversationKind::Group | ConversationKind::Channel { .. } => prefs.mentions && m.mentions.contains(me),
     };
     prefs.enabled

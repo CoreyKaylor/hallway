@@ -324,14 +324,15 @@ fn every_meeting_is_in_the_meetings_history_newest_first_searchable_and_going_fu
 }
 
 #[test]
-fn meeting_chats_sit_apart_collapsed_and_quiet_and_only_a_mention_stands_out() {
+fn meeting_chats_sit_apart_collapsed_and_surface_unread_comments_unless_muted() {
     let mut h = Harness::new("busy-org");
     let meeting = |id: &str| id.starts_with("mt");
-    // Among what's unread, only the meeting chat that mentions me.
+    // Unread unmuted meeting chats appear in Unreads even without an @mention.
     h.run("reader.open", json!({"kind": "unreads"}));
     let unread: Vec<String> = h.view().reader.unwrap().blocks.iter().map(|b| b.conversation.to_string()).collect();
-    assert!(unread.contains(&"mt2".to_string()) && unread.iter().filter(|id| meeting(id)).count() == 1, "{unread:?}");
+    assert!(unread.contains(&"mt0".to_string()) && unread.contains(&"mt2".to_string()), "{unread:?}");
     h.run("reader.close", json!({}));
+
     let v = h.view();
     let section = |v: &hallway_engine::View, id: &str| v.sidebar.sections.iter().find(|s| s.id == id).cloned();
     let direct = section(&v, "direct").unwrap();
@@ -339,17 +340,22 @@ fn meeting_chats_sit_apart_collapsed_and_quiet_and_only_a_mention_stands_out() {
     let meetings = section(&v, "meetings").expect("a Meetings section");
     assert!(meetings.collapsed, "it starts collapsed");
     let shown: Vec<&str> = meetings.rows.iter().map(|r| r.conversation.as_str()).collect();
-    assert_eq!(shown, ["mt2"], "collapsed, only the one that mentions me shows");
-    assert!(meetings.rows[0].mentions > 0);
+    assert!(shown.contains(&"mt0") && shown.contains(&"mt2"), "collapsed, unread meetings pop up even without a mention: {shown:?}");
+    assert!(meetings.rows.iter().all(|r| r.unread > 0 && !r.muted));
 
+    // Explicitly muting a meeting chat hides it from collapsed Meetings and Unreads.
+    h.run("sidebar.mute", json!({"conversation": "mt0", "muted": true}));
+    let after_mute = section(&h.view(), "meetings").unwrap();
+    assert!(!after_mute.rows.iter().any(|r| r.conversation.as_str() == "mt0"), "muted meeting stays tucked away when collapsed");
+
+    // Marking the weeks-old meeting read removes it from the sidebar (kept in All meetings history).
+    h.run("chat.markRead", json!({"conversation": "mt4"}));
     h.run("sidebar.toggleSection", json!({"section": "meetings"}));
     let open = section(&h.view(), "meetings").unwrap();
     assert!(!open.collapsed && open.rows.len() > 1);
-    assert!(!open.rows.iter().any(|r| r.conversation.as_str() == "mt4"), "weeks-old meetings are left to the history");
-    for r in open.rows.iter().filter(|r| r.mentions == 0) {
-        assert!(r.unread == 0 && r.muted, "{} is quiet: not unread, drawn dim", r.label);
-    }
-    assert!(open.unread <= 1, "the section counts only the mention");
+    assert!(!open.rows.iter().any(|r| r.conversation.as_str() == "mt4"), "weeks-old read meetings are left to the history");
+    let mt0 = open.rows.iter().find(|r| r.conversation.as_str() == "mt0").expect("muted meeting still visible when expanded");
+    assert!(mt0.muted, "explicitly muted meeting is drawn dim");
 }
 
 #[test]

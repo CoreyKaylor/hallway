@@ -275,8 +275,9 @@ impl GraphProvider {
 
     /// A message read back after a change: report it as it now is.
     pub(super) fn on_reread(&mut self, conversation: &ConversationId, root: Option<&MessageId>, m: &crate::wire::ChatMessage) {
-        if let Some((message, people)) = crate::map::message(conversation, m, root.map(MessageId::as_str)) {
+        if let Some((message, people, mention_people)) = crate::map::message_with_hints(conversation, m, root.map(MessageId::as_str)) {
             self.learn(people);
+            self.learn_fallback(mention_people);
             self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
             self.out.push(ProviderEvent::MessageChanged { message });
         }

@@ -125,6 +125,11 @@ enum Job {
     Photos {
         ids: Vec<ImageId>,
     },
+    /// Resolve missing member display names (Graph `$expand=members` sometimes returns `null`),
+    /// together in one `$batch` call (`GET /users/{id}`).
+    ResolveUsers {
+        ids: Vec<PersonId>,
+    },
     /// People in the directory matching a name.
     FindPeople,
     /// A chat made (or found) with these people.
@@ -281,7 +286,9 @@ enum Job {
     },
     /// Fetch metadata (type, topic, members, read state) for a chat opened from search or cache
     /// that wasn't in the initial `/me/chats` listing.
-    Chat,
+    Chat {
+        id: String,
+    },
     /// Create a Microsoft Graph change-notification subscription pointing at the relay.
     Subscribe {
         target: SubTarget,
@@ -445,6 +452,12 @@ pub struct GraphProvider {
     reads: Reads,
     /// Profile photos asked for and not sent yet: they go together, up to [`PHOTO_BATCH`] a call.
     photos: Vec<ImageId>,
+    /// User ids whose `displayName` came back missing/placeholder from Graph, waiting for a
+    /// best-effort `$batch` lookup against `/users/{id}`.
+    pending_users: Vec<PersonId>,
+    /// User ids already queued for a `/users/{id}` lookup this session (so 404/external users
+    /// are never requested twice).
+    user_lookups: HashSet<PersonId>,
     /// In-flight channel details fetches (`loadChannelDetails`), waiting on info, members and files.
     channel_details: HashMap<ConversationId, ChannelDetailsFetch>,
 }
@@ -542,6 +555,8 @@ impl GraphProvider {
             relay: RelayState::default(),
             reads: Reads::default(),
             photos: Vec::new(),
+            pending_users: Vec::new(),
+            user_lookups: HashSet::new(),
             channel_details: HashMap::new(),
         }
     }
@@ -834,8 +849,10 @@ impl GraphProvider {
                     self.out.push(ProviderEvent::ImageFailed { id, error: error.clone() });
                 }
             }
+            // Best-effort name resolution for members Graph returned without `displayName`.
+            Job::ResolveUsers { .. } => {}
             Job::Check { .. } | Job::CheckChats { .. } => self.check_failed(error),
-            Job::Chat => {}
+            Job::Chat { .. } => {}
             Job::Subscribe { target, .. } => self.on_subscription_failed(target),
             Job::RenewSubscription { id } => self.on_subscription_renew_failed(&id),
             Job::DeleteSubscription => {}
@@ -930,6 +947,7 @@ impl GraphProvider {
             Job::ChannelFiles { conversation } => parse::<wire::Page<wire::DriveItem>>(text).map(|p| self.on_channel_files(&conversation, p)),
             Job::Reread { conversation, root, .. } => parse::<wire::ChatMessage>(text).map(|m| self.on_reread(&conversation, root.as_ref(), &m)),
             Job::Photos { ids } => parse::<wire::BatchAnswer>(text).map(|a| self.on_photos(&ids, a)),
+            Job::ResolveUsers { ids } => parse::<wire::BatchAnswer>(text).map(|a| self.on_resolved_users(&ids, a)),
             Job::FindPeople => parse::<wire::Page<wire::User>>(text).map(|p| self.on_found(p)),
             Job::StartChat { people, client_ref } => parse::<wire::Chat>(text).map(|c| self.on_chat_started(c, people, client_ref)),
             Job::Image { id } => {
@@ -1032,9 +1050,9 @@ impl GraphProvider {
                 }
                 self.out.push(ProviderEvent::SearchResults { id, messages });
             }),
-            Job::Chat => parse::<wire::Chat>(text).map(|chat| {
+            Job::Chat { .. } => parse::<wire::Chat>(text).map(|chat| {
                 let id = chat.id.clone();
-                self.chats.insert(id.clone(), chat.clone());
+                self.store_chat(chat.clone());
                 self.previews.entry(id.clone()).or_insert(chat);
                 if let Some((c, people)) = self.chat_conversation(&id) {
                     self.learn(people);
@@ -1177,7 +1195,7 @@ impl GraphProvider {
         let ids: Vec<String> = page.value.iter().map(|c| c.id.clone()).collect();
         for c in page.value {
             if list != ChatList::Previews {
-                self.chats.insert(c.id.clone(), c.clone());
+                self.store_chat(c.clone());
             }
             if list != ChatList::Members {
                 self.previews.insert(c.id.clone(), c);
@@ -1244,7 +1262,7 @@ impl GraphProvider {
         let ids: Vec<String> = page.value.iter().map(|c| c.id.clone()).collect();
         for c in page.value {
             if list != ChatList::Previews {
-                self.chats.insert(c.id.clone(), c.clone());
+                self.store_chat(c.clone());
             }
             if list != ChatList::Members {
                 self.previews.insert(c.id.clone(), c);
@@ -1269,22 +1287,90 @@ impl GraphProvider {
         }
     }
 
+    /// Store a chat with members in `self.chats`, preserving any previously known members,
+    /// member display names/emails, topic, or meeting URL when Graph omits them on a later refresh.
+    pub(super) fn store_chat(&mut self, mut incoming: wire::Chat) {
+        if let Some(old) = self.chats.get(&incoming.id) {
+            if incoming.members.is_empty() && !old.members.is_empty() {
+                incoming.members = old.members.clone();
+            } else {
+                for m in &mut incoming.members {
+                    let Some(uid) = m.user_id.as_deref() else { continue };
+                    if let Some(prev) = old.members.iter().find(|o| o.user_id.as_deref() == Some(uid)) {
+                        if m.display_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                            m.display_name.clone_from(&prev.display_name);
+                        }
+                        if m.email.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                            m.email.clone_from(&prev.email);
+                        }
+                    }
+                }
+            }
+            if incoming.topic.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                incoming.topic.clone_from(&old.topic);
+            }
+            if incoming.chat_type.is_none() {
+                incoming.chat_type.clone_from(&old.chat_type);
+            }
+            if incoming.online_meeting_info.as_ref().and_then(|i| i.join_web_url.as_deref()).is_none() {
+                incoming.online_meeting_info.clone_from(&old.online_meeting_info);
+            }
+        }
+        self.chats.insert(incoming.id.clone(), incoming);
+    }
+
+    /// Fetch `GET /chats/{id}?$expand=members` unless already in flight.
+    pub(super) fn fetch_chat(&mut self, id: &str) {
+        if self.pending(|j| matches!(j, Job::Chat { id: pending } if pending == id)) {
+            return;
+        }
+        let info = Request::get(self.url(&format!("/chats/{}?$expand=members", seg(id))));
+        self.start(Job::Chat { id: id.to_string() }, info);
+    }
+
+    /// Queue a best-effort `/users/{id}` lookup for a Graph user id whose `displayName` came back
+    /// missing or as a placeholder, at most once per user per session.
+    fn queue_user_lookup(&mut self, id: &PersonId) {
+        let raw = id.as_str();
+        if raw.is_empty() || raw.contains(':') || self.me.as_ref() == Some(id) {
+            return;
+        }
+        if self.user_lookups.insert(id.clone()) {
+            self.pending_users.push(id.clone());
+        }
+    }
+
     /// A chat as a conversation, once its members are known, with the people in it. `None`
     /// for a chat the person hid, or one known only from the list with last messages so far.
     fn chat_conversation(&mut self, id: &str) -> Option<(Conversation, Vec<Person>)> {
-        let chat = self.chats.get(id)?;
-        let preview = self.previews.get(id);
-        let viewpoint = preview.and_then(|p| p.viewpoint.clone()).or(chat.viewpoint.clone());
+        let chat = self.chats.get(id)?.clone();
+        let preview = self.previews.get(id).cloned();
+        let viewpoint = preview.as_ref().and_then(|p| p.viewpoint.clone()).or(chat.viewpoint.clone());
         if viewpoint.as_ref().is_some_and(|v| v.is_hidden) {
             return None;
         }
+        let preview_author = preview
+            .as_ref()
+            .and_then(|p| p.last_message_preview.as_ref())
+            .and_then(|p| p.from.as_ref())
+            .and_then(|f| f.user.as_ref())
+            .and_then(|u| Some((u.id.clone()?, u.display_name.clone().filter(|n| !n.trim().is_empty())?)));
         let mut members = Vec::new();
         let mut people = Vec::new();
+        let mut unresolved = Vec::new();
         for m in &chat.members {
             let Some(uid) = m.user_id.clone() else { continue };
             let pid = PersonId::new(uid.clone());
-            let name = m.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
             let prev = self.people.get(&pid);
+            let raw_name = m.display_name.clone().filter(|n| !n.trim().is_empty());
+            let name = raw_name
+                .clone()
+                .or_else(|| preview_author.as_ref().filter(|(auid, _)| auid == &uid).map(|(_, n)| n.clone()))
+                .or_else(|| prev.map(|p| p.display_name.clone()).filter(|n| !Person::is_placeholder_name(n, &pid)))
+                .unwrap_or_else(|| "Unknown".into());
+            if raw_name.is_none() && Person::is_placeholder_name(&name, &pid) {
+                unresolved.push(pid.clone());
+            }
             let email =
                 m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
@@ -1299,12 +1385,15 @@ impl GraphProvider {
             });
             members.push(pid);
         }
+        for pid in unresolved {
+            self.queue_user_lookup(&pid);
+        }
         let kind = match chat.chat_type.as_deref() {
             Some("oneOnOne") => ConversationKind::Direct,
             _ => ConversationKind::Group,
         };
         let cal = self.calendar.get(id);
-        let meeting = chat.chat_type.as_deref() == Some("meeting") || cal.is_some();
+        let meeting = chat.chat_type.as_deref() == Some("meeting") || cal.is_some() || chat.id.starts_with("19:meeting_");
         let conversation = Conversation {
             id: ConversationId::new(chat.id.clone()),
             kind,
@@ -1312,7 +1401,7 @@ impl GraphProvider {
             members,
             last_read: None,
             muted: false,
-            last_activity: preview.and_then(|p| p.last_message_preview.as_ref()).and_then(|p| activity_of(p, meeting)),
+            last_activity: preview.as_ref().and_then(|p| p.last_message_preview.as_ref()).and_then(|p| activity_of(p, meeting)),
             last_read_at: viewpoint.and_then(|v| v.last_message_read_date_time),
             meeting_url: chat
                 .online_meeting_info
@@ -1323,25 +1412,29 @@ impl GraphProvider {
             meeting_at: cal.map(|m| m.start),
             primary: false,
             meeting,
-            last_message: preview.and_then(|p| p.last_message_preview.as_ref()).filter(|p| is_message(p)).and_then(last_message),
+            last_message: preview.as_ref().and_then(|p| p.last_message_preview.as_ref()).filter(|p| is_message(p)).and_then(last_message),
         };
-        // Whoever wrote the last message, by name (a guest or someone since gone isn't a member).
-        if let Some(u) = preview.and_then(|p| p.last_message_preview.as_ref()).and_then(|p| p.from.as_ref()).and_then(|f| f.user.as_ref())
-            && let (Some(uid), Some(name)) = (u.id.clone(), u.display_name.clone().filter(|n| !n.trim().is_empty()))
-            && !people.iter().any(|p: &Person| p.id.as_str() == uid)
-        {
-            let pid = PersonId::new(uid.clone());
-            let prev = self.people.get(&pid);
-            people.push(Person {
-                id: pid,
-                display_name: name,
-                presence: prev.map(|p| p.presence).unwrap_or_default(),
-                activity: prev.and_then(|p| p.activity.clone()),
-                status_text: prev.and_then(|p| p.status_text.clone()),
-                status_expires_at: prev.and_then(|p| p.status_expires_at),
-                photo: body::profile_photo(&uid),
-                email: prev.and_then(|p| p.email.clone()),
-            });
+        // Whoever wrote the last message, by name (a guest or someone since gone isn't a member,
+        // or a member whose `displayName` came back missing in `$expand=members`).
+        if let Some((uid, name)) = preview_author {
+            if let Some(existing) = people.iter_mut().find(|p: &&mut Person| p.id.as_str() == uid) {
+                if Person::prefer_name(&existing.display_name, &name, &existing.id) {
+                    existing.display_name = name;
+                }
+            } else {
+                let pid = PersonId::new(uid.clone());
+                let prev = self.people.get(&pid);
+                people.push(Person {
+                    id: pid,
+                    display_name: name,
+                    presence: prev.map(|p| p.presence).unwrap_or_default(),
+                    activity: prev.and_then(|p| p.activity.clone()),
+                    status_text: prev.and_then(|p| p.status_text.clone()),
+                    status_expires_at: prev.and_then(|p| p.status_expires_at),
+                    photo: body::profile_photo(&uid),
+                    email: prev.and_then(|p| p.email.clone()),
+                });
+            }
         }
         let member_ids = chat.members.iter().filter_map(|m| m.user_id.clone()).collect();
         self.targets.insert(conversation.id.clone(), Target::Chat(chat.id.clone()));
@@ -1403,19 +1496,20 @@ impl GraphProvider {
             if let Some((c, who)) = self.chat_conversation(&id) {
                 conversations.push(c);
                 for p in who {
-                    people.entry(p.id.clone()).or_insert(p);
+                    merge_person_map(&mut people, p);
                 }
             }
         }
-        for (id, p) in &people {
-            self.people.insert(id.clone(), p.clone());
+        for p in people.values() {
+            merge_person_map(&mut self.people, p.clone());
         }
+        let snapshot_people: Vec<Person> = people.keys().filter_map(|id| self.people.get(id).cloned()).collect();
         self.teams.clone_from(&b.teams);
         self.primary = b.primary;
         self.listing.next = b.next;
         let presence_of: Vec<String> = people.keys().map(|p| p.as_str().to_string()).collect();
         self.chats_read();
-        self.out.push(ProviderEvent::Snapshot { me: me_id, people: people.into_values().collect(), teams: b.teams, conversations });
+        self.out.push(ProviderEvent::Snapshot { me: me_id, people: snapshot_people, teams: b.teams, conversations });
         // Availability follows on its own; it holds nothing up.
         let base = self.base.clone();
         self.presence_at = Some(self.clock.now());
@@ -1447,12 +1541,12 @@ impl GraphProvider {
         }
     }
 
-    /// Gently refresh `/me/calendarView` while the user is Active so newly scheduled or moved
-    /// meetings and 2-minute reminders appear without a manual refresh.
+    /// Gently refresh `/me/calendarView` while the user is Active or Idle so newly scheduled,
+    /// accepted, or moved meetings and 2-minute reminders appear without a manual refresh.
     fn check_calendar(&mut self) {
         if self.calendar_denied
             || !self.live.watching
-            || self.live.activity != hallway_provider::Activity::Active
+            || self.live.activity == hallway_provider::Activity::Away
             || self.listing.running
             || self.listing.calendar_calls > 0
             || self.tokens.is_none()
@@ -1671,35 +1765,67 @@ impl GraphProvider {
         }
     }
 
-    /// Remember people; report the new ones, new names, and newly learned emails.
-    fn learn(&mut self, people: Vec<Person>) {
+    /// Remember people; report the new ones, improved names, and newly learned emails without
+    /// ever downgrading a resolved name to `"Unknown"` or a shortened first-name prefix.
+    pub(super) fn learn(&mut self, people: Vec<Person>) {
+        // Deduplicate within the incoming batch first so a better name later in the batch beats
+        // an earlier `"Unknown"` or shortened entry for the same person.
+        let mut batch: BTreeMap<PersonId, Person> = BTreeMap::new();
+        for p in people {
+            merge_person_map(&mut batch, p);
+        }
         let mut changed: Vec<Person> = Vec::new();
-        for mut p in people {
-            match self.people.get(&p.id) {
-                Some(old) if old.display_name == p.display_name && (p.email.is_none() || old.email == p.email) => continue,
-                Some(old) => {
-                    p.presence = old.presence;
-                    if p.activity.is_none() {
-                        p.activity.clone_from(&old.activity);
-                    }
-                    if p.status_text.is_none() {
-                        p.status_text.clone_from(&old.status_text);
-                        p.status_expires_at = old.status_expires_at;
-                    }
-                    if p.email.is_none() {
-                        p.email.clone_from(&old.email);
-                    }
+        for (id, mut p) in batch {
+            if let Some(old) = self.people.get(&id) {
+                let take_name = Person::prefer_name(&old.display_name, &p.display_name, &id) && p.display_name != old.display_name;
+                let take_email = p.email.is_some() && p.email != old.email;
+                if !take_name && !take_email {
+                    continue;
                 }
-                None => {}
+                if !take_name {
+                    p.display_name.clone_from(&old.display_name);
+                }
+                p.presence = old.presence;
+                if p.activity.is_none() {
+                    p.activity.clone_from(&old.activity);
+                }
+                if p.status_text.is_none() {
+                    p.status_text.clone_from(&old.status_text);
+                    p.status_expires_at = old.status_expires_at;
+                }
+                if p.email.is_none() {
+                    p.email.clone_from(&old.email);
+                }
+                if p.photo.is_none() {
+                    p.photo.clone_from(&old.photo);
+                }
             }
-            if changed.iter().any(|c| c.id == p.id) {
-                continue;
+            if Person::is_placeholder_name(&p.display_name, &id) {
+                self.queue_user_lookup(&id);
             }
-            self.people.insert(p.id.clone(), p.clone());
+            self.people.insert(id, p.clone());
             changed.push(p);
         }
         if !changed.is_empty() {
             self.out.push(ProviderEvent::People { people: changed });
+        }
+    }
+
+    /// Remember lower-priority fallback people (e.g. `@mentions`, where Teams often puts only a
+    /// shortened first name): only inserts if we have no resolved name for that person yet.
+    pub(super) fn learn_fallback(&mut self, people: Vec<Person>) {
+        let mut usable = Vec::new();
+        for p in people {
+            if Person::is_placeholder_name(&p.display_name, &p.id) {
+                continue;
+            }
+            let already_named = self.people.get(&p.id).is_some_and(|old| !Person::is_placeholder_name(&old.display_name, &p.id));
+            if !already_named {
+                usable.push(p);
+            }
+        }
+        if !usable.is_empty() {
+            self.learn(usable);
         }
     }
 
@@ -1709,15 +1835,18 @@ impl GraphProvider {
         }
         let mut messages = Vec::new();
         let mut people = Vec::new();
+        let mut mention_people = Vec::new();
         for m in &page.value {
-            if let Some((msg, who)) = map::message(conversation, m, None) {
+            if let Some((msg, who, mentions)) = map::message_with_hints(conversation, m, None) {
                 messages.push(msg);
                 people.extend(who);
+                mention_people.extend(mentions);
             }
             for r in &m.replies {
-                if let Some((msg, who)) = map::message(conversation, r, Some(&m.id)) {
+                if let Some((msg, who, mentions)) = map::message_with_hints(conversation, r, Some(&m.id)) {
                     messages.push(msg);
                     people.extend(who);
+                    mention_people.extend(mentions);
                 }
             }
         }
@@ -1739,6 +1868,7 @@ impl GraphProvider {
             }
         }
         self.learn(people);
+        self.learn_fallback(mention_people);
         for m in &messages {
             self.cache.insert((conversation.clone(), m.id.clone()), m.clone());
         }
@@ -1746,9 +1876,10 @@ impl GraphProvider {
     }
 
     fn on_sent(&mut self, conversation: &ConversationId, client_ref: String, m: &wire::ChatMessage) {
-        match map::message(conversation, m, None) {
-            Some((message, people)) => {
+        match map::message_with_hints(conversation, m, None) {
+            Some((message, people, mention_people)) => {
                 self.learn(people);
+                self.learn_fallback(mention_people);
                 self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
                 self.out.push(ProviderEvent::MessagePosted { message, client_ref: Some(client_ref) });
                 self.note_sent(conversation);
@@ -1793,14 +1924,13 @@ impl GraphProvider {
         t
     }
 
-    fn load(&mut self, conversation: &ConversationId, before: Option<&MessageId>, limit: u32) {
+    pub(super) fn load(&mut self, conversation: &ConversationId, before: Option<&MessageId>, limit: u32) {
         let Some(target) = self.target(conversation, "loadMessages", None) else { return };
         if before.is_none()
             && let Target::Chat(id) = &target
             && !self.chats.contains_key(id)
         {
-            let info = Request::get(self.url(&format!("/chats/{}?$expand=members", seg(id))));
-            self.start(Job::Chat, info);
+            self.fetch_chat(id);
         }
         let top = limit.clamp(1, MAX_PAGE);
         let request = match before {
@@ -2104,7 +2234,7 @@ impl GraphProvider {
             })
             .collect();
         for p in &people {
-            self.people.entry(p.id.clone()).or_insert_with(|| p.clone());
+            merge_person_map(&mut self.people, p.clone());
         }
         self.out.push(ProviderEvent::People { people });
     }
@@ -2143,10 +2273,22 @@ impl GraphProvider {
             mail: non_empty(u.mail),
             user_principal_name: non_empty(u.user_principal_name),
         };
-        if let Some(email) = profile.user_principal_name.as_ref().or(profile.mail.as_ref())
-            && let Some(p) = self.people.get_mut(&person)
-        {
-            p.email = Some(email.clone());
+        if let Some(p) = self.people.get_mut(&person) {
+            let mut updated = false;
+            if Person::prefer_name(&p.display_name, &profile.display_name, &person) && p.display_name != profile.display_name {
+                p.display_name.clone_from(&profile.display_name);
+                updated = true;
+            }
+            if let Some(email) = profile.user_principal_name.as_ref().or(profile.mail.as_ref())
+                && p.email.as_deref() != Some(email.as_str())
+            {
+                p.email = Some(email.clone());
+                updated = true;
+            }
+            if updated {
+                let changed = p.clone();
+                self.out.push(ProviderEvent::People { people: vec![changed] });
+            }
         }
         self.out.push(ProviderEvent::Profile { profile });
     }
@@ -2163,16 +2305,19 @@ impl GraphProvider {
     fn on_pinned(&mut self, conversation: &ConversationId, page: wire::Page<wire::PinnedChatMessage>) {
         let mut messages = Vec::new();
         let mut people = Vec::new();
+        let mut mention_people = Vec::new();
         for item in page.value {
             let Some(raw) = item.message else { continue };
-            if let Some((m, ps)) = map::message(conversation, &raw, None) {
+            if let Some((m, ps, mentions)) = map::message_with_hints(conversation, &raw, None) {
                 if !m.deleted {
                     messages.push(m);
                 }
                 people.extend(ps);
+                mention_people.extend(mentions);
             }
         }
         self.learn(people);
+        self.learn_fallback(mention_people);
         self.out.push(ProviderEvent::Pinned { conversation: conversation.clone(), messages });
     }
 
@@ -2212,9 +2357,13 @@ impl GraphProvider {
         let mut people = Vec::new();
         for m in page.value {
             let Some(id) = m.user_id.filter(|s| !s.is_empty()) else { continue };
-            let name = m.display_name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
             let pid = PersonId::new(id.clone());
             let prev = self.people.get(&pid);
+            let name = m
+                .display_name
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| prev.map(|p| p.display_name.clone()).filter(|n| !Person::is_placeholder_name(n, &pid)))
+                .unwrap_or_else(|| "Unknown".into());
             let email =
                 m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
@@ -2374,6 +2523,63 @@ impl GraphProvider {
         }
         for id in ids.iter().filter(|id| !answered.contains(*id)) {
             self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: "Microsoft Graph didn't answer for it".into() });
+        }
+    }
+
+    /// Resolve missing member `displayName`s in batches of up to [`PHOTO_BATCH`] via `/$batch`
+    /// `GET /users/{id}?$select=id,displayName,mail,userPrincipalName`.
+    fn send_user_lookups(&mut self) {
+        let waiting = std::mem::take(&mut self.pending_users);
+        for ids in waiting.chunks(PHOTO_BATCH) {
+            let requests: Vec<serde_json::Value> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    json!({
+                        "id": i.to_string(),
+                        "method": "GET",
+                        "url": format!("/users/{}?$select=id,displayName,mail,userPrincipalName", seg(id.as_str()))
+                    })
+                })
+                .collect();
+            let request = Request::post_json(self.url("/$batch"), &json!({ "requests": requests }));
+            self.start(Job::ResolveUsers { ids: ids.to_vec() }, request);
+        }
+    }
+
+    fn on_resolved_users(&mut self, ids: &[PersonId], answer: wire::BatchAnswer) {
+        let mut resolved = Vec::new();
+        for r in answer.responses {
+            if !(200..300).contains(&r.status) {
+                continue;
+            }
+            let Some(expected_id) = r.id.parse::<usize>().ok().and_then(|i| ids.get(i)) else { continue };
+            let Some(body) = r.body else { continue };
+            let Ok(u) = serde_json::from_value::<wire::User>(body) else { continue };
+            let Some(name) = u.display_name.map(|s| s.trim().to_string()).filter(|n| !n.is_empty()) else { continue };
+            let pid = if u.id.is_empty() { expected_id.clone() } else { PersonId::new(u.id) };
+            let prev = self.people.get(&pid);
+            let email = u
+                .user_principal_name
+                .as_deref()
+                .or(u.mail.as_deref())
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_string)
+                .or_else(|| prev.and_then(|p| p.email.clone()));
+            resolved.push(Person {
+                id: pid.clone(),
+                display_name: name,
+                presence: prev.map(|p| p.presence).unwrap_or_default(),
+                activity: prev.and_then(|p| p.activity.clone()),
+                status_text: prev.and_then(|p| p.status_text.clone()),
+                status_expires_at: prev.and_then(|p| p.status_expires_at),
+                photo: body::profile_photo(pid.as_str()),
+                email,
+            });
+        }
+        if !resolved.is_empty() {
+            self.learn(resolved);
         }
     }
 }
@@ -2542,6 +2748,9 @@ impl Provider for GraphProvider {
         if !self.photos.is_empty() {
             self.send_photos();
         }
+        if !self.pending_users.is_empty() && self.build.is_none() && self.tokens.is_some() {
+            self.send_user_lookups();
+        }
         self.check_presence();
         self.check_calendar();
         self.check_live();
@@ -2576,10 +2785,11 @@ fn request_name(job: &Job) -> &'static str {
         Job::MarkRead { .. } => "markRead",
         Job::MarkUnread => "markUnread",
         Job::Image { .. } | Job::Photos { .. } => "loadImage",
+        Job::ResolveUsers { .. } => "resolveUsers",
         Job::LinkPreview { .. } | Job::MarkdownContent { .. } | Job::MessagePreview { .. } => "loadPreview",
         Job::FilesFolder { .. } | Job::Upload { .. } | Job::Invite { .. } => "sendFile",
         Job::Search { .. } => "search",
-        Job::Chat => "chat",
+        Job::Chat { .. } => "chat",
         Job::SetPresence { .. } => "setPresence",
         Job::SetStatus { .. } => "setStatus",
         Job::TaskLists { .. } | Job::Task { .. } => "createReminder",
@@ -2616,6 +2826,38 @@ fn seg(id: &str) -> String {
         }
     }
     out
+}
+
+/// Insert `incoming` into `map`, merging with any existing entry so a resolved full name,
+/// presence, status, photo, or email is never overwritten by a placeholder (`"Unknown"`) or
+/// shortened prefix.
+fn merge_person_map(map: &mut BTreeMap<PersonId, Person>, incoming: Person) {
+    match map.get_mut(&incoming.id) {
+        Some(existing) => {
+            if Person::prefer_name(&existing.display_name, &incoming.display_name, &incoming.id) {
+                existing.display_name = incoming.display_name;
+            }
+            if existing.presence == Presence::Unknown && incoming.presence != Presence::Unknown {
+                existing.presence = incoming.presence;
+            }
+            if existing.activity.is_none() {
+                existing.activity = incoming.activity;
+            }
+            if existing.status_text.is_none() {
+                existing.status_text = incoming.status_text;
+                existing.status_expires_at = incoming.status_expires_at;
+            }
+            if existing.photo.is_none() {
+                existing.photo = incoming.photo;
+            }
+            if existing.email.is_none() || incoming.email.is_some() {
+                existing.email = incoming.email.or_else(|| existing.email.clone());
+            }
+        }
+        None => {
+            map.insert(incoming.id.clone(), incoming);
+        }
+    }
 }
 
 fn parse<T: DeserializeOwned>(text: &str) -> Result<T, String> {

@@ -83,6 +83,31 @@ pub struct Person {
     pub email: Option<String>,
 }
 
+impl Person {
+    /// Whether `name` is a missing/fallback placeholder (`""`, `"Unknown"`, or the raw user id)
+    /// rather than a resolved human display name.
+    pub fn is_placeholder_name(name: &str, id: &PersonId) -> bool {
+        let trimmed = name.trim();
+        trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") || trimmed == id.as_str()
+    }
+
+    /// Whether `candidate` should replace `existing` as the display name for `id`:
+    /// never downgrades a resolved name to a placeholder (`"Unknown"`, empty, or raw id)
+    /// and never downgrades a full multi-word name to a shortened word-prefix (such as a
+    /// first-name-only `@mention`).
+    pub fn prefer_name(existing: &str, candidate: &str, id: &PersonId) -> bool {
+        if Self::is_placeholder_name(candidate, id) {
+            return false;
+        }
+        if Self::is_placeholder_name(existing, id) {
+            return true;
+        }
+        let ex: Vec<&str> = existing.split_whitespace().collect();
+        let ca: Vec<&str> = candidate.split_whitespace().collect();
+        !(ca.len() < ex.len() && ca.iter().zip(ex.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    }
+}
+
 /// Extended directory details for a person, fetched on demand for the profile card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

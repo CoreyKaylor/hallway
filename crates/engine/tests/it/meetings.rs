@@ -465,3 +465,109 @@ fn hiding_or_removing_an_upcoming_meeting_takes_it_out_of_the_sidebar_until_a_ne
     });
     assert!(in_meetings(&h, &upcoming), "a new message brings a hidden meeting back");
 }
+
+#[test]
+fn unread_meeting_comments_surface_above_empty_upcoming_meetings_and_notify() {
+    let mut s = Scenario::load("new-user").unwrap();
+    let now = s.now;
+    let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
+    let mk = |id: &str, name: &str, meeting_at: Option<chrono::DateTime<chrono::Utc>>| hallway_model::Conversation {
+        id: ConversationId::new(id),
+        kind: hallway_model::ConversationKind::Group,
+        name: Some(name.into()),
+        members: vec![s.me.clone(), other.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: None,
+        last_read_at: None,
+        meeting_url: Some(format!("https://teams.microsoft.com/l/meetup-join/{id}/0")),
+        meeting_at,
+        primary: false,
+        meeting: true,
+        last_message: None,
+    };
+    s.conversations.push(mk("m-tomorrow", "Tomorrow planning", Some(now + chrono::Duration::days(1))));
+    s.conversations.push(mk("m-in-progress", "Ongoing review", Some(now - chrono::Duration::minutes(30))));
+    s.conversations.push(mk("m-recurring", "Weekly standup", Some(now + chrono::Duration::days(7))));
+    s.conversations.push(mk("m-past", "Yesterday retro", Some(now - chrono::Duration::days(1))));
+
+    let mut h = Harness::with(s);
+    // Keep Meetings collapsed initially: empty scheduled meetings stay tucked away.
+    let collapsed_rows = |h: &Harness| {
+        h.view()
+            .sidebar
+            .sections
+            .into_iter()
+            .find(|sec| sec.id == "meetings")
+            .map(|sec| sec.rows.into_iter().map(|r| r.conversation.to_string()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    assert!(collapsed_rows(&h).is_empty(), "empty scheduled meetings stay hidden while collapsed");
+
+    // A comment arrives in the recurring meeting without an @mention.
+    h.session.apply(ProviderEvent::MessagePosted {
+        message: Message {
+            id: MessageId::new("m-comment-1"),
+            conversation: ConversationId::new("m-recurring"),
+            author: other.clone(),
+            sent: now + chrono::Duration::minutes(2),
+            body: "Dropped the slides in the chat".into(),
+            reply_to: None,
+            quotes: None,
+            mentions: Vec::new(),
+            channel_mentions: Vec::new(),
+            reactions: Vec::new(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+            edited: false,
+            deleted: false,
+            web_url: None,
+            call_event: None,
+        },
+        client_ref: None,
+    });
+    let notes = h.session.take_notifications();
+    assert_eq!(notes.len(), 1, "unmuted meeting comment notifies even without an @mention");
+    assert_eq!(notes[0].conversation.as_str(), "m-recurring");
+    assert_eq!(collapsed_rows(&h), vec!["m-recurring"], "unread meeting pops up while collapsed");
+
+    // Expanding Meetings sorts unread comments above empty future meetings, and in-progress meetings above past ones.
+    h.run("sidebar.toggleSection", json!({"section": "meetings"}));
+    let expanded_ids: Vec<String> = h
+        .view()
+        .sidebar
+        .sections
+        .into_iter()
+        .find(|sec| sec.id == "meetings")
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| r.conversation.to_string())
+        .collect();
+    assert_eq!(expanded_ids, vec!["m-recurring", "m-in-progress", "m-tomorrow", "m-past"]);
+
+    // Muting a meeting stops notifications for subsequent comments.
+    h.run("sidebar.mute", json!({"conversation": "m-recurring", "muted": true}));
+    h.session.apply(ProviderEvent::MessagePosted {
+        message: Message {
+            id: MessageId::new("m-comment-2"),
+            conversation: ConversationId::new("m-recurring"),
+            author: other,
+            sent: now + chrono::Duration::minutes(3),
+            body: "Another note".into(),
+            reply_to: None,
+            quotes: None,
+            mentions: Vec::new(),
+            channel_mentions: Vec::new(),
+            reactions: Vec::new(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+            edited: false,
+            deleted: false,
+            web_url: None,
+            call_event: None,
+        },
+        client_ref: None,
+    });
+    assert!(h.session.take_notifications().is_empty(), "muted meeting suppresses comment notifications");
+}

@@ -277,3 +277,117 @@ fn stale_saved_markdown_preview_without_content_refetches_on_open() {
     let doc = reopened.view().document.expect("document viewer open");
     assert!(doc.markdown.as_deref().is_some_and(|m| m.contains("notes")), "stale saved preview refetched Markdown: {doc:?}");
 }
+
+#[test]
+fn cached_people_and_full_names_survive_snapshot_unknowns_and_short_mentions() {
+    use chrono::Duration;
+    use hallway_model::{Conversation, ConversationId, ConversationKind, Person, PersonId, Presence};
+    use hallway_provider::ProviderEvent;
+
+    let mut scenario = Scenario::load("new-user").unwrap();
+    let me = scenario.me.clone();
+    let now = scenario.now;
+    let p_recent = PersonId::new("u-jane");
+    let p_older = PersonId::new("u-alex");
+    scenario.people.push(Person {
+        id: p_recent.clone(),
+        display_name: "Jane Doe".into(),
+        presence: Presence::Available,
+        activity: None,
+        status_text: None,
+        status_expires_at: None,
+        photo: None,
+        email: Some("jane@contoso.test".into()),
+    });
+    scenario.people.push(Person {
+        id: p_older.clone(),
+        display_name: "Alex Rivera".into(),
+        presence: Presence::Away,
+        activity: None,
+        status_text: None,
+        status_expires_at: None,
+        photo: None,
+        email: Some("alex@contoso.test".into()),
+    });
+    let dm_recent = Conversation {
+        id: ConversationId::new("dm-jane"),
+        kind: ConversationKind::Direct,
+        name: None,
+        members: vec![me.clone(), p_recent.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: Some(now - Duration::minutes(5)),
+        last_read_at: Some(now - Duration::minutes(1)),
+        meeting_url: None,
+        meeting_at: None,
+        primary: false,
+        meeting: false,
+        last_message: None,
+    };
+    let dm_older = Conversation {
+        id: ConversationId::new("dm-alex"),
+        kind: ConversationKind::Direct,
+        name: None,
+        members: vec![me.clone(), p_older.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: Some(now - Duration::hours(2)),
+        last_read_at: Some(now - Duration::hours(1)),
+        meeting_url: None,
+        meeting_at: None,
+        primary: false,
+        meeting: false,
+        last_message: None,
+    };
+    scenario.conversations.push(dm_recent.clone());
+    scenario.conversations.push(dm_older);
+
+    let mut session = Session::new(FixedClock(now));
+    let mut provider = FixtureProvider::new(scenario.clone());
+    session.settle(&mut provider);
+    let saved = session.saved_copy().expect("saved copy");
+
+    // Reopen from cache, then apply a Snapshot where Jane comes back as "Unknown" and Alex is not
+    // in the first page of Snapshot yet.
+    let mut reopened = Session::new(FixedClock(now));
+    assert!(reopened.restore(saved));
+    reopened.apply(ProviderEvent::Snapshot {
+        me: me.clone(),
+        people: vec![
+            scenario.people.iter().find(|p| p.id == me).unwrap().clone(),
+            Person {
+                id: p_recent.clone(),
+                display_name: "Unknown".into(),
+                presence: Presence::Unknown,
+                activity: None,
+                status_text: None,
+                status_expires_at: None,
+                photo: None,
+                email: None,
+            },
+        ],
+        teams: scenario.teams.clone(),
+        conversations: vec![dm_recent],
+    });
+
+    let label_of = |s: &Session, id: &str| {
+        s.view().sidebar.sections.into_iter().flat_map(|sec| sec.rows).find(|r| r.conversation.as_str() == id).map(|r| r.label)
+    };
+    assert_eq!(label_of(&reopened, "dm-jane").as_deref(), Some("Jane Doe"), "cached full name survives Snapshot Unknown");
+    assert_eq!(label_of(&reopened, "dm-alex").as_deref(), Some("Alex Rivera"), "cached person outside Snapshot page survives until listing");
+
+    // A shortened first-name-only update must never downgrade a cached full name either.
+    reopened.apply(ProviderEvent::People {
+        people: vec![Person {
+            id: p_recent,
+            display_name: "Jane".into(),
+            presence: Presence::Unknown,
+            activity: None,
+            status_text: None,
+            status_expires_at: None,
+            photo: None,
+            email: None,
+        }],
+    });
+    assert_eq!(label_of(&reopened, "dm-jane").as_deref(), Some("Jane Doe"), "shortened first name never overwrites full name");
+}

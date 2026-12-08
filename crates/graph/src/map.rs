@@ -62,12 +62,30 @@ fn custom_reaction(r: &wire::Reaction, by: PersonId) -> Reaction {
 /// A message, and the people named on it. `None` for non-call system events or messages without
 /// an author or timestamp.
 pub fn message(conversation: &ConversationId, m: &wire::ChatMessage, root: Option<&str>) -> Option<(Message, Vec<Person>)> {
+    let (msg, mut people, mentions_people) = message_with_hints(conversation, m, root)?;
+    for p in mentions_people {
+        if !people.iter().any(|existing| existing.id == p.id) {
+            people.push(p);
+        }
+    }
+    Some((msg, people))
+}
+
+/// A message, the authoritative people on it (its author or call participants), and lower-priority
+/// fallback people extracted from `@mentions` (which Teams often shortens to a first name).
+pub(crate) fn message_with_hints(
+    conversation: &ConversationId,
+    m: &wire::ChatMessage,
+    root: Option<&str>,
+) -> Option<(Message, Vec<Person>, Vec<Person>)> {
     if m.message_type.as_deref().is_some_and(|t| t != "message") {
-        return call_event_message(conversation, m, root);
+        let (msg, people) = call_event_message(conversation, m, root)?;
+        return Some((msg, people, Vec::new()));
     }
     let sent: DateTime<Utc> = m.created_date_time?;
     let author = author(m.from.as_ref()?)?;
-    let mut people = vec![author.clone()];
+    let people = vec![author.clone()];
+    let mut mention_people = Vec::new();
     let deleted = m.deleted_date_time.is_some();
     let mut channel_ids: Vec<u32> = Vec::new();
     let mut mentions = Vec::new();
@@ -83,7 +101,7 @@ pub fn message(conversation: &ConversationId, m: &wire::ChatMessage, root: Optio
             }
             if let Some(name) = u.display_name.clone().filter(|n| !n.trim().is_empty()) {
                 let photo = body::profile_photo(id.as_str());
-                people.push(Person {
+                mention_people.push(Person {
                     id,
                     display_name: name,
                     presence: Presence::Unknown,
@@ -164,7 +182,7 @@ pub fn message(conversation: &ConversationId, m: &wire::ChatMessage, root: Optio
         web_url: m.web_url.clone().filter(|u| u.starts_with("https://")),
         call_event: None,
     };
-    Some((message, people))
+    Some((message, people, mention_people))
 }
 
 /// Map a Graph `systemEventMessage` carrying a call/meeting `eventDetail` into a structured

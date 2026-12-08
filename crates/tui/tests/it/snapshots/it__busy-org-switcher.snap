@@ -4,7 +4,7 @@ expression: "render_text(&host.session.view(), 120, 32)"
 ---
  Fixtures: busy-org  ·  Sam Rivera (Available)  [Set status]
   Jump to…  Ctrl+K           │ #announcements                                                         [Meet now] [Meet]
-  Unreads  10               ╭ Jump to… ────────────────────────────────────────────────────╮
+  Unreads  14               ╭ Jump to… ────────────────────────────────────────────────────╮
   Threads                   │> des▏                                                        │
                             │Channels 10 · Meetings 1  Tab jumps                           │──────────────────────────
 ▾ Channels              Find│Channels                                                      │

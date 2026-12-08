@@ -1962,3 +1962,206 @@ fn hiding_an_upcoming_calendar_meeting_calls_hide_for_user_and_survives_calendar
     r.settle();
     assert!(row(&r.view(), meet_id).is_none(), "hidden meeting stays hidden after calendar refresh");
 }
+
+#[test]
+fn dm_names_resolve_unknown_members_and_never_regress_on_null_refresh_call_events_or_short_mentions() {
+    let initial_chats = json!({"value": [
+        {
+            "id": "c-dm-null",
+            "chatType": "oneOnOne",
+            "members": [
+                {"userId": ME, "displayName": "Rosa Quill"},
+                {"userId": "u-sam", "displayName": null}
+            ],
+            "lastMessagePreview": {
+                "createdDateTime": "2026-11-24T15:00:00Z",
+                "messageType": "message",
+                "from": {"user": {"id": ME, "displayName": "Rosa Quill"}},
+                "body": {"contentType": "text", "content": "hey"}
+            },
+            "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:05:00Z"}
+        },
+        {
+            "id": "c-dm-preview",
+            "chatType": "oneOnOne",
+            "members": [
+                {"userId": ME, "displayName": "Rosa Quill"},
+                {"userId": "u-elin", "displayName": null}
+            ],
+            "lastMessagePreview": {
+                "createdDateTime": "2026-11-24T15:01:00Z",
+                "messageType": "message",
+                "from": {"user": {"id": "u-elin", "displayName": "Elin Strand"}},
+                "body": {"contentType": "text", "content": "hello"}
+            },
+            "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:05:00Z"}
+        }
+    ]});
+    let batch_users = json!({
+        "responses": [
+            {
+                "id": "0",
+                "status": 200,
+                "body": {"id": "u-sam", "displayName": "Sam Rivera", "userPrincipalName": "sam@contoso.test"}
+            }
+        ]
+    });
+    // Subsequent chat refresh drops displayName back to null and omits members on c-dm-preview.
+    let degraded_chats = json!({"value": [
+        {
+            "id": "c-dm-null",
+            "chatType": "oneOnOne",
+            "members": [
+                {"userId": ME, "displayName": "Rosa Quill"},
+                {"userId": "u-sam", "displayName": null}
+            ],
+            "lastMessagePreview": {
+                "createdDateTime": "2026-11-24T15:31:00Z",
+                "messageType": "message",
+                "from": {"user": {"id": ME, "displayName": "Rosa Quill"}},
+                "body": {"contentType": "text", "content": "ping"}
+            },
+            "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:31:00Z"}
+        },
+        {
+            "id": "c-dm-preview",
+            "chatType": "oneOnOne",
+            "members": [],
+            "lastMessagePreview": {
+                "createdDateTime": "2026-11-24T15:31:00Z",
+                "messageType": "message",
+                "from": {"user": {"id": "u-elin", "displayName": null}},
+                "body": {"contentType": "text", "content": "still here"}
+            },
+            "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:31:00Z"}
+        }
+    ]});
+    // Messages carrying a shortened @Sam mention AND a callEnded event with null participant displayName.
+    let messages_with_mention_and_call = json!({"value": [
+        {
+            "id": "m-call-end",
+            "messageType": "systemEventMessage",
+            "createdDateTime": "2026-11-24T15:20:00Z",
+            "eventDetail": {
+                "@odata.type": "#microsoft.graph.callEndedEventMessageDetail",
+                "callId": "call-1",
+                "callEventType": "call",
+                "callDuration": "PT1M",
+                "initiator": {"user": {"id": "u-sam", "displayName": null}},
+                "callParticipants": [
+                    {"participant": {"user": {"id": "u-sam", "displayName": null}}},
+                    {"participant": {"user": {"id": ME, "displayName": null}}}
+                ]
+            }
+        },
+        {
+            "id": "m-short-mention",
+            "messageType": "message",
+            "createdDateTime": "2026-11-24T15:21:00Z",
+            "from": {"user": {"id": ME, "displayName": "Rosa Quill"}},
+            "body": {"contentType": "html", "content": "<p><at id=\"0\">Sam</at> check this</p>"},
+            "mentions": [{
+                "id": 0,
+                "mentionText": "Sam",
+                "mentioned": {"user": {"id": "u-sam", "displayName": "Sam"}}
+            }]
+        }
+    ]});
+
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Get, "/me/calendarView?", 200, &json!({"value": []}).to_string())
+        .on(Method::Post, "/$batch", 200, &batch_users.to_string())
+        .on(Method::Get, "/chats/c-dm-null/messages", 200, &messages_with_mention_and_call.to_string())
+        .on(Method::Get, "/chats/c-dm-preview/messages", 200, &json!({"value": []}).to_string())
+        .instead(Method::Get, "/me/chats?$expand=members,lastMessagePreview", 200, &degraded_chats.to_string())
+        .once(Method::Get, "/me/chats?$expand=members,lastMessagePreview", Ok(Response::new(200, initial_chats.to_string())));
+
+    let mut r = Run::new(transport, Some(tokens(60)));
+    // Both DMs resolved their full names automatically without clicking either chat.
+    assert_eq!(row(&r.view(), "c-dm-null").map(|x| x.label.clone()), Some("Sam Rivera".into()), "null member resolved via /$batch /users");
+    assert_eq!(row(&r.view(), "c-dm-preview").map(|x| x.label.clone()), Some("Elin Strand".into()), "null member resolved from lastMessagePreview");
+
+    // Advance 35s to trigger CheckChats returning null displayNames and empty members.
+    r.clock.advance(Duration::seconds(35));
+    r.settle();
+    assert_eq!(row(&r.view(), "c-dm-null").map(|x| x.label.clone()), Some("Sam Rivera".into()), "null refresh does not regress to Unknown");
+    assert_eq!(row(&r.view(), "c-dm-preview").map(|x| x.label.clone()), Some("Elin Strand".into()), "memberless refresh keeps Elin Strand");
+
+    // Open c-dm-null (loading the shortened @Sam mention and null-displayName callEnded event).
+    r.run("nav.select", json!({"conversation": "c-dm-null"}));
+    assert_eq!(row(&r.view(), "c-dm-null").map(|x| x.label.clone()), Some("Sam Rivera".into()), "short mention & call event never regress full name");
+}
+
+#[test]
+fn two_lists_check_chats_fetches_members_for_newly_discovered_meeting_chat() {
+    let meet_id = "19:meeting_live_two_lists@thread.v2";
+    let initial_members = json!({"value": [
+        {"id": "c-dm", "chatType": "oneOnOne", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:05:00Z"}}
+    ]});
+    let initial_previews = json!({"value": [
+        {"id": "c-dm", "chatType": "oneOnOne",
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T15:00:00Z", "messageType": "message",
+            "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+            "body": {"contentType": "text", "content": "hi"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:05:00Z"}}
+    ]});
+    let later_previews = json!({"value": [
+        {"id": meet_id, "chatType": "meeting", "topic": "Incident triage",
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T15:31:00Z", "messageType": "message",
+            "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+            "body": {"contentType": "text", "content": "Deploying hotfix now"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:00:00Z"}},
+        {"id": "c-dm", "chatType": "oneOnOne",
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T15:00:00Z", "messageType": "message",
+            "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+            "body": {"contentType": "text", "content": "hi"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:05:00Z"}}
+    ]});
+    let meet_chat = json!({
+        "id": meet_id,
+        "chatType": "meeting",
+        "topic": "Incident triage",
+        "members": [
+            {"userId": ME, "displayName": "Rosa Quill"},
+            {"userId": "u-bo", "displayName": "Bo Lindqvist"}
+        ],
+        "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:00:00Z"}
+    });
+    let meet_messages = json!({"value": [
+        {"id": "m-triage-1", "messageType": "message", "createdDateTime": "2026-11-24T15:31:00Z",
+         "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+         "body": {"contentType": "text", "content": "Deploying hotfix now"}}
+    ]});
+
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Get, "/me/calendarView?", 200, &json!({"value": []}).to_string())
+        .instead(
+            Method::Get,
+            "/me/chats?$expand=members,lastMessagePreview",
+            400,
+            &json!({"error": {"code": "BadRequest", "message": "split"}}).to_string(),
+        )
+        .instead(Method::Get, "/me/chats?$expand=members&", 200, &initial_members.to_string())
+        .instead(Method::Get, "/me/chats?$expand=lastMessagePreview", 200, &later_previews.to_string())
+        .once(Method::Get, "/me/chats?$expand=lastMessagePreview", Ok(Response::new(200, initial_previews.to_string())))
+        .on(Method::Get, &format!("/chats/{meet_id}?$expand=members"), 200, &meet_chat.to_string())
+        .on(Method::Get, &format!("/chats/{meet_id}/messages"), 200, &meet_messages.to_string());
+
+    let mut r = Run::new(transport, Some(tokens(60)));
+    assert!(row(&r.view(), meet_id).is_none());
+
+    // Advance 35s so CheckChats (using ChatList::Previews) discovers the brand-new meeting chat.
+    r.clock.advance(Duration::seconds(35));
+    r.settle();
+
+    let v = r.view();
+    let meet_row = row(&v, meet_id).expect("new meeting chat pops up in collapsed Meetings even under two_lists");
+    assert_eq!(meet_row.label, "Incident triage");
+    assert_eq!(meet_row.unread, 1);
+    let notes = r.session.take_notifications();
+    assert!(notes.iter().any(|n| n.conversation.as_str() == meet_id), "meeting comment triggered notification: {notes:?}");
+}

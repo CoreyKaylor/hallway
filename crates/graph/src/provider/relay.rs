@@ -145,6 +145,7 @@ pub(super) struct RelayState {
     watched_sent: Vec<String>,
     last_poke_check: HashMap<ConversationId, DateTime<Utc>>,
     recheck_pokes: HashSet<ConversationId>,
+    pub(super) recheck_chats: bool,
 }
 
 impl RelayState {
@@ -160,6 +161,7 @@ impl RelayState {
         self.watched_sent.clear();
         self.last_poke_check.clear();
         self.recheck_pokes.clear();
+        self.recheck_chats = false;
     }
 
     pub(super) fn configured(&self) -> bool {
@@ -174,8 +176,11 @@ impl RelayState {
         self.connected && self.by_target.contains_key(&SubTarget::Presence)
     }
 
+    /// Whether a Graph subscription delivers messages even for brand-new chats not yet in
+    /// `self.targets` (`SubTarget::ChatsAll`). Org fan-out only pokes chats already in
+    /// `watched_sent`, so periodic `CheckChats` still runs to discover new DMs and meetings.
     pub(super) fn covers_all_chats(&self) -> bool {
-        self.connected && (self.org_fanout || self.by_target.contains_key(&SubTarget::ChatsAll))
+        self.connected && self.by_target.contains_key(&SubTarget::ChatsAll)
     }
 
     pub(super) fn covers_all_channels(&self) -> bool {
@@ -341,12 +346,21 @@ impl GraphProvider {
             self.check(&conv);
             return;
         }
-        // Unloaded chat: refresh the chat list previews immediately so unread counts update.
-        if !conv.as_str().contains('/') && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
-            self.live.chats_at = Some(self.clock.now());
-            let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
-            let url = self.url(list.path());
-            self.start(Job::CheckChats { list }, Request::get(url));
+        // Unloaded chat (e.g. a calendar meeting or DM not yet opened): load its newest messages
+        // directly so comments arrive immediately even if `/me/chats` lags behind the webhook,
+        // and also refresh chat previews (coalescing if one is already in flight).
+        if !conv.as_str().contains('/') {
+            if !self.pending(|j| matches!(j, Job::Messages { conversation, before: None } if conversation == &conv)) {
+                self.load(&conv, None, super::MAX_PAGE);
+            }
+            if self.pending(|j| matches!(j, Job::CheckChats { .. })) {
+                self.relay.recheck_chats = true;
+            } else {
+                self.live.chats_at = Some(self.clock.now());
+                let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
+                let url = self.url(list.path());
+                self.start(Job::CheckChats { list }, Request::get(url));
+            }
         }
     }
 
@@ -738,7 +752,7 @@ impl GraphProvider {
 
     fn ingest_pushed_message(&mut self, conversation: &ConversationId, w: &wire::ChatMessage, change_type: Option<&str>) {
         let root = w.reply_to_id.as_deref();
-        let Some((mut message, people)) = map::message(conversation, w, root) else {
+        let Some((mut message, people, mention_people)) = map::message_with_hints(conversation, w, root) else {
             return;
         };
         if change_type.is_some_and(|c| c.eq_ignore_ascii_case("deleted")) {
@@ -750,6 +764,7 @@ impl GraphProvider {
             *since = (*since).max(at);
         }
         self.learn(people);
+        self.learn_fallback(mention_people);
         let key = (conversation.clone(), message.id.clone());
         match self.cache.get(&key) {
             None if self.sending(conversation) && self.me.as_ref() == Some(&message.author) => {}

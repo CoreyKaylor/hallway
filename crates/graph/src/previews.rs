@@ -132,14 +132,17 @@ pub(crate) fn parse_teams_message_link(url: &str) -> Option<TeamsMessageLink> {
 /// Extract the Graph meeting chat id (`19:meeting_…@thread.v2`) from a Teams `meetup-join` URL,
 /// rejecting channel meetings (`@thread.tacv2`) and hostile/traversal paths.
 pub(crate) fn meeting_chat_id(join_url: &str) -> Option<String> {
-    let rest = [
+    let lower = join_url.to_ascii_lowercase();
+    let prefix_len = [
         "https://teams.microsoft.com/l/meetup-join/",
         "https://teams.cloud.microsoft/l/meetup-join/",
         "https://teams.microsoft.us/l/meetup-join/",
         "https://teams.live.com/l/meetup-join/",
     ]
     .into_iter()
-    .find_map(|prefix| join_url.strip_prefix(prefix))?;
+    .find(|prefix| lower.starts_with(prefix))
+    .map(str::len)?;
+    let rest = &join_url[prefix_len..];
     let no_frag = rest.split('#').next().unwrap_or(rest);
     let path = no_frag.split('?').next().unwrap_or(no_frag);
     let seg = path.split('/').find(|s| !s.is_empty())?;

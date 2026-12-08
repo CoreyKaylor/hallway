@@ -282,12 +282,14 @@ impl GraphProvider {
         let mut posted: Vec<Message> = Vec::new();
         let mut changed: Vec<Message> = Vec::new();
         let mut people = Vec::new();
+        let mut mention_people = Vec::new();
         for m in &page.value {
             let root = std::iter::once((m, None));
             let replies = m.replies.iter().map(|r| (r, Some(m.id.as_str())));
             for (w, root) in root.chain(replies) {
-                let Some((msg, who)) = map::message(conversation, w, root) else { continue };
+                let Some((msg, who, mentions)) = map::message_with_hints(conversation, w, root) else { continue };
                 people.extend(who);
+                mention_people.extend(mentions);
                 match self.cache.get(&(conversation.clone(), msg.id.clone())) {
                     // The send in flight reports this client's own message.
                     None if sending && self.me.as_ref() == Some(&msg.author) => {}
@@ -305,6 +307,7 @@ impl GraphProvider {
             self.live.lively_at = Some(self.clock.now());
         }
         self.learn(people);
+        self.learn_fallback(mention_people);
         posted.sort_by(|a, b| a.sent.cmp(&b.sent).then_with(|| a.id.cmp(&b.id)));
         for message in posted {
             self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
@@ -316,22 +319,30 @@ impl GraphProvider {
         }
     }
 
-    /// The chat list's first page: chats whose newest message moved are reported (the engine
-    /// loads those that are unread), and the open one is checked at once.
+    /// The chat list's first page: chats whose newest message or read marker moved are reported
+    /// (the engine loads those that are unread), and the open one is checked at once.
     pub(super) fn on_check_chats(&mut self, page: wire::Page<wire::Chat>, list: ChatList) {
         self.recovered();
         let created = |c: &wire::Chat| c.last_message_preview.as_ref().and_then(|p| p.created_date_time);
+        let read_at = |c: &wire::Chat| c.viewpoint.as_ref().and_then(|v| v.last_message_read_date_time);
         let mut moved = Vec::new();
+        let mut need_members = Vec::new();
         for c in page.value {
             let before = self.previews.get(&c.id).and_then(created);
+            let before_read = self.previews.get(&c.id).and_then(read_at);
             let known = self.chats.contains_key(&c.id);
-            if !known || created(&c) != before {
+            if !known || created(&c) != before || read_at(&c) != before_read {
                 moved.push(c.id.clone());
             }
             if list != ChatList::Previews {
-                self.chats.insert(c.id.clone(), c.clone());
+                self.store_chat(c.clone());
+            } else if !known {
+                need_members.push(c.id.clone());
             }
             self.previews.insert(c.id.clone(), c);
+        }
+        for id in need_members {
+            self.fetch_chat(&id);
         }
         let mut people = Vec::new();
         let mut conversations = Vec::new();
@@ -353,6 +364,12 @@ impl GraphProvider {
         {
             self.live.open_at = Some(self.clock.now());
             self.check(&open);
+        }
+        if std::mem::take(&mut self.relay.recheck_chats) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
+            self.live.chats_at = Some(self.clock.now());
+            let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
+            let url = self.url(list.path());
+            self.start(Job::CheckChats { list }, Request::get(url));
         }
     }
 

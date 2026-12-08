@@ -1664,8 +1664,8 @@ pub(crate) fn shown_in_sidebar(state: &State, c: &Conversation, current: &HashSe
     kept(state, &c.id) || state.ui.selected.as_ref() == Some(&c.id) || current.contains(&c.id) || current_meeting(state, c)
 }
 
-/// A meeting chat the Meetings section shows by itself: active in the last two weeks, or one
-/// that mentions the person and is unread — unless removed since its last message.
+/// A meeting chat the Meetings section shows by itself: active in the last two weeks, or unread
+/// — unless removed since its last message.
 fn current_meeting(state: &State, c: &Conversation) -> bool {
     if !c.meeting {
         return false;
@@ -1677,7 +1677,7 @@ fn current_meeting(state: &State, c: &Conversation) -> bool {
         return false;
     }
     let activity = chat_activity(state, &c.id);
-    activity.is_some_and(|a| state.now - a < Duration::days(MEETING_DAYS)) || state.data.unread(c).1 > 0
+    activity.is_some_and(|a| state.now - a < Duration::days(MEETING_DAYS)) || state.data.seems_unread(c, state.now)
 }
 
 /// `shown_in_sidebar` for one conversation.
@@ -1693,22 +1693,27 @@ pub(crate) fn in_sidebar(state: &State, c: &Conversation) -> bool {
 
 /// Sort key for meetings in the sidebar and Meetings browser:
 /// 1. Live meetings with an active call right now (soonest scheduled first).
-/// 2. Starting-now and upcoming meetings (`meeting_at >= now - 10m`), chronologically ascending
-///    (soonest first — today before tomorrow before next week).
-/// 3. Past and message-only meeting chats, reverse-chronologically (most recent activity first).
+/// 2. Unread, unmuted meeting chats with active comments (most recent message first).
+/// 3. In-progress and upcoming scheduled meetings (`meeting_at >= now - 60m`), chronologically
+///    ascending (soonest first — today before tomorrow before next week).
+/// 4. Past and message-only meeting chats, reverse-chronologically (most recent activity first).
 pub(crate) fn meeting_sort_key(state: &State, c: &Conversation) -> (u8, i64, std::cmp::Reverse<i64>, String) {
     let slug = !state.ui.channel_slugs_off;
     let label = conversation_label(&state.data, c, slug).1.to_lowercase();
     let active = state.ui.calls.active.contains_key(&c.id);
-    let upcoming = c.meeting_at.filter(|t| *t >= state.now - Duration::minutes(10));
+    let unread = !state.is_muted(c) && state.data.seems_unread(c, state.now);
+    let upcoming = c.meeting_at.filter(|t| *t >= state.now - Duration::minutes(60));
     let recent = state.data.last_activity(&c.id).map_or(i64::MIN, |t| t.timestamp());
+    let recent_msg = state.data.last_message_activity(&c.id).map_or(recent, |t| t.timestamp());
     if active {
         let at = c.meeting_at.map_or(i64::MAX, |t| t.timestamp());
-        (0, at, std::cmp::Reverse(recent), label)
+        (0, at, std::cmp::Reverse(recent_msg), label)
+    } else if unread {
+        (1, 0, std::cmp::Reverse(recent_msg), label)
     } else if let Some(at) = upcoming {
-        (1, at.timestamp(), std::cmp::Reverse(recent), label)
+        (2, at.timestamp(), std::cmp::Reverse(recent), label)
     } else {
-        (2, 0, std::cmp::Reverse(recent), label)
+        (3, 0, std::cmp::Reverse(recent), label)
     }
 }
 
@@ -1793,8 +1798,6 @@ fn sidebar(state: &State) -> SidebarView {
                         (label, detail)
                     };
                     let (unread, mentions) = data.unread(c);
-                    // A meeting chat is quiet: unread only when it mentions the person.
-                    let unread = if c.meeting && mentions == 0 { 0 } else { unread };
                     let other = data.other_person(c);
                     let has_draft = left_drafts(state).iter().any(|(cid, _, _)| cid == &c.id);
                     let loc = local(&state.ui);
@@ -1809,7 +1812,7 @@ fn sidebar(state: &State) -> SidebarView {
                         unread_known: data.unread_known(c),
                         // While a reader has the main pane, no conversation is the one shown.
                         selected: state.ui.reader.is_none() && state.ui.selected.as_ref() == Some(&c.id),
-                        muted: state.is_muted(c) || (c.meeting && mentions == 0),
+                        muted: state.is_muted(c),
                         has_draft,
                         custom_name,
                         full_name,
@@ -1826,9 +1829,12 @@ fn sidebar(state: &State) -> SidebarView {
                 .collect();
             let unread = rows.iter().filter(|r| r.unread > 0 && !r.muted).count();
             let total = rows.len();
-            // Collapsed, a section still shows what is open and what asks for attention.
-            let rows: Vec<SidebarRow> =
-                if collapsed { rows.into_iter().filter(|r| r.selected || r.mentions > 0 || (r.unread > 0 && !r.muted)).collect() } else { rows };
+            // Collapsed, a section still shows what is open, live, or asks for attention.
+            let rows: Vec<SidebarRow> = if collapsed {
+                rows.into_iter().filter(|r| r.selected || r.active_call || r.mentions > 0 || (r.unread > 0 && !r.muted)).collect()
+            } else {
+                rows
+            };
             let empty = (total == 0).then(|| match id.as_str() {
                 "direct" => "No recent direct messages.".to_string(),
                 "starred" => "Nothing starred.".to_string(),
@@ -3545,7 +3551,8 @@ fn pinned_view(ctx: &Ctx<'_>) -> Option<PinnedView> {
     Some(PinnedView { conversation: conv_id.clone(), title, items, empty })
 }
 
-/// Unread one-to-one messages and mentions anywhere else, over the sidebar's conversations.
+/// Unread one-to-one messages, unread meeting chat messages, and mentions anywhere else, over the
+/// sidebar's conversations.
 fn badge(state: &State) -> usize {
     let data = &state.data;
     sidebar_order(state)
@@ -3554,13 +3561,12 @@ fn badge(state: &State) -> usize {
         .filter(|c| !state.is_muted(c))
         .map(|c| {
             let (unread, mentions) = data.unread(c);
-            if matches!(c.kind, ConversationKind::Direct) { unread } else { mentions }
+            if matches!(c.kind, ConversationKind::Direct) || c.meeting { unread } else { mentions }
         })
         .sum()
 }
 
-/// Whether any non-muted sidebar conversation has unread messages (excluding quiet meeting chats
-/// that don't mention the person).
+/// Whether any non-muted sidebar conversation has unread messages.
 fn has_unread(state: &State) -> bool {
     sidebar_order(state).iter().filter_map(|id| state.data.conversation(id)).any(|c| state.wants_attention(c))
 }

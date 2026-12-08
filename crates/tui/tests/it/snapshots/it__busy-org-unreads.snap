@@ -4,7 +4,7 @@ expression: "render_text(&host.session.view(), 120, 32)"
 ---
  Fixtures: busy-org  ·  Sam Rivera (Available)  [Set status]
   Jump to…  Ctrl+K           │ Unreads
-› Unreads  10                │ ↑↓ move · R mark read · Enter open · Esc close · Shift+Esc all read
+› Unreads  14                │ ↑↓ move · R mark read · Enter open · Esc close · Shift+Esc all read
   Threads                    │
                              │ ▌ Customer call prep  1 new · 1 mention                                 Mark read  Open
 ▾ Channels              Find │ ──────────────────────────────────────── Today ────────────────────────────────────────
@@ -12,25 +12,25 @@ expression: "render_text(&host.session.view(), 120, 32)"
   # design                   │ ▎  LN  Luca Northcote  08:50
   # help                     │ ▎      @Sam Rivera can you bring the forecast numbers?
   # incidents                │
-  # mobile                   │   Cleo, Dario, Elin  1 new                                              Mark read  Open
+  # mobile                   │   Weekly sync  1 new                                                    Mark read  Open
   # planning                 │ ──────────────────────────────────────── Today ────────────────────────────────────────
   # platform                 │
-  # random                   │    DF  Dario Fairholm  14:54
-  # design:releases          │        Looking for feedback on the quarterly plan
+  # random                   │    FD  Femi Dunmore  15:00
+  # design:releases          │        Meeting notes are in the shared document.
   # platform:releases        │
-  # reviews                  │   Elin, Femi, Greta +1  1 new                                           Mark read  Open
+  # reviews                  │   Cleo, Dario, Elin  1 new                                              Mark read  Open
   # social                   │ ──────────────────────────────────────── Today ────────────────────────────────────────
   # standup                  │
-                             │    HB  Hugo Brightwater  14:23
-▾ Direct messages       Find │        Reminder about the offsite agenda
+                             │    DF  Dario Fairholm  14:54
+▾ Direct messages       Find │        Looking for feedback on the quarterly plan
   + Platform crew  3 people  │
-  + Cleo, Dario, Elin       •│   Data crew  2 new                                                      Mark read  Open
+  + Cleo, Dario, Elin       •│   Elin, Femi, Greta +1  1 new                                           Mark read  Open
   A● Ada Ashgrove            │ ──────────────────────────────────────── Today ────────────────────────────────────────
   D○ Dario Fairholm          │
-  + Elin, Femi, Greta +1    •│    JP  Jonah Pebblestone  13:32
-  G◐ Greta Kestrel           │        Reminder about the new dashboard
+  + Elin, Femi, Greta +1    •│    HB  Hugo Brightwater  14:23
+  G◐ Greta Kestrel           │        Reminder about the offsite agenda
   J⊘ Jonah Pebblestone       │
-  M⊘ Mira Elderfield         │    JP  Jonah Pebblestone  13:52
-  + Data crew  6 people     •│        Can someone take a look at the offsite agenda
+  M⊘ Mira Elderfield         │   Data crew  2 new                                                      Mark read  Open
+  + Data crew  6 people     •│ ──────────────────────────────────────── Today ────────────────────────────────────────
   P● Pavel Juniper           │
  ↑↓ move   R mark read   Enter open   Esc close   Shift+Esc mark all read   F6 pane
