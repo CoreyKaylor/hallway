@@ -78,11 +78,11 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             platform: macos
             deb_arch: ""
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             platform: macos
             deb_arch: ""
           - target: x86_64-unknown-linux-gnu
@@ -122,11 +122,7 @@ jobs:
       - name: Build release binaries
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: |
-          cargo build --release --locked --target "${{ matrix.target }}" \
-            -p hallway-desktop \
-            -p hallway-tui-app \
-            -p hallway-cli
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p hallway-desktop -p hallway-tui-app -p hallway-cli
 
       - name: Package Linux archives and .deb
         if: matrix.platform == 'linux'
