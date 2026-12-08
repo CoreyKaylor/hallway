@@ -331,7 +331,7 @@ fn active_meeting_exposes_joinable_meeting_metadata_and_wording() {
 }
 
 #[test]
-fn meetings_sort_active_then_upcoming_soonest_first_then_past_most_recent_first() {
+fn meetings_sort_live_unread_single_imminent_then_commented_newest_first() {
     let mut s = Scenario::load("new-user").unwrap();
     let now = s.now;
     let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
@@ -344,7 +344,7 @@ fn meetings_sort_active_then_upcoming_soonest_first_then_past_most_recent_first(
             last_read: None,
             muted: false,
             last_activity,
-            last_read_at: None,
+            last_read_at: last_activity,
             meeting_url: Some(format!("https://teams.microsoft.com/l/meetup-join/{id}/0")),
             meeting_at,
             primary: false,
@@ -352,12 +352,14 @@ fn meetings_sort_active_then_upcoming_soonest_first_then_past_most_recent_first(
             last_message: None,
         }
     };
-    // Insert intentionally out of order.
+    // Insert intentionally out of order, including two empty meetings within 15m and empty future/past ones.
     s.conversations.push(mk("m-next-week", "Next week planning", Some(now + chrono::Duration::days(7)), None));
-    s.conversations.push(mk("m-past-older", "Last week retro", Some(now - chrono::Duration::days(5)), None));
+    s.conversations.push(mk("m-past-empty", "Last week retro", Some(now - chrono::Duration::days(5)), None));
     s.conversations.push(mk("m-tomorrow", "Tomorrow standup", Some(now + chrono::Duration::days(1)), None));
-    s.conversations.push(mk("m-past-recent", "Morning triage", None, Some(now - chrono::Duration::hours(2))));
-    s.conversations.push(mk("m-soon", "Starting in 15m", Some(now + chrono::Duration::minutes(15)), None));
+    s.conversations.push(mk("m-commented-older", "Yesterday sync", Some(now + chrono::Duration::days(6)), Some(now - chrono::Duration::days(1))));
+    s.conversations.push(mk("m-commented-recent", "Morning triage", None, Some(now - chrono::Duration::hours(2))));
+    s.conversations.push(mk("m-soon-2", "Starting in 14m", Some(now + chrono::Duration::minutes(14)), None));
+    s.conversations.push(mk("m-soon-1", "Starting in 10m", Some(now + chrono::Duration::minutes(10)), None));
     s.conversations.push(mk("m-live", "Live incident bridge", Some(now + chrono::Duration::minutes(30)), None));
 
     let mut h = Harness::with(s);
@@ -385,18 +387,21 @@ fn meetings_sort_active_then_upcoming_soonest_first_then_past_most_recent_first(
         client_ref: None,
     });
 
-    let expected = vec!["m-live", "m-soon", "m-tomorrow", "m-next-week", "m-past-recent", "m-past-older"];
-
-    // Sidebar Meetings section order.
+    // Sidebar keeps only the single next empty upcoming meeting within 15m (`m-soon-1`), never
+    // flooding ahead of commented meetings with `m-soon-2`, `m-tomorrow`, `m-next-week`, or `m-past-empty`.
     let v = h.view();
     let sidebar_ids: Vec<&str> =
         v.sidebar.sections.iter().find(|sec| sec.id == "meetings").expect("meetings section").rows.iter().map(|r| r.conversation.as_str()).collect();
-    assert_eq!(sidebar_ids, expected, "sidebar meetings order");
+    assert_eq!(sidebar_ids, vec!["m-live", "m-soon-1", "m-commented-recent", "m-commented-older"], "sidebar meetings order");
 
-    // Meetings browser order matches.
+    // Meetings browser still lists every meeting, with commented meetings ahead of empty future/past ones.
     h.run("browse.open", json!({"kind": "meetings"}));
     let browser_ids: Vec<String> = h.view().browser.expect("browser").rows.into_iter().map(|r| r.conversation.to_string()).collect();
-    assert_eq!(browser_ids, expected, "browser meetings order");
+    assert_eq!(
+        browser_ids,
+        vec!["m-live", "m-soon-1", "m-soon-2", "m-commented-recent", "m-commented-older", "m-tomorrow", "m-next-week", "m-past-empty"],
+        "browser meetings order"
+    );
 }
 
 #[test]
@@ -404,7 +409,7 @@ fn hiding_or_removing_an_upcoming_meeting_takes_it_out_of_the_sidebar_until_a_ne
     let mut s = Scenario::load("new-user").unwrap();
     let now = s.now;
     let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
-    let upcoming = ConversationId::new("19:meeting_tomorrow@thread.v2");
+    let upcoming = ConversationId::new("19:meeting_soon@thread.v2");
     let recurring = ConversationId::new("19:meeting_recurring@thread.v2");
     let mk = |id: &ConversationId, name: &str, meeting_at: chrono::DateTime<chrono::Utc>, last_activity: Option<chrono::DateTime<chrono::Utc>>| {
         hallway_model::Conversation {
@@ -423,15 +428,15 @@ fn hiding_or_removing_an_upcoming_meeting_takes_it_out_of_the_sidebar_until_a_ne
             last_message: None,
         }
     };
-    s.conversations.push(mk(&upcoming, "Tomorrow sync", now + chrono::Duration::days(1), None));
+    s.conversations.push(mk(&upcoming, "Starting soon sync", now + chrono::Duration::minutes(10), None));
     s.conversations.push(mk(&recurring, "Weekly standup", now + chrono::Duration::days(3), Some(now - chrono::Duration::hours(2))));
 
     let mut h = Harness::with(s);
     h.run("sidebar.toggleSection", json!({"section": "meetings"}));
     let in_meetings = |h: &Harness, id: &ConversationId| h.view().sidebar.sections.iter().flat_map(|sec| &sec.rows).any(|r| &r.conversation == id);
-    assert!(in_meetings(&h, &upcoming) && in_meetings(&h, &recurring), "both upcoming meetings start in the sidebar");
+    assert!(in_meetings(&h, &upcoming) && in_meetings(&h, &recurring), "imminent empty meeting and commented recurring meeting start in the sidebar");
 
-    // Tapping `x` (`sidebar.remove`) removes an upcoming messageless meeting immediately.
+    // Tapping `x` (`sidebar.remove`) removes an imminent messageless meeting immediately.
     h.run("sidebar.remove", json!({"conversation": upcoming}));
     assert!(!in_meetings(&h, &upcoming), "sidebar.remove hides an upcoming meeting despite future meeting_at");
 
@@ -471,28 +476,30 @@ fn unread_meeting_comments_surface_above_empty_upcoming_meetings_and_notify() {
     let mut s = Scenario::load("new-user").unwrap();
     let now = s.now;
     let other = s.people.iter().find(|p| p.id != s.me).unwrap().id.clone();
-    let mk = |id: &str, name: &str, meeting_at: Option<chrono::DateTime<chrono::Utc>>| hallway_model::Conversation {
-        id: ConversationId::new(id),
-        kind: hallway_model::ConversationKind::Group,
-        name: Some(name.into()),
-        members: vec![s.me.clone(), other.clone()],
-        last_read: None,
-        muted: false,
-        last_activity: None,
-        last_read_at: None,
-        meeting_url: Some(format!("https://teams.microsoft.com/l/meetup-join/{id}/0")),
-        meeting_at,
-        primary: false,
-        meeting: true,
-        last_message: None,
+    let mk = |id: &str, name: &str, meeting_at: Option<chrono::DateTime<chrono::Utc>>, last_activity: Option<chrono::DateTime<chrono::Utc>>| {
+        hallway_model::Conversation {
+            id: ConversationId::new(id),
+            kind: hallway_model::ConversationKind::Group,
+            name: Some(name.into()),
+            members: vec![s.me.clone(), other.clone()],
+            last_read: None,
+            muted: false,
+            last_activity,
+            last_read_at: last_activity,
+            meeting_url: Some(format!("https://teams.microsoft.com/l/meetup-join/{id}/0")),
+            meeting_at,
+            primary: false,
+            meeting: true,
+            last_message: None,
+        }
     };
-    s.conversations.push(mk("m-tomorrow", "Tomorrow planning", Some(now + chrono::Duration::days(1))));
-    s.conversations.push(mk("m-in-progress", "Ongoing review", Some(now - chrono::Duration::minutes(30))));
-    s.conversations.push(mk("m-recurring", "Weekly standup", Some(now + chrono::Duration::days(7))));
-    s.conversations.push(mk("m-past", "Yesterday retro", Some(now - chrono::Duration::days(1))));
+    s.conversations.push(mk("m-tomorrow", "Tomorrow planning", Some(now + chrono::Duration::days(1)), None));
+    s.conversations.push(mk("m-soon", "Next in 10m", Some(now + chrono::Duration::minutes(10)), None));
+    s.conversations.push(mk("m-recurring", "Weekly standup", Some(now + chrono::Duration::days(7)), None));
+    s.conversations.push(mk("m-read-recent", "Earlier review", Some(now - chrono::Duration::hours(3)), Some(now - chrono::Duration::hours(2))));
 
     let mut h = Harness::with(s);
-    // Keep Meetings collapsed initially: empty scheduled meetings stay tucked away.
+    // Keep Meetings collapsed initially: empty scheduled meetings and read meetings stay tucked away.
     let collapsed_rows = |h: &Harness| {
         h.view()
             .sidebar
@@ -502,7 +509,7 @@ fn unread_meeting_comments_surface_above_empty_upcoming_meetings_and_notify() {
             .map(|sec| sec.rows.into_iter().map(|r| r.conversation.to_string()).collect::<Vec<_>>())
             .unwrap_or_default()
     };
-    assert!(collapsed_rows(&h).is_empty(), "empty scheduled meetings stay hidden while collapsed");
+    assert!(collapsed_rows(&h).is_empty(), "empty and read meetings stay hidden while collapsed");
 
     // A comment arrives in the recurring meeting without an @mention.
     h.session.apply(ProviderEvent::MessagePosted {
@@ -531,7 +538,8 @@ fn unread_meeting_comments_surface_above_empty_upcoming_meetings_and_notify() {
     assert_eq!(notes[0].conversation.as_str(), "m-recurring");
     assert_eq!(collapsed_rows(&h), vec!["m-recurring"], "unread meeting pops up while collapsed");
 
-    // Expanding Meetings sorts unread comments above empty future meetings, and in-progress meetings above past ones.
+    // Expanding Meetings shows unread first, then the single next imminent empty meeting (within 15m),
+    // then recent commented meetings — leaving tomorrow's empty calendar entry out of the sidebar.
     h.run("sidebar.toggleSection", json!({"section": "meetings"}));
     let expanded_ids: Vec<String> = h
         .view()
@@ -544,7 +552,7 @@ fn unread_meeting_comments_surface_above_empty_upcoming_meetings_and_notify() {
         .into_iter()
         .map(|r| r.conversation.to_string())
         .collect();
-    assert_eq!(expanded_ids, vec!["m-recurring", "m-in-progress", "m-tomorrow", "m-past"]);
+    assert_eq!(expanded_ids, vec!["m-recurring", "m-soon", "m-read-recent"]);
 
     // Muting a meeting stops notifications for subsequent comments.
     h.run("sidebar.mute", json!({"conversation": "m-recurring", "muted": true}));

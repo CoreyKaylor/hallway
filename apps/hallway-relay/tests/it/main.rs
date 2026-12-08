@@ -474,7 +474,8 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
                 let mut created = m.created.lock().expect("lock");
                 let idx = created.len() + 1;
                 created.push(body);
-                (StatusCode::CREATED, Json(json!({"id": format!("sub-live-{idx}"), "expirationDateTime": "2026-12-06T12:00:00Z"})))
+                let expiry = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                (StatusCode::CREATED, Json(json!({"id": format!("sub-live-{idx}"), "expirationDateTime": expiry})))
             }),
         )
         .route(

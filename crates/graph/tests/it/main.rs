@@ -1944,7 +1944,7 @@ fn hiding_an_upcoming_calendar_meeting_calls_hide_for_user_and_survives_calendar
     let transport = tenant()
         .on(Method::Post, "markChatReadForUser", 204, "")
         .on(Method::Post, &format!("/chats/{meet_id}/hideForUser"), 204, "")
-        .on(Method::Get, "/me/chats?$expand=members,lastMessagePreview", 200, &both.to_string())
+        .instead(Method::Get, "/me/chats?$expand=members,lastMessagePreview", 200, &both.to_string())
         .on(Method::Get, "/me/calendarView?", 200, &cal_events.to_string())
         .on(Method::Get, &format!("/chats/{meet_id}/messages"), 200, &json!({"value": []}).to_string());
 

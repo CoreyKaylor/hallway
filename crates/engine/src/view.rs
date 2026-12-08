@@ -1655,29 +1655,66 @@ pub(crate) fn current_chats(state: &State) -> HashSet<ConversationId> {
     out
 }
 
+/// How early before scheduled start an empty upcoming meeting appears in the sidebar.
+const IMMINENT_MEETING_AHEAD_MINUTES: i64 = 15;
+/// Brief grace window past scheduled start so an empty meeting doesn't vanish at `:00` before
+/// its `callStarted` event or first comment arrives.
+const IMMINENT_MEETING_GRACE_MINUTES: i64 = 10;
+
+/// The single soonest empty scheduled meeting within `[now - 10m, now + 15m]` that hasn't been
+/// hidden, so the sidebar shows at most one empty upcoming meeting ahead of time.
+fn next_imminent_empty_meeting(state: &State) -> Option<ConversationId> {
+    let earliest = state.now - Duration::minutes(IMMINENT_MEETING_GRACE_MINUTES);
+    let latest = state.now + Duration::minutes(IMMINENT_MEETING_AHEAD_MINUTES);
+    state
+        .data
+        .conversations
+        .iter()
+        .filter(|c| c.meeting && !state.data.transient.contains(&c.id))
+        .filter(|c| !state.ui.calls.active.contains_key(&c.id))
+        .filter(|c| state.data.last_message_activity(&c.id).is_none() && !state.ui.touched.contains_key(&c.id))
+        .filter(|c| !state.ui.hidden.contains_key(&c.id))
+        .filter_map(|c| c.meeting_at.filter(|t| *t >= earliest && *t <= latest).map(|t| (t, &c.id)))
+        .min_by(|(ta, ida), (tb, idb)| ta.cmp(tb).then_with(|| ida.cmp(idb)))
+        .map(|(_, id)| id.clone())
+}
+
 /// Whether a conversation shows in the sidebar: kept there, open, or one of the current chats
 /// (`current_chats`, worked out once by the caller).
 pub(crate) fn shown_in_sidebar(state: &State, c: &Conversation, current: &HashSet<ConversationId>) -> bool {
+    let next_empty = c.meeting.then(|| next_imminent_empty_meeting(state)).flatten();
+    shown_in_sidebar_with(state, c, current, next_empty.as_ref())
+}
+
+fn shown_in_sidebar_with(state: &State, c: &Conversation, current: &HashSet<ConversationId>, next_empty: Option<&ConversationId>) -> bool {
     if state.data.transient.contains(&c.id) {
         return false;
     }
-    kept(state, &c.id) || state.ui.selected.as_ref() == Some(&c.id) || current.contains(&c.id) || current_meeting(state, c)
+    kept(state, &c.id) || state.ui.selected.as_ref() == Some(&c.id) || current.contains(&c.id) || current_meeting(state, c, next_empty)
 }
 
-/// A meeting chat the Meetings section shows by itself: active in the last two weeks, or unread
-/// — unless removed since its last message.
-fn current_meeting(state: &State, c: &Conversation) -> bool {
+/// A meeting chat the Meetings section shows by itself (unless removed since its last message):
+/// - live right now (`active_call`),
+/// - unread,
+/// - has recent chat/comment activity (or was recently opened) in the last two weeks, or
+/// - is the single next empty upcoming meeting within 15 minutes of starting.
+fn current_meeting(state: &State, c: &Conversation, next_empty: Option<&ConversationId>) -> bool {
     if !c.meeting {
         return false;
     }
-    // A future scheduled time (`meeting_at`) keeps upcoming meetings in the list, but must not
-    // override `ui.hidden`: only a newer message (or reopening the meeting) brings it back.
+    // A future scheduled time (`meeting_at`) must not override `ui.hidden`: only a newer message
+    // (or reopening the meeting) brings a hidden meeting back.
     let message_activity = state.data.last_message_activity(&c.id).max(state.ui.touched.get(&c.id).copied());
     if state.ui.hidden.get(&c.id).is_some_and(|at| message_activity.is_none_or(|a| a <= *at)) {
         return false;
     }
-    let activity = chat_activity(state, &c.id);
-    activity.is_some_and(|a| state.now - a < Duration::days(MEETING_DAYS)) || state.data.seems_unread(c, state.now)
+    if state.ui.calls.active.contains_key(&c.id) || state.data.seems_unread(c, state.now) {
+        return true;
+    }
+    if message_activity.is_some_and(|a| state.now - a < Duration::days(MEETING_DAYS)) {
+        return true;
+    }
+    next_empty == Some(&c.id)
 }
 
 /// `shown_in_sidebar` for one conversation.
@@ -1685,35 +1722,46 @@ pub(crate) fn in_sidebar(state: &State, c: &Conversation) -> bool {
     if state.data.transient.contains(&c.id) {
         return false;
     }
+    let next_empty = c.meeting.then(|| next_imminent_empty_meeting(state)).flatten();
     kept(state, &c.id)
         || state.ui.selected.as_ref() == Some(&c.id)
-        || current_meeting(state, c)
+        || current_meeting(state, c, next_empty.as_ref())
         || (!c.is_channel() && current_chats(state).contains(&c.id))
 }
 
 /// Sort key for meetings in the sidebar and Meetings browser:
 /// 1. Live meetings with an active call right now (soonest scheduled first).
 /// 2. Unread, unmuted meeting chats with active comments (most recent message first).
-/// 3. In-progress and upcoming scheduled meetings (`meeting_at >= now - 60m`), chronologically
-///    ascending (soonest first — today before tomorrow before next week).
-/// 4. Past and message-only meeting chats, reverse-chronologically (most recent activity first).
+/// 3. Starting-now / imminent meetings (`[now - 10m, now + 15m]`), soonest first.
+/// 4. Meetings with chat/comment activity, most recent message first (never buried behind empty
+///    future calendar entries).
+/// 5. Empty future scheduled meetings (`meeting_at > now + 15m`), soonest first (Meetings browser).
+/// 6. Empty past meetings, most recent first (Meetings browser).
 pub(crate) fn meeting_sort_key(state: &State, c: &Conversation) -> (u8, i64, std::cmp::Reverse<i64>, String) {
     let slug = !state.ui.channel_slugs_off;
     let label = conversation_label(&state.data, c, slug).1.to_lowercase();
     let active = state.ui.calls.active.contains_key(&c.id);
     let unread = !state.is_muted(c) && state.data.seems_unread(c, state.now);
-    let upcoming = c.meeting_at.filter(|t| *t >= state.now - Duration::minutes(60));
-    let recent = state.data.last_activity(&c.id).map_or(i64::MIN, |t| t.timestamp());
-    let recent_msg = state.data.last_message_activity(&c.id).map_or(recent, |t| t.timestamp());
+    let msg_at = state.data.last_message_activity(&c.id);
+    let earliest = state.now - Duration::minutes(IMMINENT_MEETING_GRACE_MINUTES);
+    let latest = state.now + Duration::minutes(IMMINENT_MEETING_AHEAD_MINUTES);
+    let imminent = c.meeting_at.filter(|t| *t >= earliest && *t <= latest);
+    let future = c.meeting_at.filter(|t| *t > latest);
+    let recent_msg = msg_at.map_or(i64::MIN, |t| t.timestamp());
+    let recent_any = state.data.last_activity(&c.id).map_or(i64::MIN, |t| t.timestamp());
     if active {
         let at = c.meeting_at.map_or(i64::MAX, |t| t.timestamp());
         (0, at, std::cmp::Reverse(recent_msg), label)
     } else if unread {
         (1, 0, std::cmp::Reverse(recent_msg), label)
-    } else if let Some(at) = upcoming {
-        (2, at.timestamp(), std::cmp::Reverse(recent), label)
+    } else if let Some(at) = imminent {
+        (2, at.timestamp(), std::cmp::Reverse(recent_msg), label)
+    } else if msg_at.is_some() {
+        (3, 0, std::cmp::Reverse(recent_msg), label)
+    } else if let Some(at) = future {
+        (4, at.timestamp(), std::cmp::Reverse(recent_any), label)
     } else {
-        (3, 0, std::cmp::Reverse(recent), label)
+        (5, 0, std::cmp::Reverse(recent_any), label)
     }
 }
 
@@ -1729,7 +1777,9 @@ fn sections(state: &State) -> Sections {
         .collect();
     let placed = |id: &ConversationId| starred.contains(id) || custom.iter().any(|s| s.2.contains(id));
     let current = current_chats(state);
-    let shown: Vec<&Conversation> = data.conversations.iter().filter(|c| !placed(&c.id) && shown_in_sidebar(state, c, &current)).collect();
+    let next_empty = next_imminent_empty_meeting(state);
+    let shown: Vec<&Conversation> =
+        data.conversations.iter().filter(|c| !placed(&c.id) && shown_in_sidebar_with(state, c, &current, next_empty.as_ref())).collect();
     let mut channels: Vec<&Conversation> = shown.iter().copied().filter(|c| c.is_channel()).collect();
     let slug = !state.ui.channel_slugs_off;
     channels.sort_by_cached_key(|c| {
@@ -1981,6 +2031,7 @@ fn browser(state: &State, now: DateTime<Utc>) -> Option<BrowserView> {
     let all = crate::switcher::browse_hits(state, b.kind, &b.query);
     let groups = if b.kind == BrowseKind::Chats && switcher::grouped(&b.query) { switcher::groups(state, &all) } else { Vec::new() };
     let current = current_chats(state);
+    let next_empty = next_imminent_empty_meeting(state);
     let l = local(&state.ui);
     let total = all.len();
     let selected = b.selected.min(total.saturating_sub(1));
@@ -2036,7 +2087,7 @@ fn browser(state: &State, now: DateTime<Utc>) -> Option<BrowserView> {
                 avatar: other.map(|p| Avatar { initials: initials(&p.display_name), photo: data.ready_photo(&p.id) }),
                 presence: other.map(|p| p.presence),
                 unread: chats && data.seems_unread(c, state.now),
-                in_sidebar: shown_in_sidebar(state, c, &current),
+                in_sidebar: shown_in_sidebar_with(state, c, &current, next_empty.as_ref()),
                 selected: i == selected,
                 thread: None,
             })
