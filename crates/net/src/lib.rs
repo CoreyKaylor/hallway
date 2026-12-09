@@ -172,9 +172,111 @@ pub fn random32() -> Result<[u8; 32], String> {
 /// The keychain entry's service name.
 pub const KEYCHAIN_SERVICE: &str = "hallway";
 
+/// Windows Credential Manager caps `CredentialBlob` at 2560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`),
+/// and `windows-native-keyring-store` encodes passwords as UTF-16LE (2 bytes per UTF-16 code unit).
+/// Keeping every entry at or below 2048 UTF-16 bytes (1024 BMP characters) leaves headroom on
+/// Windows while storing small payloads in a single entry everywhere.
+const MAX_KEYCHAIN_ENTRY_UTF16_BYTES: usize = 2048;
+
+/// Upper bound on chunks so a corrupted manifest cannot loop indefinitely.
+const MAX_KEYCHAIN_CHUNKS: usize = 64;
+
+const CHUNK_MANIFEST_FIELD: &str = "hallway_keychain_chunks";
+
+trait SecretStore {
+    fn get(&self, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, account: &str, value: &str) -> Result<(), String>;
+    fn delete(&self, account: &str) -> Result<bool, String>;
+}
+
+struct OsKeyring;
+
+impl OsKeyring {
+    fn entry(account: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::store_status().as_ref().map_err(|e| format!("no keychain on this system: {e}"))?;
+        keyring::Entry::new(KEYCHAIN_SERVICE, account).map_err(|e| e.to_string())
+    }
+}
+
+impl SecretStore for OsKeyring {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        match Self::entry(account)?.get_password() {
+            Ok(text) => Ok(Some(text)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        Self::entry(account)?.set_password(value).map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, account: &str) -> Result<bool, String> {
+        match Self::entry(account)?.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+fn utf16_bytes(text: &str) -> usize {
+    text.encode_utf16().count() * 2
+}
+
+fn chunk_account(account: &str, index: usize) -> String {
+    format!("{account}:chunk:{index}")
+}
+
+fn split_utf16_chunks(text: &str, max_utf16_bytes: usize) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut acc_bytes = 0;
+    for (idx, ch) in text.char_indices() {
+        let ch_bytes = ch.len_utf16() * 2;
+        if acc_bytes > 0 && acc_bytes + ch_bytes > max_utf16_bytes {
+            chunks.push(&text[start..idx]);
+            start = idx;
+            acc_bytes = 0;
+        }
+        acc_bytes += ch_bytes;
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
+}
+
+fn parse_manifest(text: &str) -> Result<Option<usize>, String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Ok(None);
+    };
+    let Some(obj) = value.as_object() else {
+        return Ok(None);
+    };
+    if obj.contains_key("access_token") {
+        return Ok(None);
+    }
+    let Some(raw_count) = obj.get(CHUNK_MANIFEST_FIELD) else {
+        return Ok(None);
+    };
+    let Some(count) = raw_count.as_u64().and_then(|n| usize::try_from(n).ok()) else {
+        return Err("saved sign-in is unreadable: invalid keychain chunk manifest".into());
+    };
+    if count == 0 || count > MAX_KEYCHAIN_CHUNKS {
+        return Err(format!("saved sign-in is unreadable: invalid keychain chunk count ({count})"));
+    }
+    Ok(Some(count))
+}
+
 /// Tokens in the operating system's keychain (macOS Keychain, Windows Credential Manager, the
-/// Secret Service on Linux), one entry per client id and tenant. Where there is no keychain,
-/// signing in fails: nothing is written to a file.
+/// Secret Service on Linux), scoped per profile, client id and tenant. Payloads that exceed
+/// [`MAX_KEYCHAIN_ENTRY_UTF16_BYTES`] are split across numbered chunk entries with a small
+/// manifest in the primary entry so they fit within Windows Credential Manager's blob limit.
+/// Where there is no keychain, signing in fails: nothing is written to a file.
 #[derive(Clone, Debug)]
 pub struct Keychain {
     account: String,
@@ -198,28 +300,18 @@ impl Keychain {
         Self { account }
     }
 
-    fn entry(&self) -> Result<keyring::Entry, String> {
-        keyring::Entry::store_status().as_ref().map_err(|e| format!("no keychain on this system: {e}"))?;
-        keyring::Entry::new(KEYCHAIN_SERVICE, &self.account).map_err(|e| e.to_string())
-    }
-
     /// The saved tokens, if any.
     ///
     /// # Errors
     /// When the keychain cannot be read.
     pub fn load(&self) -> Result<Option<Tokens>, String> {
-        match self.entry()?.get_password() {
-            Ok(text) => serde_json::from_str(&text).map(Some).map_err(|e| format!("saved sign-in is unreadable: {e}")),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
+        self.load_with(&OsKeyring)
     }
 
     /// # Errors
     /// When the keychain cannot be written.
     pub fn save(&self, tokens: &Tokens) -> Result<(), String> {
-        let text = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
-        self.entry()?.set_password(&text).map_err(|e| e.to_string())
+        self.save_with(&OsKeyring, tokens)
     }
 
     /// Forget the saved tokens. Already gone is success.
@@ -227,10 +319,78 @@ impl Keychain {
     /// # Errors
     /// When the keychain cannot be written.
     pub fn forget(&self) -> Result<(), String> {
-        match self.entry()?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
+        self.forget_with(&OsKeyring)
+    }
+
+    fn existing_chunk_count(&self, store: &dyn SecretStore) -> usize {
+        store.get(&self.account).ok().flatten().and_then(|text| parse_manifest(&text).ok().flatten()).unwrap_or(0)
+    }
+
+    fn delete_chunk_range(&self, store: &dyn SecretStore, start: usize, end: usize) {
+        for idx in start..end {
+            let _ = store.delete(&chunk_account(&self.account, idx));
         }
+    }
+
+    fn load_with(&self, store: &dyn SecretStore) -> Result<Option<Tokens>, String> {
+        let Some(primary) = store.get(&self.account)? else {
+            return Ok(None);
+        };
+        let payload = match parse_manifest(&primary)? {
+            None => primary,
+            Some(count) => {
+                let mut combined = String::new();
+                for idx in 0..count {
+                    let key = chunk_account(&self.account, idx);
+                    let chunk =
+                        store.get(&key)?.ok_or_else(|| format!("saved sign-in is incomplete: missing keychain chunk {} of {count}", idx + 1))?;
+                    combined.push_str(&chunk);
+                }
+                combined
+            }
+        };
+        serde_json::from_str(&payload).map(Some).map_err(|e| format!("saved sign-in is unreadable: {e}"))
+    }
+
+    fn save_with(&self, store: &dyn SecretStore, tokens: &Tokens) -> Result<(), String> {
+        let text = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
+        let old_chunks = self.existing_chunk_count(store);
+        if utf16_bytes(&text) <= MAX_KEYCHAIN_ENTRY_UTF16_BYTES {
+            store.set(&self.account, &text)?;
+            self.delete_chunk_range(store, 0, old_chunks);
+            return Ok(());
+        }
+        let chunks = split_utf16_chunks(&text, MAX_KEYCHAIN_ENTRY_UTF16_BYTES);
+        if chunks.len() > MAX_KEYCHAIN_CHUNKS {
+            return Err("token payload is too large to store in OS keychain".into());
+        }
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if let Err(err) = store.set(&chunk_account(&self.account, idx), chunk) {
+                self.delete_chunk_range(store, old_chunks, idx);
+                return Err(err);
+            }
+        }
+        let manifest = serde_json::json!({ CHUNK_MANIFEST_FIELD: chunks.len() }).to_string();
+        if let Err(err) = store.set(&self.account, &manifest) {
+            self.delete_chunk_range(store, old_chunks, chunks.len());
+            return Err(err);
+        }
+        self.delete_chunk_range(store, chunks.len(), old_chunks);
+        Ok(())
+    }
+
+    fn forget_with(&self, store: &dyn SecretStore) -> Result<(), String> {
+        let old_chunks = self.existing_chunk_count(store);
+        store.delete(&self.account)?;
+        for idx in 0..old_chunks {
+            store.delete(&chunk_account(&self.account, idx))?;
+        }
+        for idx in old_chunks..MAX_KEYCHAIN_CHUNKS {
+            if !store.delete(&chunk_account(&self.account, idx))? {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -299,4 +459,164 @@ pub fn graph_provider_with_relay_wake(
 /// Microsoft hosts).
 pub fn with_web_previews<P: Provider>(provider: P) -> WebPreviewProvider<P> {
     WebPreviewProvider::new(provider)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use chrono::{TimeZone, Utc};
+    use hallway_auth::Tokens;
+
+    use super::{Keychain, MAX_KEYCHAIN_CHUNKS, SecretStore, chunk_account, utf16_bytes};
+
+    /// Windows `CRED_MAX_CREDENTIAL_BLOB_SIZE` in bytes.
+    const WINDOWS_CRED_MAX_BYTES: usize = 2560;
+
+    struct MemoryStore {
+        entries: RefCell<BTreeMap<String, String>>,
+        max_utf16_bytes: usize,
+        fail_on_set: Option<String>,
+    }
+
+    impl MemoryStore {
+        fn windows_limited() -> Self {
+            Self { entries: RefCell::new(BTreeMap::new()), max_utf16_bytes: WINDOWS_CRED_MAX_BYTES, fail_on_set: None }
+        }
+
+        fn len(&self) -> usize {
+            self.entries.borrow().len()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.entries.borrow().is_empty()
+        }
+
+        fn max_stored_utf16_bytes(&self) -> usize {
+            self.entries.borrow().values().map(|v| utf16_bytes(v)).max().unwrap_or(0)
+        }
+    }
+
+    impl SecretStore for MemoryStore {
+        fn get(&self, account: &str) -> Result<Option<String>, String> {
+            Ok(self.entries.borrow().get(account).cloned())
+        }
+
+        fn set(&self, account: &str, value: &str) -> Result<(), String> {
+            if self.fail_on_set.as_deref() == Some(account) {
+                return Err("injected keychain write failure".into());
+            }
+            if utf16_bytes(value) > self.max_utf16_bytes {
+                return Err(format!("Value of 'password encoded as UTF-16' is longer than the platform limit of {} bytes", self.max_utf16_bytes));
+            }
+            self.entries.borrow_mut().insert(account.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> Result<bool, String> {
+            Ok(self.entries.borrow_mut().remove(account).is_some())
+        }
+    }
+
+    fn sample_tokens(access_len: usize, refresh_len: Option<usize>, scope: &str) -> Tokens {
+        let expires_at = Utc.timestamp_opt(1_800_000_000, 0).single().unwrap_or_else(Utc::now);
+        Tokens { access_token: "a".repeat(access_len), refresh_token: refresh_len.map(|n| "r".repeat(n)), expires_at, scope: scope.to_string() }
+    }
+
+    fn test_keychain() -> Keychain {
+        Keychain { account: "graph:00000000-0000-0000-0000-000000000000:organizations".into() }
+    }
+
+    #[test]
+    fn large_tokens_chunk_under_windows_limit_and_forget_cleans_all_entries() -> Result<(), String> {
+        let store = MemoryStore::windows_limited();
+        let keychain = test_keychain();
+        let tokens = sample_tokens(2200, Some(1200), "User.Read Chat.ReadWrite ChannelMessage.Read.All offline_access");
+
+        keychain.save_with(&store, &tokens)?;
+
+        assert!(store.len() > 1);
+        assert!(store.max_stored_utf16_bytes() <= WINDOWS_CRED_MAX_BYTES);
+        assert_eq!(keychain.load_with(&store)?, Some(tokens));
+
+        keychain.forget_with(&store)?;
+        assert!(store.is_empty());
+        assert_eq!(keychain.load_with(&store)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn small_and_legacy_entries_work_and_stale_chunks_are_removed_on_shrink() -> Result<(), String> {
+        let store = MemoryStore::windows_limited();
+        let keychain = test_keychain();
+
+        // Simulate a legacy unchunked entry written directly to the primary account.
+        let legacy = sample_tokens(120, Some(80), "User.Read");
+        let legacy_json = serde_json::to_string(&legacy).map_err(|e| e.to_string())?;
+        store.set(&keychain.account, &legacy_json)?;
+        assert_eq!(keychain.load_with(&store)?, Some(legacy.clone()));
+
+        // Grow into a large chunked payload.
+        let huge = sample_tokens(3000, Some(1800), "User.Read Chat.ReadWrite");
+        keychain.save_with(&store, &huge)?;
+        let huge_entries = store.len();
+        assert!(huge_entries > 3);
+        assert_eq!(keychain.load_with(&store)?, Some(huge));
+
+        // Shrink to a smaller chunked payload; trailing chunks must be deleted.
+        let medium = sample_tokens(1200, Some(400), "User.Read");
+        keychain.save_with(&store, &medium)?;
+        assert!(store.len() < huge_entries);
+        assert!(store.len() > 1);
+        assert_eq!(keychain.load_with(&store)?, Some(medium));
+
+        // Shrink back to a single-entry payload; all chunk entries must be deleted.
+        keychain.save_with(&store, &legacy)?;
+        assert_eq!(store.len(), 1);
+        assert_eq!(keychain.load_with(&store)?, Some(legacy));
+        Ok(())
+    }
+
+    #[test]
+    fn astral_utf16_characters_split_safely_within_limit() -> Result<(), String> {
+        let store = MemoryStore::windows_limited();
+        let keychain = test_keychain();
+        // Each emoji is 2 UTF-16 code units (4 UTF-16 bytes); 600 of them = 2400 UTF-16 bytes.
+        let scope = "🔑".repeat(600);
+        let tokens = sample_tokens(500, Some(300), &scope);
+
+        keychain.save_with(&store, &tokens)?;
+        assert!(store.max_stored_utf16_bytes() <= WINDOWS_CRED_MAX_BYTES);
+        assert_eq!(keychain.load_with(&store)?, Some(tokens));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chunk_bad_manifest_and_partial_write_errors_are_reported_cleanly() -> Result<(), String> {
+        let store = MemoryStore::windows_limited();
+        let keychain = test_keychain();
+        let large = sample_tokens(2200, Some(1200), "User.Read");
+
+        // Fresh save failing on chunk 1 leaves no manifest or orphan chunks.
+        let failing_store = MemoryStore {
+            entries: RefCell::new(BTreeMap::new()),
+            max_utf16_bytes: WINDOWS_CRED_MAX_BYTES,
+            fail_on_set: Some(chunk_account(&keychain.account, 1)),
+        };
+        assert!(keychain.save_with(&failing_store, &large).is_err());
+        assert!(failing_store.is_empty());
+
+        // Missing chunk surfaces an error instead of pretending the user is signed out.
+        keychain.save_with(&store, &large)?;
+        store.delete(&chunk_account(&keychain.account, 1))?;
+        assert!(keychain.load_with(&store).is_err());
+
+        // Invalid chunk count in manifest is rejected.
+        store.set(&keychain.account, &serde_json::json!({ "hallway_keychain_chunks": MAX_KEYCHAIN_CHUNKS + 1 }).to_string())?;
+        assert!(keychain.load_with(&store).is_err());
+        store.set(&keychain.account, r#"{"hallway_keychain_chunks":0}"#)?;
+        assert!(keychain.load_with(&store).is_err());
+        Ok(())
+    }
 }
