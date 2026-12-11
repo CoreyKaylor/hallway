@@ -253,6 +253,49 @@ fn a_messages_buttons_stay_while_the_pointer_moves_from_the_message_onto_them() 
 }
 
 #[test]
+fn clicking_a_message_selects_it() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.run_steps(3);
+    h.get_all_by(|n| n.role() == Role::ListItem && !n.is_selected().unwrap_or(false)).next().expect("an unselected message").click();
+    h.run_steps(3);
+    assert!(ran(&h, "timeline.select"), "a pointer click on the row selects it, for the keys that act on it");
+}
+
+/// Opens "More actions" on one of the person's own messages, which offers Edit and Delete.
+fn own_message_menu() -> Harness<'static, ChatApp> {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let scenario = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let mine = scenario.messages.iter().rev().find(|m| m.author == scenario.me && m.reply_to.is_none() && !m.deleted).unwrap().clone();
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": mine.conversation})).unwrap();
+    h.state_mut().host.execute("timeline.select", &serde_json::json!({"message": mine.id})).unwrap();
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("More actions")).click();
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn the_more_actions_menu_names_each_button_by_its_label_and_runs_it() {
+    let mut h = own_message_menu();
+    // The key hint is its own text: the button's name is the label alone, and "Delete" isn't said twice.
+    assert!(h.query_by(|n| n.label().as_deref() == Some("Delete    Delete")).is_none());
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Edit")).is_some(), "Edit waits in the menu");
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Delete")).click();
+    h.run_steps(3);
+    assert!(ran(&h, "chat.delete"), "the menu's button runs its command");
+}
+
+#[test]
+fn esc_closes_the_more_actions_menu_without_reaching_the_keymap() {
+    let mut h = own_message_menu();
+    let before = h.state().host.session.journal(false).len();
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Edit")).is_none(), "Esc closes the menu");
+    assert_eq!(h.state().host.session.journal(false).len(), before, "and the engine's Esc binding doesn't also run");
+}
+
+#[test]
 fn a_conversations_pictures_leave_the_gpu_when_another_is_opened() {
     let mut h = harness("busy-org", (1280.0, 800.0));
     let pictures = |h: &Harness<'_, ChatApp>| {
