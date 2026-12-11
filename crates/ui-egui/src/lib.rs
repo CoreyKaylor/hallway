@@ -42,8 +42,8 @@ pub struct ChatApp {
     pub follow_system: bool,
     /// Reserve a themed top bar on macOS where the transparent titlebar overlays the window.
     pub macos_titlebar: bool,
-    /// The theme egui's own widgets were last given.
-    applied: Option<&'static str>,
+    /// The theme egui's own widgets were last given, and whether it followed the OS theme.
+    applied: Option<(&'static str, bool)>,
     /// Set when a key asked to quit.
     pub quit: bool,
     /// Pictures uploaded to the GPU, by image id.
@@ -141,16 +141,22 @@ impl ChatApp {
 
     /// Input and the provider, before drawing.
     pub fn logic(&mut self, ctx: &egui::Context) {
-        if self.follow_system
-            && self.host.session.appearance().theme.is_none()
-            && let Some(sys) = ctx.system_theme()
-        {
+        let follow_os = self.follow_system && self.host.session.appearance().theme.is_none();
+        if follow_os && let Some(sys) = ctx.system_theme() {
             self.dark = sys == egui::Theme::Dark;
         }
-        let id = self.host.session.appearance().palette(self.dark).id;
-        if self.applied != Some(id) {
-            self.theme().apply(ctx);
-            self.applied = Some(id);
+        let palette = self.host.session.appearance().palette(self.dark);
+        let key = (palette.id, follow_os);
+        if self.applied != Some(key) {
+            let pref = if follow_os {
+                egui::ThemePreference::System
+            } else if palette.dark {
+                egui::ThemePreference::Dark
+            } else {
+                egui::ThemePreference::Light
+            };
+            self.theme().apply_with_preference(ctx, pref);
+            self.applied = Some(key);
         }
         // Files dropped on the window stage inside the focused composer (or main composer) so the
         // person can preview images, add a caption, or remove a mistaken drop before sending.

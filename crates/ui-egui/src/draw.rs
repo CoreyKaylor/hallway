@@ -605,6 +605,28 @@ pub(crate) fn act(actions: &mut Actions, id: &str, params: Value) {
     actions.push((id.to_string(), params));
 }
 
+fn notice_bar(ui: &mut Ui, view: &View, notice: &str, theme: &Theme, actions: &mut Actions) {
+    egui::Panel::bottom("notice").frame(Frame::new().fill(theme.sidebar).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let r = ui.label(RichText::new(notice).color(theme.text).size(SMALL));
+            r.widget_info(|| WidgetInfo::labeled(Role::Status, true, notice));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Dismiss").clicked() {
+                    act(actions, "notice.dismiss", json!({}));
+                }
+                if view.account.needs_reauth && view.account.managed {
+                    let btn = ui.add(
+                        egui::Button::new(RichText::new("Sign in again").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4),
+                    );
+                    if btn.clicked() {
+                        act(actions, "account.signIn", json!({"method": "browser", "selectAccount": false}));
+                    }
+                }
+            });
+        });
+    });
+}
+
 /// Draw everything. The sidebar hides below `narrow` points of width, as the terminal does.
 pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     let narrow = ui.available_width() < 640.0;
@@ -615,6 +637,9 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
             | hallway_engine::AccountMode::SigningInBrowser { .. }
             | hallway_engine::AccountMode::SigningInDeviceCode { .. }
     ) {
+        if let Some(notice) = &view.notice {
+            notice_bar(ui, view, notice, theme, actions);
+        }
         if multi_account {
             egui::Panel::left("account-rail")
                 .exact_size(58.0)
@@ -646,25 +671,7 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
         });
     }
     if let Some(notice) = &view.notice {
-        egui::Panel::bottom("notice").frame(Frame::new().fill(theme.sidebar).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let r = ui.label(RichText::new(notice).color(theme.text).size(SMALL));
-                r.widget_info(|| WidgetInfo::labeled(Role::Status, true, notice));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Dismiss").clicked() {
-                        act(actions, "notice.dismiss", json!({}));
-                    }
-                    if view.account.needs_reauth && view.account.managed {
-                        let btn = ui.add(
-                            egui::Button::new(RichText::new("Sign in again").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4),
-                        );
-                        if btn.clicked() {
-                            act(actions, "account.signIn", json!({"method": "browser", "selectAccount": false}));
-                        }
-                    }
-                });
-            });
-        });
+        notice_bar(ui, view, notice, theme, actions);
     }
     let show_sidebar = !narrow || view.focus == Focus::Sidebar;
     if show_sidebar && multi_account {

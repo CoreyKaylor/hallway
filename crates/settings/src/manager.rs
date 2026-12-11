@@ -102,6 +102,7 @@ impl AccountManager {
         if let Some(t) = &opts.theme {
             let id = if t == "terminal" { "auto" } else { t.as_str() };
             host.execute("appearance.set", &serde_json::json!({"theme": id}))?;
+            manager.settings.tick(&mut host);
         }
         Ok((manager, host, problems))
     }
@@ -131,6 +132,7 @@ impl AccountManager {
     /// Flush saved copy and `config.toml` on clean application exit.
     pub fn shutdown(&mut self, host: &mut Host) {
         self.in_flight = None;
+        self.settings.tick(host);
         if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
             self.settings.save_copy(host, true);
         }

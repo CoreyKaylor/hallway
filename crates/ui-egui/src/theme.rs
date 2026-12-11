@@ -82,6 +82,13 @@ impl Theme {
 
     /// egui's own widgets in these colours.
     pub fn apply(&self, ctx: &egui::Context) {
+        self.apply_with_preference(ctx, if self.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+    }
+
+    /// egui's own widgets in these colours, keeping egui's `ThemePreference` (and native window
+    /// titlebar sync) aligned with `pref`, and populating both dark and light style slots so a
+    /// late OS `system_theme()` update never flashes unstyled defaults.
+    pub(crate) fn apply_with_preference(&self, ctx: &egui::Context, pref: egui::ThemePreference) {
         let mut v = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         v.panel_fill = self.surface;
         v.window_fill = self.surface;
@@ -103,8 +110,9 @@ impl Theme {
         v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, self.control_border);
         v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, self.accent);
         v.widgets.active.bg_stroke = egui::Stroke::new(1.0, self.accent);
-        ctx.set_visuals(v);
-        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }));
+        ctx.set_theme(pref);
+        ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+        ctx.set_visuals_of(egui::Theme::Light, v);
     }
 }
 

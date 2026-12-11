@@ -209,12 +209,30 @@ impl NotificationPrefs {
     }
 }
 
-/// `[appearance]`: `theme` is a theme id (`View.appearance.themes`); left out, ours, light or
-/// dark as the system is.
+/// `[appearance]`: `theme` is a theme id (`View.appearance.themes`), or `"auto"` (left out or
+/// `"auto"` follows the system). Writing `"auto"` explicitly ensures switching back from a saved
+/// theme overwrites the key in `config.toml` when craft-settings merges tables.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct AppearancePrefs {
+    #[serde(with = "theme_serde")]
     pub theme: Option<String>,
+}
+
+mod theme_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(theme: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(theme.as_deref().unwrap_or("auto"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        Ok(raw.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "auto").then(|| trimmed.to_string())
+        }))
+    }
 }
 
 impl craft_settings::Settings for Prefs {
@@ -229,6 +247,8 @@ pub struct Settings {
     saved_in: Option<std::path::PathBuf>,
     /// The revision and time of the last saved copy.
     last_copy: (u64, Option<chrono::DateTime<chrono::Utc>>),
+    /// Next retry time and consecutive failure count after a transient `config.toml` write error.
+    save_retry: Option<(chrono::DateTime<chrono::Utc>, u32)>,
 }
 
 impl Settings {
@@ -241,7 +261,7 @@ impl Settings {
 
     /// Open the file in `location` (`Location::Dir` for a test folder).
     pub fn open_in(location: Location) -> (Self, Vec<String>) {
-        let (store, report) = SettingsStore::<Prefs>::open(location);
+        let (store, report) = open_store_with_retry(location);
         let mut problems = Vec::new();
         if let Some(moved) = &report.broken_moved_to {
             problems.push(format!("The settings file was damaged; it was kept as {} and defaults are used.", moved.display()));
@@ -250,10 +270,10 @@ impl Settings {
             problems.push(format!("Settings: {e:?}; that section uses its defaults."));
         }
         if let Some(why) = &report.read_only {
-            problems.push(format!("Settings can't be saved: {why:?}."));
+            problems.push(format!("Settings can't be saved: {why}."));
         }
         let saved_in = if store.get().saved.keep { saved::folder() } else { None };
-        (Self { store, saved_in, last_copy: (0, None) }, problems)
+        (Self { store, saved_in, last_copy: (0, None), save_retry: None }, problems)
     }
 
     pub fn prefs(&self) -> &Prefs {
@@ -387,6 +407,17 @@ impl Settings {
             && external_previews == self.prefs().previews.external
             && slug_names == self.prefs().channels.slug_names
         {
+            // A previous flush may have failed transiently (e.g. a sharing violation on Windows);
+            // retry with backoff until the pending write lands on disk.
+            if self.store.is_dirty() {
+                let now = chrono::Utc::now();
+                if self.save_retry.is_none_or(|(at, _)| now >= at) {
+                    match self.store.flush() {
+                        Ok(()) => self.save_retry = None,
+                        Err(_) => self.schedule_save_retry(now),
+                    }
+                }
+            }
             return;
         }
         host.keys_changed = false;
@@ -400,10 +431,21 @@ impl Settings {
             p.calls = calls;
             p.previews.external = external_previews;
             p.channels.slug_names = slug_names;
-        }) && let Err(e) = self.store.flush()
-        {
-            let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Settings weren't saved: {e}")}));
+        }) {
+            match self.store.flush() {
+                Ok(()) => self.save_retry = None,
+                Err(e) => {
+                    self.schedule_save_retry(chrono::Utc::now());
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Settings weren't saved: {e}")}));
+                }
+            }
         }
+    }
+
+    fn schedule_save_retry(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        let failures = self.save_retry.map_or(0, |(_, n)| n).saturating_add(1);
+        let delay_ms = (500i64.saturating_mul(1i64 << failures.saturating_sub(1).min(6))).min(30_000);
+        self.save_retry = Some((now + chrono::Duration::milliseconds(delay_ms), failures));
     }
 
     /// Keep the saved copies in `dir` (tests), or none.
@@ -449,6 +491,26 @@ impl Settings {
     pub fn flush(&mut self) -> Result<(), String> {
         self.store.flush().map_err(|e| e.to_string())
     }
+}
+
+/// Open the settings store, recovering if a transient OS file lock (such as antivirus scanning on
+/// Windows) prevented craft-settings from deleting its brand-new write probe on the first attempt.
+fn open_store_with_retry(location: Location) -> (SettingsStore<Prefs>, craft_settings::LoadReport) {
+    let (mut store, mut report) = SettingsStore::<Prefs>::open(location.clone());
+    for delay_ms in [25u64, 75, 150] {
+        if !matches!(report.read_only, Some(craft_settings::ReadOnlyReason::DirNotWritable(_))) {
+            break;
+        }
+        let Some(dir) = report.dir.as_ref() else { break };
+        let probe = dir.join(format!(".craft-settings-probe-{}", std::process::id()));
+        if !probe.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        let _ = std::fs::remove_file(&probe);
+        (store, report) = SettingsStore::<Prefs>::open(location.clone());
+    }
+    (store, report)
 }
 
 /// How this computer reads times: its IANA zone (or its offset now, when it names none), and the

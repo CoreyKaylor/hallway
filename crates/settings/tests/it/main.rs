@@ -202,3 +202,92 @@ fn multi_account_profiles_persist_and_isolate_saved_copies() {
     assert!(s.restore_saved_for(&mut fresh_other, Some("me"), false), "matching user_id restores its own copy");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn colour_theme_persists_across_restarts_and_can_return_to_auto() {
+    let dir = folder("theme-roundtrip");
+    let (mut settings, problems) = Settings::open_in(Location::Dir(dir.clone()));
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut host = Host::fixture("busy-org").unwrap();
+    settings.apply(&mut host);
+
+    // Existing [accounts] written first (as happens on sign-in) must not block saving a theme.
+    settings
+        .update_accounts(|a| {
+            a.profiles[0].user_id = Some("uid-1".into());
+            a.profiles[0].user_name = Some("Ada".into());
+        })
+        .unwrap();
+
+    host.execute("appearance.set", &json!({"theme": "nord"})).unwrap();
+    settings.tick(&mut host);
+    let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+    assert!(text.contains("theme = \"nord\""), "{text}");
+
+    let (mut reopened, problems) = Settings::open_in(Location::Dir(dir.clone()));
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut next = Host::fixture("busy-org").unwrap();
+    reopened.apply(&mut next);
+    assert_eq!(next.session.appearance().theme.as_deref(), Some("nord"), "saved theme sticks across restarts");
+
+    // Returning to Auto must overwrite the saved theme in config.toml rather than leaving the old one behind.
+    next.execute("appearance.set", &json!({"theme": "auto"})).unwrap();
+    reopened.tick(&mut next);
+    let (after_auto, problems) = Settings::open_in(Location::Dir(dir.clone()));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(after_auto.prefs().appearance.theme.is_none(), "switching back to auto persists: {:?}", after_auto.prefs().appearance.theme);
+
+    // An older config.toml with an empty [appearance] table still loads cleanly as auto.
+    std::fs::write(dir.join("config.toml"), "schema_version = 1\n\n[appearance]\n").unwrap();
+    let (legacy, problems) = Settings::open_in(Location::Dir(dir.clone()));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(legacy.prefs().appearance.theme.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stale_write_probe_does_not_leave_settings_read_only() {
+    let dir = folder("stale-probe");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Simulate a leftover write-probe file from a transient Windows lock during check_writable cleanup.
+    let probe = dir.join(format!(".craft-settings-probe-{}", std::process::id()));
+    std::fs::write(&probe, b"").unwrap();
+
+    let (mut settings, problems) = Settings::open_in(Location::Dir(dir.clone()));
+    assert!(problems.is_empty(), "stale probe should be recovered: {problems:?}");
+
+    let mut host = Host::fixture("busy-org").unwrap();
+    settings.apply(&mut host);
+    host.execute("appearance.set", &json!({"theme": "catppuccin-mocha"})).unwrap();
+    settings.tick(&mut host);
+
+    let (reopened, _) = Settings::open_in(Location::Dir(dir.clone()));
+    assert_eq!(reopened.prefs().appearance.theme.as_deref(), Some("catppuccin-mocha"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_save_is_retried_and_persisted_once_config_is_writable_again() {
+    let dir = folder("retry-save");
+    let (mut settings, problems) = Settings::open_in(Location::Dir(dir.clone()));
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut host = Host::fixture("busy-org").unwrap();
+    settings.apply(&mut host);
+
+    // Block config.toml with a directory so the initial flush fails (simulating a transient lock).
+    let config_path = dir.join("config.toml");
+    std::fs::create_dir_all(&config_path).unwrap();
+    host.execute("appearance.set", &json!({"theme": "dracula"})).unwrap();
+    settings.tick(&mut host);
+    assert!(host.session.view().notice.as_deref().is_some_and(|n| n.contains("Settings weren't saved")), "failure is surfaced");
+
+    // Clear the blocker and wait past craft-settings's 500ms debounce so tick() drives the retry.
+    std::fs::remove_dir(&config_path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(550));
+    settings.tick(&mut host);
+
+    let (reopened, _) = Settings::open_in(Location::Dir(dir.clone()));
+    assert_eq!(reopened.prefs().appearance.theme.as_deref(), Some("dracula"), "pending theme lands on disk once retry succeeds");
+    let _ = std::fs::remove_dir_all(&dir);
+}

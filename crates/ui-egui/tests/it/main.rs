@@ -1321,3 +1321,21 @@ fn active_meeting_in_sidebar_shows_join_without_widening_sidebar() {
         "active meeting timeline banner does not say 'Join call'"
     );
 }
+
+#[test]
+fn explicit_theme_syncs_egui_theme_preference_and_populates_both_style_slots() {
+    let mut h = harness("busy-org", (1260.0, 800.0));
+    h.state_mut().follow_system = true;
+    h.state_mut().host.execute("appearance.set", &serde_json::json!({"theme": "nord"})).unwrap();
+    h.run_steps(3);
+
+    let expected_surface = h.state().theme().surface;
+    assert_eq!(h.ctx.options(|o| o.theme_preference), egui::ThemePreference::Dark, "explicit dark theme pins egui ThemePreference::Dark");
+    assert_eq!(h.ctx.style_of(egui::Theme::Dark).visuals.panel_fill, expected_surface);
+    assert_eq!(h.ctx.style_of(egui::Theme::Light).visuals.panel_fill, expected_surface);
+
+    // Returning to Auto hands window-theme tracking back to the OS.
+    h.state_mut().host.execute("appearance.set", &serde_json::json!({"theme": "auto"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.ctx.options(|o| o.theme_preference), egui::ThemePreference::System);
+}
