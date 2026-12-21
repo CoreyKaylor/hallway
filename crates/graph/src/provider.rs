@@ -7,6 +7,7 @@ use hallway_auth::{AuthError, Config, Tokens, parse_tokens, refresh_request};
 use hallway_http::{Request, Response, Ticket, Transport};
 use hallway_model::{Clock, Conversation, ConversationId, ConversationKind, ImageId, Message, MessageId, Person, PersonId, Presence, Team, TeamId};
 use hallway_provider::{Capability, CapabilitySet, Network, PROTOCOL_VERSION, Provider, ProviderEvent, ProviderInfo, ProviderRequest};
+use hallway_relay_protocol::SigningKeys;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -300,6 +301,8 @@ enum Job {
     },
     /// Best-effort deletion of a Graph subscription on replacement or graceful exit.
     DeleteSubscription,
+    /// Microsoft's public signing keys, to check that relayed notifications come from Graph.
+    SigningKeys,
 }
 
 /// A file on its way into a conversation.
@@ -575,7 +578,7 @@ impl GraphProvider {
     }
 
     fn dispatch(&mut self, call: Call) {
-        if matches!(call.job, Job::Refresh) || call.redirects > 0 {
+        if matches!(call.job, Job::Refresh | Job::SigningKeys) || call.redirects > 0 {
             self.transmit(call, None);
             return;
         }
@@ -855,7 +858,8 @@ impl GraphProvider {
             Job::Chat { .. } => {}
             Job::Subscribe { target, .. } => self.on_subscription_failed(target),
             Job::RenewSubscription { id } => self.on_subscription_renew_failed(&id),
-            Job::DeleteSubscription => {}
+            // Without keys, pushed content is fetched from Graph instead; asked again later.
+            Job::DeleteSubscription | Job::SigningKeys => {}
             Job::Edit { message, .. } => {
                 self.out.push(ProviderEvent::Failed { request: "editMessage".into(), client_ref: Some(message.to_string()), error })
             }
@@ -1064,6 +1068,7 @@ impl GraphProvider {
             }
             Job::RenewSubscription { id } => parse::<wire::Subscription>(text).map(|sub| self.on_subscription_renewed(&id, sub)),
             Job::DeleteSubscription => Ok(()),
+            Job::SigningKeys => SigningKeys::parse(text).map(|keys| self.on_signing_keys(keys)).map_err(|e| e.to_string()),
         };
         if let Err(e) = result {
             let error = format!("unexpected answer from Microsoft Graph: {e}");
@@ -2799,7 +2804,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::FindPeople => "findPeople",
         Job::StartChat { .. } => "startChat",
         Job::Check { .. } | Job::CheckChats { .. } => "check for new messages",
-        Job::Subscribe { .. } | Job::RenewSubscription { .. } | Job::DeleteSubscription => "relay",
+        Job::Subscribe { .. } | Job::RenewSubscription { .. } | Job::DeleteSubscription | Job::SigningKeys => "relay",
         Job::Edit { .. } => "editMessage",
         Job::Delete { .. } => "deleteMessage",
         Job::HideChat { .. } => "hideChat",

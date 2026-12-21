@@ -333,7 +333,11 @@ async fn end_to_end_native_relay_feed_drives_graph_provider_and_session() {
             },
             "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-12-01T16:55:00Z"}
         }]});
+        let microsoft = hallway_relay_protocol::validation::TestIssuer::new([0x77; 32], "ms-key-1").expect("signing key");
+        let claims = hallway_relay_protocol::validation::TestIssuer::claims("client-1", "t-1", now);
+        let validation_token = microsoft.sign(&claims).expect("validation token");
         let transport = Scripted::new()
+            .on(Method::Get, "/discovery/v2.0/keys", 200, &microsoft.jwks())
             .on(Method::Get, "/me?$select", 200, &json!({"id": "u-me", "displayName": "Rosa Quill"}).to_string())
             .on(Method::Get, "/organization", 200, &json!({"value": [{"id": "t-1"}]}).to_string())
             .on(Method::Get, "/me/joinedTeams", 200, &json!({"value": []}).to_string())
@@ -413,7 +417,7 @@ async fn end_to_end_native_relay_feed_drives_graph_provider_and_session() {
                 encrypted_content: Some(encrypted),
                 ..GraphNotification::default()
             }],
-            validation_tokens: Vec::new(),
+            validation_tokens: vec![validation_token],
         };
         let post = agent
             .post(&hook_url)

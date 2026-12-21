@@ -9,11 +9,13 @@
 pub mod crypto;
 pub mod sse;
 pub mod token;
+pub mod validation;
 pub mod wire;
 
-pub use crypto::{CryptoError, EphemeralKey};
+pub use crypto::{CryptoError, EphemeralKey, client_state};
 pub use sse::{SseFrame, SseParser, format_sse_frame};
 pub use token::{ChannelId, HookSecret, KeyRing, TokenError, VerifiedHook, parse_secret};
+pub use validation::{SIGNING_KEYS_URL, SigningKeys, ValidationError};
 pub use wire::{
     CreateChannelRequest, CreateChannelResponse, GraphEncryptedContent, GraphNotification, GraphNotificationEnvelope, GraphResourceData,
     PROTOCOL_VERSION, PokePayload, ReconnectPayload, RenewChannelResponse, ResyncPayload, WatchConversationsRequest, parse_graph_conversation_id,

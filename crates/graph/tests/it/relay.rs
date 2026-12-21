@@ -10,6 +10,7 @@ use hallway_http::{Method, Response};
 use hallway_model::Presence;
 use hallway_provider::{Capability, Provider};
 use hallway_relay_protocol::crypto::encrypt_for_test;
+use hallway_relay_protocol::validation::TestIssuer;
 use hallway_relay_protocol::{EphemeralKey, GraphNotification, GraphNotificationEnvelope};
 use serde_json::json;
 
@@ -48,7 +49,11 @@ fn relay_e2e_encrypted_chat_and_presence_arrive_without_extra_graph_get() {
     let feed = ScriptedFeed::default();
     let expected_key = EphemeralKey::generate_from_seed(seed, t0()).expect("deterministic key");
 
+    let microsoft = TestIssuer::new([0x77; 32], "ms-key-1").expect("signing key");
+    let genuine = microsoft.sign(&TestIssuer::claims("client-1", "tenant-1", t0())).expect("validation token");
+
     let transport = tenant()
+        .on(Method::Get, "/discovery/v2.0/keys", 200, &microsoft.jwks())
         .on(Method::Post, "markChatReadForUser", 204, "")
         .on(Method::Post, "/v1.0/subscriptions", 201, &json!({"id": "sub-auto", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string())
         // `Scripted::once` prepends (LIFO): list second call first so 1st=presence, 2nd=chats.
@@ -106,6 +111,10 @@ fn relay_e2e_encrypted_chat_and_presence_arrive_without_extra_graph_get() {
     assert_eq!(chats_req["notificationUrl"], json!("https://relay.example.test/hook/signed-tok"));
     assert_eq!(chats_req["lifecycleNotificationUrl"], json!("https://relay.example.test/hook/signed-tok"));
 
+    // Microsoft's public keys are asked for without the person's token.
+    let keys_req = seen.lock().unwrap().iter().find(|r| r.url.contains("/discovery/")).cloned().expect("signing keys fetched");
+    assert!(!keys_req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")), "no token sent for public keys");
+
     let chats_state = chats_req["clientState"].as_str().unwrap().to_string();
     let presence_state = presence_req["clientState"].as_str().unwrap().to_string();
     let gets_before = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/messages")).count();
@@ -142,7 +151,7 @@ fn relay_e2e_encrypted_chat_and_presence_arrive_without_extra_graph_get() {
                 ..GraphNotification::default()
             },
         ],
-        validation_tokens: Vec::new(),
+        validation_tokens: vec![genuine.clone()],
     };
     feed.push(RelayInput::Notification { payload: serde_json::to_string(&envelope).unwrap() });
     session.settle(&mut provider);
@@ -167,7 +176,7 @@ fn relay_e2e_encrypted_chat_and_presence_arrive_without_extra_graph_get() {
             encrypted_content: Some(enc_presence),
             ..GraphNotification::default()
         }],
-        validation_tokens: Vec::new(),
+        validation_tokens: vec![genuine],
     };
     feed.push(RelayInput::Notification { payload: serde_json::to_string(&p_env).unwrap() });
     session.settle(&mut provider);
@@ -434,4 +443,109 @@ fn org_fanout_poke_on_unloaded_calendar_meeting_loads_comments_and_notifies() {
     assert_eq!(meet_row.unread, 1);
     let notes = session.take_notifications();
     assert!(notes.iter().any(|n| n.conversation.as_str() == meet_id && n.body.contains("diagram")), "meeting comment notified: {notes:?}");
+}
+
+/// A push the relay could have made up: right `clientState`, right encryption, but no proof that
+/// Microsoft Graph sent it. Its content never shows; the client asks Graph instead.
+#[test]
+fn relayed_content_without_a_genuine_validation_token_is_fetched_from_graph_instead() {
+    let seed = [0x33; 32];
+    let microsoft = TestIssuer::new([0x77; 32], "ms-key-1").expect("signing key");
+    let impostor = TestIssuer::new([0x78; 32], "ms-key-1").expect("impostor key");
+    let rotated = TestIssuer::new([0x79; 32], "ms-key-2").expect("rotated key");
+    let claims = TestIssuer::claims("client-1", "tenant-1", t0());
+    let key = EphemeralKey::generate_from_seed(seed, t0()).expect("deterministic key");
+
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+    let sub = json!({"id": "sub-any", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string();
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Post, "/v1.0/subscriptions", 201, &sub)
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        .on(Method::Get, "/discovery/v2.0/keys", 200, &rotated.jwks())
+        .once(Method::Get, "/discovery/v2.0/keys", Ok(Response::new(200, microsoft.jwks())))
+        .once(Method::Post, "/v1.0/subscriptions", Ok(Response::new(201, sub.replace("sub-any", "sub-chats"))))
+        .once(Method::Post, "/v1.0/subscriptions", Ok(Response::new(201, sub.replace("sub-any", "sub-presence"))));
+    let seen = transport.seen.clone();
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+    session.execute("nav.select", &json!({"conversation": "c-group"})).unwrap();
+    session.settle(&mut provider);
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: false });
+    session.settle(&mut provider);
+
+    let count = |part: &str| seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains(part)).count();
+    let state = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == Method::Post && r.url.ends_with("/v1.0/subscriptions"))
+        .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body.clone().unwrap_or_default()).unwrap())
+        .find(|v| v["resource"].as_str().unwrap_or("").contains("getAllMessages"))
+        .and_then(|v| v["clientState"].as_str().map(str::to_string))
+        .expect("chats subscription");
+    let push = |id: &str, tokens: serde_json::Value| {
+        let message = json!({
+            "id": id, "chatId": "c-group", "messageType": "message",
+            "createdDateTime": "2026-11-24T15:31:00Z", "lastModifiedDateTime": "2026-11-24T15:31:00Z",
+            "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+            "body": {"contentType": "text", "content": format!("Pushed as {id}")}
+        });
+        let enc = encrypt_for_test(&key.public_key(), key.certificate_id(), [0x19; 32], [0x29; 32], message.to_string().as_bytes()).expect("encrypt");
+        let payload = json!({"validationTokens": tokens, "value": [{
+            "subscriptionId": "sub-chats", "clientState": state, "changeType": "created",
+            "resource": format!("chats('c-group')/messages('{id}')"), "encryptedContent": enc
+        }]});
+        feed.push(RelayInput::Notification { payload: payload.to_string() });
+    };
+    let shows = |session: &Session, id: &str| {
+        let text = format!("Pushed as {id}");
+        session.view().timeline.is_some_and(|t| t.rows.iter().any(|r| matches!(r, TimelineRow::Message(m) if m.body.contains(&text))))
+    };
+
+    let mut other_app = claims.clone();
+    other_app["aud"] = json!("client-2");
+    let unproven = [
+        ("none", json!([])),
+        ("null", serde_json::Value::Null),
+        ("garbage", json!(["not-a-token"])),
+        ("impostor", json!([impostor.sign(&claims).unwrap()])),
+        ("other-app", json!([microsoft.sign(&other_app).unwrap()])),
+    ];
+    for (id, tokens) in unproven {
+        clock.advance(Duration::seconds(1));
+        let before = count("/chats/c-group/messages");
+        push(id, tokens);
+        session.settle(&mut provider);
+        assert!(!shows(&session, id), "{id}: unproven content is not shown");
+        assert_eq!(count("/chats/c-group/messages"), before + 1, "{id}: Graph is asked once instead");
+    }
+
+    push("genuine", json!([microsoft.sign(&claims).unwrap()]));
+    session.settle(&mut provider);
+    assert!(shows(&session, "genuine"));
+
+    // Microsoft rotates its keys: the unknown key is looked up, at most once every five minutes.
+    let after_rotation = rotated.sign(&claims).unwrap();
+    let keys_before = count("/discovery/");
+    push("rotated-1", json!([after_rotation]));
+    session.settle(&mut provider);
+    assert!(!shows(&session, "rotated-1"));
+    assert_eq!(count("/discovery/"), keys_before, "keys were read moments ago");
+    clock.advance(Duration::minutes(6));
+    session.settle(&mut provider);
+    assert_eq!(count("/discovery/"), keys_before + 1);
+    push("rotated-2", json!([after_rotation]));
+    session.settle(&mut provider);
+    assert!(shows(&session, "rotated-2"), "tokens under the new key are accepted");
 }
