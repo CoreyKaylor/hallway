@@ -254,7 +254,7 @@ fn split_table_cells(line: &str) -> Vec<&str> {
     let s = line.trim();
     let s = s.strip_prefix('|').unwrap_or(s);
     let s = s.strip_suffix('|').unwrap_or(s);
-    s.split('|').map(str::trim).collect()
+    hallway_model::markup::split_unescaped_pipes(s).into_iter().map(str::trim).collect()
 }
 
 struct ListMarker<'a> {
