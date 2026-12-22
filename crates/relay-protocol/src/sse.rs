@@ -163,11 +163,13 @@ pub fn format_sse_frame(id: Option<u64>, event: &str, data: &str) -> String {
         out.push_str(&clean_event);
         out.push('\n');
     }
-    for line in data.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        out.push_str("data: ");
-        out.push_str(line);
-        out.push('\n');
+    for part in data.split('\n') {
+        let part = part.strip_suffix('\r').unwrap_or(part);
+        for line in part.split('\r') {
+            out.push_str("data: ");
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out.push('\n');
     out
@@ -204,5 +206,17 @@ mod tests {
         let mut parser = SseParser::new(32);
         let err = parser.feed(b"data: 0123456789012345678901234567890123456789\n\n");
         assert_eq!(err, Err(SseError::FrameTooLarge { limit: 32 }));
+    }
+
+    #[test]
+    fn bare_cr_in_data_cannot_inject_sse_fields_or_frames() {
+        let injected = "line1\revent: resync\r\rdata: forged";
+        let formatted = format_sse_frame(Some(1), "notification", injected);
+        assert!(!formatted.contains('\r'), "formatted SSE frame must not contain raw CR: {formatted:?}");
+        let mut parser = SseParser::default();
+        let frames = parser.feed(formatted.as_bytes()).expect("valid sse");
+        assert_eq!(frames.len(), 1, "bare CR must not split into multiple frames: {frames:?}");
+        assert_eq!(frames[0].event.as_deref(), Some("notification"));
+        assert_eq!(frames[0].data, "line1\nevent: resync\n\ndata: forged");
     }
 }
