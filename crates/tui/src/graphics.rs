@@ -484,7 +484,11 @@ pub fn write_hyperlinks(out: &mut impl std::io::Write, buf: &ratatui::buffer::Bu
         while x < end_x {
             let sym = buf.cell((x, link.y)).map_or(" ", ratatui::buffer::Cell::symbol);
             let w = u16::try_from(sym.width().max(1)).unwrap_or(1);
-            text.push_str(sym);
+            for ch in sym.chars() {
+                if !ch.is_control() {
+                    text.push(ch);
+                }
+            }
             x = x.saturating_add(w);
         }
         if text.trim().is_empty() {
@@ -696,5 +700,13 @@ mod tests {
         assert!(text.contains("\x1b[2;3H"), "cursor positioned at 1-based row 2 col 3: {text:?}");
         assert!(text.contains("\x1b]8;;https://example.com/handbook\x1b\\handbook\x1b]8;;\x1b\\"), "OSC 8 wraps link label: {text:?}");
         assert!(!text.contains("evil"), "control chars in URL are rejected");
+
+        // Even if a cell already carries raw escape bytes, write_hyperlinks strips them from cell text.
+        let mut hostile = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 20, 1));
+        hostile.cell_mut((0, 0)).expect("cell").set_symbol("\x1b]8;;file:///etc/passwd\x1b\\pwn");
+        let mut out2 = Vec::new();
+        super::write_hyperlinks(&mut out2, &hostile, &[crate::mouse::Hyperlink { x: 0, y: 0, width: 10, url: "https://example.com/ok".into() }]);
+        let text2 = String::from_utf8(out2).unwrap();
+        assert!(!text2.contains("\x1b]8;;file://"), "attacker OSC 8 must not be emitted: {text2:?}");
     }
 }

@@ -1117,7 +1117,7 @@ impl GraphProvider {
                     b.primary.insert(t.id.clone(), thread);
                 }
                 let id = TeamId::new(t.id);
-                let name = t.display_name.unwrap_or_else(|| "Team".into());
+                let name = t.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()).unwrap_or_else(|| "Team".into());
                 if let Some(existing) = b.teams.iter_mut().find(|e| e.id == id) {
                     if existing.name == "Team" && name != "Team" {
                         existing.name = name;
@@ -1137,7 +1137,8 @@ impl GraphProvider {
             for t in page.value {
                 let id = TeamId::new(t.id);
                 if !b.teams.iter().any(|e| e.id == id) {
-                    b.teams.push(Team { id, name: t.display_name.unwrap_or_else(|| "Team".into()) });
+                    let name = t.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()).unwrap_or_else(|| "Team".into());
+                    b.teams.push(Team { id, name });
                 }
             }
         });
@@ -1153,22 +1154,23 @@ impl GraphProvider {
         let mut conversations = Vec::new();
         let main = self.primary.get(team.as_str()).cloned();
         for c in page.value {
+            let display_name = c.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty());
             // The main channel shares the team's thread id; where Graph didn't say, it is the one
             // called General.
             let primary = match &main {
                 Some(thread) => *thread == c.id,
-                None => c.display_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("general")),
+                None => display_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("general")),
             };
             let id = channel_id(team.as_str(), &c.id);
             // Incoming shared channels returned by `/allChannels` live on a host team named in
             // `webUrl`'s `groupId`; route Graph message calls there so reading and posting work.
             let target_team = host_team_from_web_url(c.web_url.as_deref()).unwrap_or_else(|| team.to_string());
             self.targets.insert(id.clone(), Target::Channel { team: target_team, channel: c.id });
-            self.channel_meta.insert(id.clone(), ChannelMeta { display_name: c.display_name.clone(), web_url: c.web_url });
+            self.channel_meta.insert(id.clone(), ChannelMeta { display_name: display_name.clone(), web_url: c.web_url });
             conversations.push(Conversation {
                 id,
                 kind: ConversationKind::Channel { team: team.clone() },
-                name: c.display_name,
+                name: display_name,
                 members: Vec::new(),
                 last_read: None,
                 muted: false,
@@ -1362,7 +1364,7 @@ impl GraphProvider {
             .and_then(|p| p.last_message_preview.as_ref())
             .and_then(|p| p.from.as_ref())
             .and_then(|f| f.user.as_ref())
-            .and_then(|u| Some((u.id.clone()?, u.display_name.clone().filter(|n| !n.trim().is_empty())?)));
+            .and_then(|u| Some((u.id.clone()?, u.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty())?)));
         let mut members = Vec::new();
         let mut people = Vec::new();
         let mut unresolved = Vec::new();
@@ -1370,7 +1372,7 @@ impl GraphProvider {
             let Some(uid) = m.user_id.clone() else { continue };
             let pid = PersonId::new(uid.clone());
             let prev = self.people.get(&pid);
-            let raw_name = m.display_name.clone().filter(|n| !n.trim().is_empty());
+            let raw_name = m.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty());
             let name = raw_name
                 .clone()
                 .or_else(|| preview_author.as_ref().filter(|(auid, _)| auid == &uid).map(|(_, n)| n.clone()))
@@ -1379,8 +1381,7 @@ impl GraphProvider {
             if raw_name.is_none() && Person::is_placeholder_name(&name, &pid) {
                 unresolved.push(pid.clone());
             }
-            let email =
-                m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
+            let email = m.email.as_deref().map(hallway_model::clean_inline).filter(|e| !e.is_empty()).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
                 id: pid.clone(),
                 display_name: name,
@@ -1405,7 +1406,7 @@ impl GraphProvider {
         let conversation = Conversation {
             id: ConversationId::new(chat.id.clone()),
             kind,
-            name: chat.topic.clone().filter(|t| !t.trim().is_empty()).or_else(|| cal.and_then(|m| m.subject.clone())),
+            name: chat.topic.as_deref().map(hallway_model::clean_inline).filter(|t| !t.is_empty()).or_else(|| cal.and_then(|m| m.subject.clone())),
             members,
             last_read: None,
             muted: false,
@@ -1488,7 +1489,7 @@ impl GraphProvider {
             me_id.clone(),
             Person {
                 id: me_id.clone(),
-                display_name: me.display_name.unwrap_or_else(|| "Me".into()),
+                display_name: me.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()).unwrap_or_else(|| "Me".into()),
                 presence: prev_me.map(|p| p.presence).unwrap_or_default(),
                 activity: prev_me.and_then(|p| p.activity.clone()),
                 status_text: prev_me.and_then(|p| p.status_text.clone()),
@@ -1653,15 +1654,15 @@ impl GraphProvider {
                 continue;
             };
             let end = ev.end.as_ref().and_then(map::parse_utc_date_time).unwrap_or(start);
-            let subject = ev.subject.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let subject = ev.subject.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty());
             let mut attendees = Vec::new();
             if let Some(name) =
-                ev.organizer.and_then(|r| r.email_address).and_then(|e| e.name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                ev.organizer.and_then(|r| r.email_address).and_then(|e| e.name).map(|s| hallway_model::clean_inline(&s)).filter(|s| !s.is_empty())
             {
                 attendees.push(name);
             }
             for a in ev.attendees {
-                if let Some(name) = a.email_address.and_then(|e| e.name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                if let Some(name) = a.email_address.and_then(|e| e.name).map(|s| hallway_model::clean_inline(&s)).filter(|s| !s.is_empty())
                     && !attendees.iter().any(|n| n.eq_ignore_ascii_case(&name))
                 {
                     attendees.push(name);
@@ -2218,16 +2219,15 @@ impl GraphProvider {
             .value
             .into_iter()
             .filter_map(|u| {
-                let name = u.display_name.filter(|n| !n.trim().is_empty())?;
+                let name = u.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty())?;
                 let id = PersonId::new(u.id.clone());
                 let prev = self.people.get(&id);
                 let email = u
                     .user_principal_name
                     .as_deref()
                     .or(u.mail.as_deref())
-                    .map(str::trim)
+                    .map(hallway_model::clean_inline)
                     .filter(|e| !e.is_empty())
-                    .map(str::to_string)
                     .or_else(|| prev.and_then(|p| p.email.clone()));
                 Some(Person {
                     id,
@@ -2269,7 +2269,7 @@ impl GraphProvider {
     }
 
     fn on_profile(&mut self, person: PersonId, u: wire::UserProfile) {
-        let non_empty = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let non_empty = |s: Option<String>| s.as_deref().map(hallway_model::clean_inline).filter(|v| !v.is_empty());
         let display_name =
             non_empty(u.display_name).or_else(|| self.people.get(&person).map(|p| p.display_name.clone())).unwrap_or_else(|| person.to_string());
         let profile = hallway_model::PersonProfile {
@@ -2351,10 +2351,11 @@ impl GraphProvider {
     fn on_channel_info(&mut self, conversation: &ConversationId, ch: wire::Channel) {
         self.finish_channel_detail(conversation, |d| {
             d.description = ch.description.and_then(|s| {
-                let t = s.trim();
+                let clean = hallway_model::strip_controls_multiline(&s);
+                let t = clean.trim();
                 (!t.is_empty()).then(|| t.to_string())
             });
-            d.membership_type = ch.membership_type.filter(|s| !s.trim().is_empty());
+            d.membership_type = ch.membership_type.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty());
             if let Some(u) = ch.web_url.filter(|u| u.starts_with("https://")) {
                 d.web_url = Some(u);
             }
@@ -2369,11 +2370,12 @@ impl GraphProvider {
             let prev = self.people.get(&pid);
             let name = m
                 .display_name
-                .filter(|s| !s.trim().is_empty())
+                .as_deref()
+                .map(hallway_model::clean_inline)
+                .filter(|s| !s.is_empty())
                 .or_else(|| prev.map(|p| p.display_name.clone()).filter(|n| !Person::is_placeholder_name(n, &pid)))
                 .unwrap_or_else(|| "Unknown".into());
-            let email =
-                m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
+            let email = m.email.as_deref().map(hallway_model::clean_inline).filter(|e| !e.is_empty()).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
                 id: pid,
                 display_name: name,
@@ -2413,10 +2415,14 @@ impl GraphProvider {
             .value
             .into_iter()
             .filter_map(|item| {
-                let name = item.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+                let name = item.name.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty())?;
                 let url = item.web_url.and_then(|u| crate::cards::https(&u))?;
-                let modified_by =
-                    item.last_modified_by.and_then(|m| m.user).and_then(|u| u.display_name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                let modified_by = item
+                    .last_modified_by
+                    .and_then(|m| m.user)
+                    .and_then(|u| u.display_name)
+                    .map(|s| hallway_model::clean_inline(&s))
+                    .filter(|s| !s.is_empty());
                 Some(hallway_model::ChannelFile {
                     name,
                     url,
@@ -2474,7 +2480,7 @@ impl GraphProvider {
         let conversation = Conversation {
             id: id.clone(),
             kind,
-            name: chat.topic.clone().filter(|t| !t.trim().is_empty()),
+            name: chat.topic.as_deref().map(hallway_model::clean_inline).filter(|t| !t.is_empty()),
             members,
             last_read: None,
             muted: false,
@@ -2564,16 +2570,15 @@ impl GraphProvider {
             let Some(expected_id) = r.id.parse::<usize>().ok().and_then(|i| ids.get(i)) else { continue };
             let Some(body) = r.body else { continue };
             let Ok(u) = serde_json::from_value::<wire::User>(body) else { continue };
-            let Some(name) = u.display_name.map(|s| s.trim().to_string()).filter(|n| !n.is_empty()) else { continue };
+            let Some(name) = u.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()) else { continue };
             let pid = if u.id.is_empty() { expected_id.clone() } else { PersonId::new(u.id) };
             let prev = self.people.get(&pid);
             let email = u
                 .user_principal_name
                 .as_deref()
                 .or(u.mail.as_deref())
-                .map(str::trim)
+                .map(hallway_model::clean_inline)
                 .filter(|e| !e.is_empty())
-                .map(str::to_string)
                 .or_else(|| prev.and_then(|p| p.email.clone()));
             resolved.push(Person {
                 id: pid.clone(),
@@ -2928,7 +2933,10 @@ fn host_team_from_web_url(web_url: Option<&str>) -> Option<String> {
 /// Graph's own words for a failure, with what to do for the common ones.
 fn graph_error(response: &Response) -> String {
     let said = serde_json::from_slice::<wire::ErrorAnswer>(&response.body).ok().map(|e| (e.error.code, e.error.message));
-    let detail = said.map_or_else(|| format!("HTTP {}", response.status), |(code, message)| format!("{message} ({code})"));
+    let detail = said.map_or_else(
+        || format!("HTTP {}", response.status),
+        |(code, message)| format!("{} ({})", hallway_model::clean_inline(&message), hallway_model::clean_inline(&code)),
+    );
     match response.status {
         401 => format!("sign in again: {detail}"),
         403 => format!("Microsoft Graph refused: {detail}. Your organisation may need to consent to this app's permissions (docs/graph.md)"),

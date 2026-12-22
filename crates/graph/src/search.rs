@@ -121,8 +121,8 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
             .or_else(|| non_empty(r.chat_id));
         let (Some(conversation), Some(sent)) = (conversation, r.created_date_time) else { continue };
         let email = r.from.and_then(|f| f.email_address);
-        let name = email.as_ref().and_then(|e| e.name.clone()).filter(|n| !n.trim().is_empty());
-        let address = email.and_then(|e| e.address).unwrap_or_default().trim().to_lowercase();
+        let name = email.as_ref().and_then(|e| e.name.as_deref()).map(hallway_model::clean_inline).filter(|n| !n.is_empty());
+        let address = email.and_then(|e| e.address).map(|a| hallway_model::clean_inline(&a).to_lowercase()).unwrap_or_default();
         let email_val = (!address.is_empty()).then(|| address.clone());
         let key = if !address.is_empty() {
             address

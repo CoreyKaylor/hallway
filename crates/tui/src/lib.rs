@@ -51,3 +51,54 @@ pub fn render_text(view: &View, width: u16, height: u16) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use hallway_automation::Host;
+    use hallway_engine::LinkPreviewView;
+    use ratatui::Terminal;
+    use ratatui::backend::CrosstermBackend;
+
+    use super::{Tokens, draw, render_text};
+
+    #[test]
+    fn tui_render_and_crossterm_never_emit_injected_control_sequences() {
+        let host = Host::fixture("busy-org").unwrap();
+        let mut view = host.session.view();
+        // Inject raw ANSI/OSC 52/OSC 8/C1 escape sequences directly into the view (simulating a
+        // poisoned saved copy or unsanitized provider) and verify the TUI boundary scrubs them.
+        if let Some(tl) = view.timeline.as_mut() {
+            tl.title = "Chat\x1b]52;c;ZGF0YQ==\x07\u{009b}2J".into();
+            if let Some(hallway_engine::TimelineRow::Message(m)) = tl.rows.iter_mut().find(|r| matches!(r, hallway_engine::TimelineRow::Message(_))) {
+                m.author = "Bob\x1b[31m\x1b]52;c;ZGF0YQ==\x07".into();
+                m.body = "See https://evil.example/a \x1b]52;c;ZGF0YQ==\x07\x1b[2J\u{009b}H".into();
+                m.previews.push(LinkPreviewView {
+                    url: "https://evil.example/a".into(),
+                    title: "Card\x1b]52;c;ZGF0YQ==\x07\x1b]8;;file:///etc/passwd\x1b\\click".into(),
+                    subtitle: Some("Sub\x1b[2J\u{009d}0;pwn\x07".into()),
+                    site: Some("evil\x1b[31m.example".into()),
+                    image: None,
+                    markdown: None,
+                });
+            }
+        }
+        for (w, h) in [(60, 24), (120, 32)] {
+            let rendered = render_text(&view, w, h);
+            assert!(!rendered.chars().any(|c| c.is_control() && c != '\n'), "rendered TUI output at {w}x{h} leaked control bytes: {rendered:?}");
+
+            let mut bytes = Vec::new();
+            let backend = CrosstermBackend::new(&mut bytes);
+            let mut terminal = Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, w, h)) },
+            )
+            .unwrap();
+            terminal.draw(|f| draw(f, &view, &Tokens::default())).unwrap();
+            drop(terminal);
+            let wire = String::from_utf8_lossy(&bytes);
+            assert!(!wire.contains("\x1b]52;"), "crossterm bytes leaked OSC 52 at {w}x{h}");
+            assert!(!wire.contains("\x1b]8;;file://"), "crossterm bytes leaked OSC 8 at {w}x{h}");
+            assert!(!wire.contains('\u{009b}') && !wire.contains('\u{009d}'), "crossterm bytes leaked C1 controls at {w}x{h}");
+        }
+    }
+}

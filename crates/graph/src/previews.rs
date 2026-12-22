@@ -78,8 +78,8 @@ pub(crate) fn decode_markdown(bytes: &[u8]) -> Result<String, String> {
         return Err("File contains binary data instead of Markdown text.".into());
     }
     let raw = std::str::from_utf8(bytes).map_err(|_| "File isn't valid UTF-8 text.".to_string())?;
-    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n").replace('\r', "\n");
-    let trimmed = trimmed.trim_end();
+    let clean = hallway_model::strip_controls_multiline(raw.strip_prefix('\u{feff}').unwrap_or(raw));
+    let trimmed = clean.trim_end();
     if trimmed.trim().is_empty() {
         return Err("This Markdown file is empty.".into());
     }
@@ -191,7 +191,7 @@ fn hex(b: u8) -> Option<u8> {
 
 /// Build a [`LinkPreview`] from Graph's `driveItem` response for `url`.
 pub(crate) fn from_drive_item(url: &str, item: &wire::DriveItem) -> LinkPreview {
-    let title = item.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| fallback_name(url));
+    let title = item.name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()).unwrap_or_else(|| fallback_name(url));
     let site = Some(share_site(url).to_string());
     let mut parts: Vec<String> = Vec::new();
     if let Some(folder) = &item.folder {
@@ -206,8 +206,13 @@ pub(crate) fn from_drive_item(url: &str, item: &wire::DriveItem) -> LinkPreview 
     if let Some(size) = item.size.filter(|&s| s > 0 && item.folder.is_none()) {
         parts.push(format_bytes(size));
     }
-    if let Some(by) =
-        item.last_modified_by.as_ref().and_then(|l| l.user.as_ref()).and_then(|u| u.display_name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
+    if let Some(by) = item
+        .last_modified_by
+        .as_ref()
+        .and_then(|l| l.user.as_ref())
+        .and_then(|u| u.display_name.as_deref())
+        .map(hallway_model::clean_inline)
+        .filter(|n| !n.is_empty())
     {
         parts.push(format!("Updated by {by}"));
     }
@@ -244,24 +249,25 @@ pub(crate) fn from_message(url: &str, m: &wire::ChatMessage) -> Option<LinkPrevi
         .as_ref()
         .and_then(|f| f.user.as_ref().or(f.application.as_ref()))
         .and_then(|u| u.display_name.as_deref())
-        .map(str::trim)
+        .map(hallway_model::clean_inline)
         .filter(|n| !n.is_empty())
-        .unwrap_or("Message");
+        .unwrap_or_else(|| "Message".into());
     let raw = m.body.as_ref().map_or(String::new(), |b| {
         let html = !b.content_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("text"));
         body::read(b.content.as_deref().unwrap_or_default(), html).0
     });
     let plain = hallway_model::markup::plain(&raw);
-    let compact = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = hallway_model::clean_inline(&plain);
+    let subject = m.subject.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty());
     let snippet = if compact.is_empty() {
-        m.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+        subject.clone()
     } else {
         let cut: String = compact.chars().take(140).collect();
         Some(if compact.chars().count() > 140 { format!("{cut}…") } else { cut })
     };
-    let title = match m.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let title = match subject {
         Some(subject) => format!("{author}: {subject}"),
-        None => author.to_string(),
+        None => author,
     };
     Some(LinkPreview {
         url: url.to_string(),

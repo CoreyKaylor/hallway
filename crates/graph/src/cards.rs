@@ -20,7 +20,7 @@ pub fn picture(a: &ChatAttachment) -> Option<hallway_model::ImageRef> {
     let kind = a.content_type.as_deref().unwrap_or_default();
     if kind == "reference" {
         let url = https(a.content_url.as_deref()?)?;
-        let name = a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| file_name(&url), str::to_string);
+        let name = a.name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()).unwrap_or_else(|| file_name(&url));
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
         // A picture shows itself; a document shows Graph's picture of its first page.
         let preview = match ext.as_str() {
@@ -52,7 +52,8 @@ fn card_picture(a: &ChatAttachment) -> Option<hallway_model::ImageRef> {
         .as_deref()
         .or_else(|| content.as_ref()?.get("images")?.as_array()?.iter().find_map(|img| img.get("url").and_then(Value::as_str)))?;
     let id = crate::body::hosted_content(candidate).or_else(|| crate::body::shared_preview(candidate))?;
-    let title = content.as_ref().and_then(|c| text_of(c, "title")).or_else(|| a.name.clone());
+    let title =
+        content.as_ref().and_then(|c| inline_of(c, "title")).or_else(|| a.name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()));
     Some(hallway_model::ImageRef { id, alt: title, width: None, height: None, link: None, preview: false })
 }
 
@@ -63,7 +64,7 @@ pub fn attachment(a: &ChatAttachment) -> Option<Attachment> {
     match kind {
         "reference" => {
             let url = https(a.content_url.as_deref()?)?;
-            let name = a.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| file_name(&url));
+            let name = a.name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()).unwrap_or_else(|| file_name(&url));
             Some(Attachment::File { name, url, size: None })
         }
         "application/vnd.microsoft.card.adaptive" | "application/vnd.microsoft.card.hero" | "application/vnd.microsoft.card.thumbnail" => {
@@ -73,12 +74,12 @@ pub fn attachment(a: &ChatAttachment) -> Option<Attachment> {
                 card.elements(content.get("body"), 0);
                 card.actions(content.get("actions"), 0);
             } else {
-                card.title = text_of(&content, "title");
+                card.title = inline_of(&content, "title");
                 card.line(text_of(&content, "subtitle"));
                 card.line(text_of(&content, "text"));
                 for b in content.get("buttons").and_then(Value::as_array).into_iter().flatten() {
                     if b.get("type").and_then(Value::as_str) == Some("openUrl") {
-                        card.action(text_of(b, "title"), b.get("value").and_then(Value::as_str));
+                        card.action(inline_of(b, "title"), b.get("value").and_then(Value::as_str));
                     }
                 }
             }
@@ -102,7 +103,7 @@ struct Card {
 impl Card {
     fn line(&mut self, text: Option<String>) {
         let Some(t) = text else { return };
-        for l in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for l in t.lines().map(hallway_model::clean_inline).filter(|l| !l.is_empty()) {
             if self.lines.len() < MAX_LINES {
                 // Cards write bold as **x**; the app's markup writes *x*.
                 self.lines.push(l.replace("**", "*").chars().take(MAX_LINE).collect());
@@ -111,7 +112,7 @@ impl Card {
     }
 
     fn action(&mut self, title: Option<String>, url: Option<&str>) {
-        if let (Some(title), Some(url)) = (title, url.and_then(https)) {
+        if let (Some(title), Some(url)) = (title.map(|t| hallway_model::clean_inline(&t)).filter(|t| !t.is_empty()), url.and_then(https)) {
             self.links.push(CardAction { title, url });
         }
     }
@@ -127,7 +128,7 @@ impl Card {
                     let heading = matches!(item.get("size").and_then(Value::as_str), Some("large" | "extraLarge" | "Large" | "ExtraLarge"))
                         || matches!(item.get("weight").and_then(Value::as_str), Some("bolder" | "Bolder"));
                     if heading && self.title.is_none() && self.lines.is_empty() {
-                        self.title = text;
+                        self.title = text.map(|t| hallway_model::clean_inline(&t)).filter(|t| !t.is_empty());
                     } else {
                         self.line(text);
                     }
@@ -138,17 +139,17 @@ impl Card {
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
-                        .filter_map(|r| r.as_str().map(str::to_string).or_else(|| text_of(r, "text")))
+                        .filter_map(|r| r.as_str().map(hallway_model::strip_controls_multiline).or_else(|| text_of(r, "text")))
                         .collect();
                     self.line(Some(runs));
                 }
                 "FactSet" => {
                     for f in item.get("facts").and_then(Value::as_array).into_iter().flatten() {
-                        let (t, v) = (text_of(f, "title").unwrap_or_default(), text_of(f, "value").unwrap_or_default());
+                        let (t, v) = (inline_of(f, "title").unwrap_or_default(), inline_of(f, "value").unwrap_or_default());
                         self.line(Some(format!("{t}: {v}")));
                     }
                 }
-                "Image" => self.line(text_of(item, "altText").map(|a| format!("[{a}]"))),
+                "Image" => self.line(inline_of(item, "altText").map(|a| format!("[{a}]"))),
                 "Container" => self.elements(item.get("items"), depth + 1),
                 "ColumnSet" => {
                     for c in item.get("columns").and_then(Value::as_array).into_iter().flatten() {
@@ -167,7 +168,7 @@ impl Card {
         }
         for a in actions.and_then(Value::as_array).into_iter().flatten() {
             match a.get("type").and_then(Value::as_str).unwrap_or_default() {
-                "Action.OpenUrl" => self.action(text_of(a, "title"), a.get("url").and_then(Value::as_str)),
+                "Action.OpenUrl" => self.action(inline_of(a, "title"), a.get("url").and_then(Value::as_str)),
                 "Action.ShowCard" => {
                     if let Some(card) = a.get("card") {
                         self.elements(card.get("body"), depth + 1);
@@ -181,7 +182,11 @@ impl Card {
 }
 
 fn text_of(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    v.get(key).and_then(Value::as_str).map(hallway_model::strip_controls_multiline).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn inline_of(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(hallway_model::clean_inline).filter(|s| !s.is_empty())
 }
 
 /// `url` if it is an https address with no control characters and a clean authority.

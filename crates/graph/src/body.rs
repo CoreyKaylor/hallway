@@ -122,7 +122,7 @@ pub fn read(content: &str, html: bool) -> (String, Vec<ImageRef>) {
 /// (channel and team mentions).
 pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (String, Vec<ImageRef>) {
     if !html {
-        return (tidy(content), Vec::new());
+        return (tidy(&hallway_model::strip_controls_multiline(content)), Vec::new());
     }
     let mut w = Writer::default();
     let opts = Options { drop: &["script", "style", "head", "title"], ..Options::default() };
@@ -208,7 +208,7 @@ pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (St
                     w.raw(if is_channel { "#" } else { "@" });
                 }
                 "img" => {
-                    let alt = tag.attr("alt").map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+                    let alt = tag.attr("alt").map(|a| hallway_model::clean_inline(&a)).filter(|a| !a.is_empty());
                     let emoji = tag.attr("itemtype").is_some_and(|t| t.contains("Emoji"));
                     match tag.attr("src").as_deref().and_then(hosted_content).filter(|_| !emoji) {
                         Some(id) => {
@@ -341,6 +341,9 @@ impl Writer {
                 self.space = true;
                 continue;
             }
+            if c.is_control() {
+                continue;
+            }
             if self.space && !self.at_line_start() && !self.out.ends_with(' ') {
                 self.out.push(' ');
             }
@@ -361,7 +364,7 @@ impl Writer {
 
     fn code_text(&mut self, t: &str) {
         self.space = false;
-        self.out.push_str(t);
+        self.out.push_str(&hallway_model::strip_controls_multiline(t));
     }
 
     fn newline(&mut self) {
@@ -928,5 +931,16 @@ mod tests {
         assert!(back.contains("## Release Notes"), "{back}");
         assert!(back.contains("| Service | Status |\n| --- | --- |\n| *API* | `ok` |"), "{back}");
         assert!(back.contains("---"), "{back}");
+    }
+
+    #[test]
+    fn strips_terminal_control_sequences_from_html_plain_and_pre_bodies() {
+        let html_body = to_markup("<p>Hello&#27;]52;c;ZGF0YQ==&#7;\u{009b}2J</p><pre>code\x1b[31m\tline\r\nnext</pre>", true);
+        assert!(!html_body.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "html body kept controls: {html_body:?}");
+        assert!(html_body.contains("code[31m\tline\nnext"), "pre keeps tabs and newlines: {html_body:?}");
+
+        let plain_body = to_markup("Plain \x1b]52;c;ZGF0YQ==\x07\u{009b}H\r\nsecond\tcol", false);
+        assert!(!plain_body.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "plain body kept controls: {plain_body:?}");
+        assert!(plain_body.contains("\nsecond\tcol"), "{plain_body:?}");
     }
 }

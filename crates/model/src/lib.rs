@@ -576,3 +576,50 @@ impl Clock for FixedClock {
         self.0
     }
 }
+
+/// Remove control characters (C0, DEL, C1) from single-line text and collapse whitespace.
+///
+/// Prevents remote names, titles, subjects, and link previews from smuggling terminal escape
+/// sequences (ESC, BEL, C1 CSI/OSC) or stray control bytes into the model or UI.
+#[must_use]
+pub fn clean_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Remove control characters (C0, DEL, C1) from multi-line text while preserving `\n` and `\t`
+/// (normalizing `\r\n` and lone `\r` to `\n`).
+#[must_use]
+pub fn strip_controls_multiline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}

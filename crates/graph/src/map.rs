@@ -14,7 +14,7 @@ pub fn author(from: &wire::From) -> Option<Person> {
         _ => return None,
     };
     let id = format!("{prefix}{}", who.id.as_deref().unwrap_or_default());
-    let name = who.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
+    let name = who.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown".into());
     let photo = body::profile_photo(&id);
     Some(Person {
         id: PersonId::new(id),
@@ -37,7 +37,7 @@ fn emoji_of(reaction_type: &str) -> String {
         "surprised" => "😮".into(),
         "sad" => "😢".into(),
         "angry" => "😠".into(),
-        other => other.to_string(),
+        other => hallway_model::clean_inline(other),
     }
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn message_with_hints(
             if !mentions.contains(&id) {
                 mentions.push(id.clone());
             }
-            if let Some(name) = u.display_name.clone().filter(|n| !n.trim().is_empty()) {
+            if let Some(name) = u.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty()) {
                 let photo = body::profile_photo(id.as_str());
                 mention_people.push(Person {
                     id,
@@ -116,7 +116,7 @@ pub(crate) fn message_with_hints(
             if let Some(at_id) = mention.id {
                 channel_ids.push(at_id);
             }
-            let text = mention.mention_text.clone().or_else(|| conv.display_name.clone()).filter(|t| !t.trim().is_empty());
+            let text = mention.mention_text.as_deref().or(conv.display_name.as_deref()).map(hallway_model::clean_inline).filter(|t| !t.is_empty());
             if let Some(text) = text {
                 channel_mentions.push(hallway_model::ChannelMention {
                     id: conv.id.clone(),
@@ -125,7 +125,7 @@ pub(crate) fn message_with_hints(
                 });
             }
         } else if let Some(tag) = mentioned.tag.as_ref() {
-            let text = mention.mention_text.clone().or_else(|| tag.display_name.clone()).filter(|t| !t.trim().is_empty());
+            let text = mention.mention_text.as_deref().or(tag.display_name.as_deref()).map(hallway_model::clean_inline).filter(|t| !t.is_empty());
             if let Some(text) = text {
                 channel_mentions.push(hallway_model::ChannelMention { id: tag.id.clone(), text, kind: Some("tag".into()) });
             }
@@ -139,7 +139,7 @@ pub(crate) fn message_with_hints(
         ),
         _ => (String::new(), Vec::new()),
     };
-    if let Some(subject) = m.subject.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    if let Some(subject) = m.subject.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty())
         && !deleted
     {
         body = if body.is_empty() { format!("*{subject}*") } else { format!("*{subject}*\n{body}") };
@@ -197,8 +197,8 @@ fn call_event_message(conversation: &ConversationId, m: &wire::ChatMessage, root
         people.push(p.clone());
     }
     let author_id = initiator.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| PersonId::new("system"));
-    let call_id = detail.call_id.clone().filter(|s| !s.trim().is_empty());
-    let call_type = detail.call_event_type.clone().filter(|s| !s.trim().is_empty());
+    let call_id = detail.call_id.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty());
+    let call_type = detail.call_event_type.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty());
     let call_event = match odata {
         "#microsoft.graph.callStartedEventMessageDetail" => CallEvent::Started { call_id, call_type, initiator: initiator.map(|p| p.id) },
         "#microsoft.graph.callEndedEventMessageDetail" => {
@@ -226,7 +226,7 @@ fn call_event_message(conversation: &ConversationId, m: &wire::ChatMessage, root
             }
             CallEvent::Recording {
                 call_id,
-                name: detail.call_recording_display_name.clone().filter(|s| !s.trim().is_empty()),
+                name: detail.call_recording_display_name.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty()),
                 duration_seconds: detail.call_recording_duration.as_deref().and_then(parse_iso_duration_seconds),
                 url: detail.call_recording_url.clone().filter(|u| u.starts_with("https://")),
             }
@@ -340,7 +340,7 @@ pub fn status_message(msg: Option<&wire::PresenceStatusMessage>) -> (Option<Stri
         let raw = b.content.as_deref()?;
         let is_html = b.content_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("html"));
         let plain = if is_html { body::read(raw, true).0 } else { raw.to_string() };
-        let collapsed: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = hallway_model::clean_inline(&plain);
         (!collapsed.is_empty()).then_some(collapsed)
     });
     let expires = if text.is_some() { msg.expiry_date_time.as_ref().and_then(parse_utc_date_time) } else { None };

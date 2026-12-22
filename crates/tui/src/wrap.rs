@@ -3,11 +3,18 @@
 use hallway_engine::markup::Run;
 use unicode_width::UnicodeWidthChar;
 
+/// Drop control characters so terminal width calculations and rendered cells never carry
+/// ANSI/OSC escape sequences (ESC, BEL, C1 controls) or mismatch ratatui's width.
+fn sanitize_line(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// `text` broken into lines of at most `width` cells; long words are split.
 pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for para in text.split('\n') {
+        let para = sanitize_line(para);
         let mut line = String::new();
         let mut used = 0usize;
         for word in para.split(' ') {
@@ -48,7 +55,7 @@ pub(crate) fn wrap_runs(runs: &[Run], width: usize) -> Vec<Vec<Run>> {
     let mut lines: Vec<Vec<Run>> = vec![Vec::new()];
     let mut used = 0usize;
     for run in runs {
-        let shown = run.shown();
+        let shown = sanitize_line(&run.shown());
         for (space, piece) in pieces(&shown) {
             let w: usize = piece.chars().map(|c| c.width().unwrap_or(0)).sum();
             if space {
@@ -117,13 +124,14 @@ fn append(lines: &mut [Vec<Run>], run: &Run, piece: &str) {
 
 /// `text` cut to `width` cells, ending in "…" when cut.
 pub(crate) fn truncate(text: &str, width: usize) -> String {
+    let clean = sanitize_line(text);
     let mut out = String::new();
     let mut used = 0;
-    let total: usize = text.chars().map(|c| c.width().unwrap_or(0)).sum();
+    let total: usize = clean.chars().map(|c| c.width().unwrap_or(0)).sum();
     if total <= width {
-        return text.to_string();
+        return clean;
     }
-    for c in text.chars() {
+    for c in clean.chars() {
         let cw = c.width().unwrap_or(0);
         if used + cw + 1 > width {
             break;

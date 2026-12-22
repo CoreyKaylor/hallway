@@ -27,6 +27,23 @@ pub fn draw(f: &mut Frame, view: &View, t: &Tokens) {
 
 /// Draw the whole screen, pictures as `pics` says; where they went is in `pics.placements`.
 pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
+    draw_inner(f, view, t, pics);
+    // Defense-in-depth: scrub any control character that survived into the terminal cell buffer
+    // (e.g. from a persisted saved copy or test fixture) so crossterm, `render_text`, and OSC 8
+    // hyperlink overlays can never emit injected terminal escape sequences.
+    scrub_buffer(f.buffer_mut());
+}
+
+fn scrub_buffer(buf: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buf.content {
+        if cell.symbol().chars().any(char::is_control) {
+            let clean: String = cell.symbol().chars().filter(|c| !c.is_control()).collect();
+            cell.set_symbol(if clean.is_empty() { " " } else { &clean });
+        }
+    }
+}
+
+fn draw_inner(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
     pics.placements.borrow_mut().clear();
     let area = f.area();
     if let Some(screen) = t.screen {

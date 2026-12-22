@@ -331,7 +331,9 @@ pub fn parse_html(original_url: &str, final_url: &str, html: &str) -> Option<Lin
                 "title" if title_tag.is_empty() => in_title = true,
                 "meta" => {
                     let key = tag.attr("property").or_else(|| tag.attr("name")).map(|k| k.trim().to_ascii_lowercase()).unwrap_or_default();
-                    let val = tag.attr("content").map(|v| clean_text(&unescape(&v))).filter(|v| !v.is_empty());
+                    // `craft_html::Tag::attr` already unescapes HTML character references; do not
+                    // unescape a second time (e.g. `&amp;#27;` must stay `&#27;`, not ESC).
+                    let val = tag.attr("content").map(|v| clean_text(&v)).filter(|v| !v.is_empty());
                     let Some(val) = val else { continue };
                     match key.as_str() {
                         "og:title" if og_title.is_none() => og_title = Some(val),
@@ -377,7 +379,7 @@ pub fn parse_html(original_url: &str, final_url: &str, html: &str) -> Option<Lin
 }
 
 fn clean_text(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    hallway_model::clean_inline(s)
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -465,5 +467,26 @@ mod tests {
         assert_eq!(resolve_url("https://a.example/x", "//cdn.example/p.jpg").as_deref(), Some("https://cdn.example/p.jpg"));
         assert_eq!(resolve_url("https://a.example/x", "http://insecure.example/p.jpg"), None);
         assert_eq!(resolve_url("https://a.example/x", "javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn preview_html_strips_terminal_control_sequences_and_does_not_double_unescape() {
+        let html = "<!doctype html><html><head>\
+            <title>Hi&#27;]52;c;ZGF0YQ==&#7;\u{009b}2J</title>\
+            <meta property=\"og:title\" content=\"Safe &#27;]52;c;ZGF0YQ==&#7; &amp;#27; \u{009b}31m\">\
+            <meta property=\"og:description\" content=\"Line1\x1b[2J\x07\u{009d}0;pwn\x07Line2\">\
+            <meta property=\"og:site_name\" content=\"Site\x1b[31mName\">\
+            <meta property=\"og:image\" content=\"/banner.png\">\
+        </head></html>";
+        let p = parse_html("https://example.org/p", "https://example.org/p", html).expect("preview");
+        assert!(!p.title.chars().any(char::is_control), "title had controls: {:?}", p.title);
+        assert!(p.title.contains("&#27;"), "double-escaped entity must stay literal: {:?}", p.title);
+        assert!(!p.subtitle.as_deref().unwrap_or_default().chars().any(char::is_control), "subtitle had controls: {:?}", p.subtitle);
+        assert!(!p.site.as_deref().unwrap_or_default().chars().any(char::is_control), "site had controls: {:?}", p.site);
+        assert!(
+            !p.image.as_ref().and_then(|i| i.alt.as_deref()).unwrap_or_default().chars().any(char::is_control),
+            "image alt had controls: {:?}",
+            p.image
+        );
     }
 }
