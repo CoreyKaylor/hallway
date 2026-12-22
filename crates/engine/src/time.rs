@@ -21,20 +21,29 @@ impl Default for Zone {
 }
 
 impl Zone {
-    /// An IANA name (`Europe/Berlin`, `UTC`) or an offset (`+02:00`, `-0530`).
+    /// An IANA name (`Europe/Berlin`, `UTC`) or a strict offset (`+02:00`, `-0530`).
     pub fn parse(text: &str) -> Option<Zone> {
         let text = text.trim();
         if let Ok(tz) = chrono_tz::Tz::from_str(text) {
             return Some(Zone::Named(tz));
         }
-        let digits: String = text.trim_start_matches(['+', '-']).chars().filter(char::is_ascii_digit).collect();
-        if digits.len() != 4 || !text.starts_with(['+', '-']) {
+        let (sign, rest) = match text.as_bytes().first().copied() {
+            Some(b'+') => (1i32, &text[1..]),
+            Some(b'-') => (-1i32, &text[1..]),
+            _ => return None,
+        };
+        let (hh, mm) = match rest.as_bytes() {
+            [h1, h2, b':', m1, m2] if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) => (&rest[..2], &rest[3..5]),
+            [h1, h2, m1, m2] if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) => (&rest[..2], &rest[2..4]),
+            _ => return None,
+        };
+        let hours: i32 = hh.parse().ok()?;
+        let minutes: i32 = mm.parse().ok()?;
+        if minutes >= 60 || hours * 60 + minutes > 14 * 60 {
             return None;
         }
-        let hours: i32 = digits[..2].parse().ok()?;
-        let minutes: i32 = digits[2..].parse().ok()?;
-        let secs = (hours * 60 + minutes) * 60;
-        FixedOffset::east_opt(if text.starts_with('-') { -secs } else { secs }).map(Zone::Fixed)
+        let secs = sign * (hours * 60 + minutes) * 60;
+        FixedOffset::east_opt(secs).map(Zone::Fixed)
     }
 
     /// A zone from minutes east of UTC.
@@ -69,6 +78,47 @@ impl Zone {
             Zone::Named(tz) => tz.from_local_datetime(&local).earliest().map(|t| t.with_timezone(&Utc)),
             Zone::Fixed(o) => o.from_local_datetime(&local).earliest().map(|t| t.with_timezone(&Utc)),
         }
+    }
+
+    /// Resolve a wall-clock time to UTC, stepping forward past a spring-forward DST gap to the
+    /// first valid local minute if needed. In a fall-back overlap, prefers the first instant still
+    /// strictly after `after` (when `after` is given), else the earlier pass.
+    pub fn resolve_local(&self, local: NaiveDateTime, after: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        let pick = |res: chrono::LocalResult<DateTime<Utc>>| -> Option<DateTime<Utc>> {
+            match res {
+                chrono::LocalResult::Single(t) => Some(t),
+                chrono::LocalResult::Ambiguous(early, late) => {
+                    if let Some(a) = after
+                        && early <= a
+                        && late > a
+                    {
+                        Some(late)
+                    } else {
+                        Some(early)
+                    }
+                }
+                chrono::LocalResult::None => None,
+            }
+        };
+        let eval = |dt: NaiveDateTime| -> Option<DateTime<Utc>> {
+            match self {
+                Zone::Named(tz) => pick(tz.from_local_datetime(&dt).map(|t| t.with_timezone(&Utc))),
+                Zone::Fixed(o) => pick(o.from_local_datetime(&dt).map(|t| t.with_timezone(&Utc))),
+            }
+        };
+        if let Some(t) = eval(local) {
+            return Some(t);
+        }
+        // Spring-forward gap: step forward in 1-minute increments up to 3 hours to land at the
+        // first valid local instant after the transition.
+        for mins in 1..=180 {
+            if let Some(shifted) = local.checked_add_signed(chrono::Duration::minutes(mins))
+                && let Some(t) = eval(shifted)
+            {
+                return Some(t);
+            }
+        }
+        None
     }
 }
 
@@ -171,6 +221,7 @@ impl Local {
         match days {
             0 => "Today".into(),
             1 => "Yesterday".into(),
+            -1 => "Tomorrow".into(),
             2..=6 => f("%A, %B %-d", "%A %-d %B"),
             _ if d.year() == today.year() => f("%B %-d", "%-d %B"),
             _ => f("%B %-d, %Y", "%-d %B %Y"),
@@ -244,5 +295,31 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
         assert!(gb.day(d, today).starts_with('3') && us.day(d, today).starts_with("November"));
+    }
+
+    #[test]
+    fn zone_parse_rejects_malformed_offsets_and_dst_transitions_resolve_cleanly() {
+        for bad in ["+01:60", "+0199", "+15:00", "+01abc00", "++01:00", "+1:00", "-24:00", "+14:30"] {
+            assert!(Zone::parse(bad).is_none(), "{bad} must be rejected");
+        }
+        for good in ["+02:00", "-0530", "+00:00", "+14:00", "-1400"] {
+            assert!(Zone::parse(good).is_some(), "{good} should parse");
+        }
+
+        let ny = Zone::parse("America/New_York").unwrap();
+        // Spring-forward gap: 2026-03-08 02:30 local does not exist -> steps forward to 03:00 EDT (07:00Z).
+        let gap = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap().and_hms_opt(2, 30, 0).unwrap();
+        let resolved_gap = ny.resolve_local(gap, None).expect("gap resolves to first valid instant");
+        assert_eq!(ny.local(resolved_gap).time(), chrono::NaiveTime::from_hms_opt(3, 0, 0).unwrap());
+
+        // Fall-back overlap: 2026-11-01 01:30 happens twice (05:30Z EDT and 06:30Z EST).
+        // When `after` is 05:45Z (already past first 01:30), resolve_local picks the upcoming 06:30Z pass.
+        let overlap = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap().and_hms_opt(1, 30, 0).unwrap();
+        let after = Utc.with_ymd_and_hms(2026, 11, 1, 5, 45, 0).unwrap();
+        let resolved_overlap = ny.resolve_local(overlap, Some(after)).expect("overlap resolves");
+        assert_eq!(resolved_overlap, Utc.with_ymd_and_hms(2026, 11, 1, 6, 30, 0).unwrap());
+
+        let today = NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
+        assert_eq!(Local::default().day(today + chrono::Duration::days(1), today), "Tomorrow");
     }
 }

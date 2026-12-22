@@ -113,7 +113,7 @@ impl StatusExpiry {
                 if local_now.time() >= end_time {
                     date += Duration::days(1);
                 }
-                zone.to_utc(date.and_time(end_time))
+                zone.resolve_local(date.and_time(end_time), Some(now))
             }
             StatusExpiry::ThisWeek => {
                 let local_now = zone.local(now);
@@ -122,7 +122,7 @@ impl StatusExpiry {
                 let day = i64::from(local_now.weekday().num_days_from_monday());
                 let days_ahead = if day < 4 || (day == 4 && local_now.time() < end_time) { 4 - day } else { 4 + 7 - day };
                 let date = local_now.date() + Duration::days(days_ahead);
-                zone.to_utc(date.and_time(end_time))
+                zone.resolve_local(date.and_time(end_time), Some(now))
             }
         }
     }

@@ -215,7 +215,7 @@ fn parse_status_args(args: &str, now: DateTime<Utc>, zone: crate::time::Zone) ->
         let at_time = |t: &str, day_plus: i64| -> Option<DateTime<Utc>> {
             let time = crate::time::parse_time_of_day(t)?;
             let date = zone.date(now) + Duration::days(day_plus);
-            zone.to_utc(date.and_time(time))
+            zone.resolve_local(date.and_time(time), Some(now))
         };
         let resolved = if let Some(t) = w.strip_prefix("tomorrow at ") {
             at_time(t.trim(), 1)
@@ -275,7 +275,7 @@ pub(crate) fn reminder(args: &str, now: DateTime<Utc>, zone: crate::time::Zone) 
     let at_time = |t: &str, day_plus: i64| -> Option<DateTime<Utc>> {
         let time = crate::time::parse_time_of_day(t)?;
         let date = zone.date(now) + Duration::days(day_plus);
-        zone.to_utc(date.and_time(time))
+        zone.resolve_local(date.and_time(time), Some(now))
     };
     if let Some((what, span)) = rest.rsplit_once(" in ")
         && let Some(m) = minutes(span)
