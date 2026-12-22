@@ -3296,11 +3296,37 @@ fn run_reminder(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     Ok(json!({"at": at.to_rfc3339()}))
 }
 
+/// Whether `url` is a documented Microsoft Teams meeting join URL on an official Teams host.
+pub(crate) fn is_teams_meeting_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let Some((authority, path_and_query)) = rest.split_once('/') else { return false };
+    if authority.contains(['@', ':', '\\']) {
+        return false;
+    }
+    let path = path_and_query.split(['?', '#']).next().unwrap_or(path_and_query);
+    if path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    match authority.to_ascii_lowercase().as_str() {
+        "teams.microsoft.com" | "teams.microsoft.us" | "teams.cloud.microsoft" => {
+            path.strip_prefix("l/meetup-join/").is_some_and(|tail| !tail.is_empty())
+        }
+        "teams.live.com" => {
+            path.strip_prefix("l/meetup-join/").is_some_and(|tail| !tail.is_empty())
+                || path.strip_prefix("meet/").is_some_and(|tail| !tail.is_empty())
+        }
+        _ => false,
+    }
+}
+
 /// A link that joins a meeting (the official client takes it, or a browser does).
 pub(crate) fn meeting_link(body: &str) -> Option<String> {
-    body.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == '<' || c == '>')
+    body.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '|'))
         .map(|w| w.trim_end_matches(['.', ',', ';', ':', '!', '?']))
-        .find(|w| w.starts_with("https://") && (w.contains("/l/meetup-join/") || w.starts_with("https://teams.live.com/meet/")))
+        .find(|w| is_teams_meeting_url(w))
         .map(str::to_string)
 }
 

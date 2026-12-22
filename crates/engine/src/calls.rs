@@ -559,6 +559,28 @@ mod tests {
         let (subj, url) = parse_meeting_card("Kiln review: https://teams.microsoft.com/l/meetup-join/19%3ameeting_1/0").unwrap();
         assert_eq!(subj, "Kiln review");
         assert_eq!(url, "https://teams.microsoft.com/l/meetup-join/19%3ameeting_1/0");
+
+        for valid in [
+            "https://teams.microsoft.com/l/meetup-join/19%3ameeting_1/0",
+            "https://teams.cloud.microsoft/l/meetup-join/19%3ameeting_1/0",
+            "https://teams.microsoft.us/l/meetup-join/19%3ameeting_1/0",
+            "https://teams.live.com/meet/931234567890",
+            "<https://teams.microsoft.com/l/meetup-join/19%3ameeting_1/0|Join meeting>",
+        ] {
+            assert!(crate::commands::meeting_link(valid).is_some(), "expected valid meeting link: {valid}");
+        }
+        for spoofed in [
+            "https://evil.example/l/meetup-join/19%3ameeting_1/0",
+            "https://teams.microsoft.com.evil.example/l/meetup-join/19%3ameeting_1/0",
+            "https://teams.microsoft.com@evil.example/l/meetup-join/19%3ameeting_1/0",
+            "https://evil.example/?next=/l/meetup-join/19%3ameeting_1/0",
+            "https://teams.microsoft.com/redirect?next=/l/meetup-join/19%3ameeting_1/0",
+            "https://teams.microsoft.com/l/meetup-join/",
+            "http://teams.microsoft.com/l/meetup-join/19%3ameeting_1/0",
+        ] {
+            assert!(crate::commands::meeting_link(spoofed).is_none(), "spoofed link must be rejected: {spoofed}");
+            assert!(parse_meeting_card(spoofed).is_none(), "spoofed card must be rejected: {spoofed}");
+        }
     }
 
     #[test]
