@@ -4107,7 +4107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Open the status editor to pick an emoji, message, expiry, availability, or preset.",
         Edits,
         Some(Capability::SetStatus),
-        false,
+        true,
         none,
         run_status_open,
         always
@@ -4118,7 +4118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Close the status editor without saving.",
         Edits,
         None,
-        false,
+        true,
         none,
         run_status_close,
         status_editor_open
@@ -4129,7 +4129,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Set the text in the open status editor (expands :shortcodes: and lifts a leading emoji into the emoji slot).",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"text": {"type": "string"}}), &["text"]),
         run_status_set_draft,
         status_editor_open
@@ -4140,7 +4140,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Set or clear the emoji in the open status editor.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"emoji": {"type": "string"}}), &[]),
         run_status_set_emoji,
         status_editor_open
@@ -4151,7 +4151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Open the searchable emoji picker for the status editor.",
         Edits,
         None,
-        false,
+        true,
         none,
         run_status_pick_emoji,
         status_editor_open
@@ -4162,7 +4162,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Choose when the status clears automatically.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"expiry": {"type": "string", "enum": ["never", "30m", "1h", "2h", "4h", "today", "week"]}}), &["expiry"]),
         run_status_set_expiry,
         status_editor_open
@@ -4173,7 +4173,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Choose the Teams availability to pair with the status (or keep current).",
         Edits,
         None,
-        false,
+        true,
         || props(
             json!({"availability": {"type": "string", "enum": ["keep", "available", "busy", "doNotDisturb", "beRightBack", "away", "offline", "automatic"]}}),
             &["availability"]
@@ -4187,7 +4187,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Move the selection cursor over status presets and recent statuses.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"delta": {"type": "integer"}}), &[]),
         run_status_move,
         status_editor_open
@@ -4198,7 +4198,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Load a suggested, saved or recent status preset into the editor (or apply it immediately with `apply: true`).",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"index": {"type": "integer"}, "id": {"type": "string"}, "apply": {"type": "boolean"}}), &[]),
         run_status_use_preset,
         status_editor_open
@@ -4209,7 +4209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Save the current emoji, text, expiry and availability as a personal preset roamed with your account.",
         Edits,
         None,
-        false,
+        true,
         none,
         run_status_save_preset,
         status_editor_open
@@ -4220,7 +4220,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Remove a personal saved status preset by id.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"id": {"type": "string"}}), &["id"]),
         run_status_delete_preset,
         status_editor_open
@@ -4397,7 +4397,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Load the page of messages before the earliest shown (scrolling to the top does this).",
         Edits,
         Some(Capability::Messages),
-        false,
+        true,
         optional_conversation,
         run_load_older,
         has_conversation
@@ -4613,7 +4613,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Move the composer cursor by delta/unit or to a byte offset, optionally extending the selection.",
         Edits,
         None,
-        false,
+        true,
         || props(
             json!({
                 "delta": {"type": "integer"},
@@ -4632,7 +4632,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Select the entire draft in the focused composer.",
         Edits,
         None,
-        false,
+        true,
         none,
         run_select_all,
         has_conversation
@@ -4643,7 +4643,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Select the word around a byte offset in the focused composer.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"offset": {"type": "integer", "minimum": 0}}), &[]),
         run_select_word,
         has_conversation
@@ -4717,7 +4717,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Show or hide the composer's formatting toolbar.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"open": {"type": "boolean"}}), &[]),
         run_toggle_toolbar,
         has_conversation
@@ -4728,7 +4728,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Open the emoji picker to insert an emoji into the focused composer.",
         Edits,
         None,
-        false,
+        true,
         none,
         run_open_emoji,
         has_conversation
@@ -4739,7 +4739,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Attach a file or image (base64) to the focused composer's draft, sent together with the message.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"name": {"type": "string"}, "data": {"type": "string"}}), &["name", "data"]),
         run_attach,
         has_conversation
@@ -4750,7 +4750,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Remove a staged file or image from the focused composer by id.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"id": {"type": "string"}}), &["id"]),
         run_remove_attachment,
         has_conversation
@@ -4761,7 +4761,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Remove all staged files and images from the focused composer.",
         Edits,
         None,
-        false,
+        true,
         none,
         run_clear_attachments,
         has_conversation
@@ -4822,7 +4822,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Choose an emoji to react to a message with (the one named, or the one under the cursor): recent ones first, then the rest; typing finds one by name.",
         Edits,
         Some(Capability::React),
-        false,
+        true,
         || props(json!({"conversation": {"type": "string"}, "message": {"type": "string"}}), &[]),
         run_react_pick,
         always
@@ -4833,7 +4833,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Find emoji by name in the open emoji picker.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"query": {"type": "string"}}), &["query"]),
         run_picker_query,
         picker_open
@@ -4844,7 +4844,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Move the emoji picker's cursor by `delta` (a row is `columns` in the view).",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"delta": {"type": "integer"}}), &[]),
         run_picker_move,
         picker_open
@@ -4866,7 +4866,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Close the emoji picker without reacting.",
         Edits,
         None,
-        false,
+        true,
         none,
         run_picker_close,
         picker_open
@@ -5249,14 +5249,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         run_switch_group,
         switcher_open
     ),
-    cmd!("notice.dismiss", "Dismiss", "Hide the notice line.", Edits, None, false, none, run_dismiss, always),
+    cmd!("notice.dismiss", "Dismiss", "Hide the notice line.", Edits, None, true, none, run_dismiss, always),
     cmd!(
         "notice.show",
         "Show notice",
         "Show a line to the person (a front-end reports a refused key this way).",
         Edits,
         None,
-        false,
+        true,
         text_param,
         run_notice,
         always
@@ -5350,7 +5350,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Dismiss an active floating call or meeting alert (by `alert` id, or the top alert).",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"alert": {"type": "string"}}), &[]),
         run_call_dismiss,
         always
@@ -5391,7 +5391,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Open the Settings screen (tabs: account, appearance, notifications, time, privacy).",
         Edits,
         None,
-        false,
+        true,
         || props(
             json!({
                 "tab": {"type": "string", "enum": ["account", "appearance", "notifications", "time", "privacy"]},
@@ -5403,14 +5403,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         run_settings_open,
         always
     ),
-    cmd!("settings.close", "Close settings", "Close the Settings screen.", Edits, None, false, none, run_settings_close, settings_open_check),
+    cmd!("settings.close", "Close settings", "Close the Settings screen.", Edits, None, true, none, run_settings_close, settings_open_check),
     cmd!(
         "settings.setTab",
         "Switch settings tab",
         "Switch the active tab in Settings by name (`tab`) or relative offset (`delta`).",
         Edits,
         None,
-        false,
+        true,
         || props(
             json!({
                 "tab": {"type": "string", "enum": ["account", "appearance", "notifications", "time", "privacy"]},
@@ -5427,7 +5427,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Expand or collapse the Entra app registration instructions in Settings -> Account.",
         Edits,
         None,
-        false,
+        true,
         || props(json!({"open": {"type": "boolean"}}), &[]),
         run_settings_toggle_guide,
         settings_open_check
@@ -5438,7 +5438,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "Move the selection cursor in the Settings overlay.",
         Edits,
         None,
-        false,
+        true,
         delta_param,
         run_settings_move,
         settings_open_check

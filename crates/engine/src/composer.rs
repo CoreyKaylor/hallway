@@ -193,44 +193,60 @@ fn line_bounds(s: &str, idx: usize) -> Range<usize> {
 
 fn move_vertical(s: &str, idx: usize, delta: i64) -> usize {
     let idx = clamp_boundary(s, idx);
-    let cur = line_bounds(s, idx);
+    let steps = delta.unsigned_abs();
+    if steps == 0 {
+        return idx;
+    }
+    let mut cur = line_bounds(s, idx);
     let col = s[cur.start..idx].chars().count();
-    let target_line = if delta < 0 {
-        if cur.start == 0 {
-            return 0;
+    for _ in 0..steps {
+        if delta < 0 {
+            if cur.start == 0 {
+                return 0;
+            }
+            cur = line_bounds(s, cur.start.saturating_sub(1));
+        } else {
+            if cur.end >= s.len() {
+                return s.len();
+            }
+            cur = line_bounds(s, (cur.end + 1).min(s.len()));
         }
-        line_bounds(s, cur.start.saturating_sub(1))
-    } else {
-        if cur.end >= s.len() {
-            return s.len();
-        }
-        line_bounds(s, (cur.end + 1).min(s.len()))
-    };
-    let line_str = &s[target_line.start..target_line.end];
+    }
+    let line_str = &s[cur.start..cur.end];
     let byte_off = line_str.char_indices().nth(col).map_or(line_str.len(), |(b, _)| b);
-    target_line.start + byte_off
+    cur.start + byte_off
 }
 
 /// Move the cursor by `delta` in `unit` (`"char"`, `"word"`, `"line"`, `"lineVert"`, `"all"`).
 pub(crate) fn move_cursor(draft: &str, sel: DraftSelection, delta: i64, unit: &str, extend: bool) -> DraftSelection {
     let sel = sel.clamp(draft);
-    if !extend && sel.has_selection(draft) && unit == "char" {
-        let r = sel.range(draft);
-        return DraftSelection::collapsed(if delta < 0 { r.start } else { r.end });
+    if delta == 0 {
+        return sel;
     }
+    let steps = delta.unsigned_abs();
+    let (mut cur, remaining) = if !extend && sel.has_selection(draft) && unit == "char" {
+        let r = sel.range(draft);
+        let collapsed = if delta < 0 { r.start } else { r.end };
+        (collapsed, steps - 1)
+    } else {
+        (sel.cursor, steps)
+    };
     let next = match unit {
         "word" => {
-            if delta < 0 {
-                prev_word_boundary(draft, sel.cursor)
-            } else {
-                next_word_boundary(draft, sel.cursor)
+            for _ in 0..remaining {
+                let stepped = if delta < 0 { prev_word_boundary(draft, cur) } else { next_word_boundary(draft, cur) };
+                if stepped == cur {
+                    break;
+                }
+                cur = stepped;
             }
+            cur
         }
         "line" => {
-            let b = line_bounds(draft, sel.cursor);
+            let b = line_bounds(draft, cur);
             if delta < 0 { b.start } else { b.end }
         }
-        "lineVert" => move_vertical(draft, sel.cursor, delta),
+        "lineVert" => move_vertical(draft, cur, delta),
         "all" => {
             if delta < 0 {
                 0
@@ -239,11 +255,14 @@ pub(crate) fn move_cursor(draft: &str, sel: DraftSelection, delta: i64, unit: &s
             }
         }
         _ => {
-            if delta < 0 {
-                prev_char_boundary(draft, sel.cursor)
-            } else {
-                next_char_boundary(draft, sel.cursor)
+            for _ in 0..remaining {
+                let stepped = if delta < 0 { prev_char_boundary(draft, cur) } else { next_char_boundary(draft, cur) };
+                if stepped == cur {
+                    break;
+                }
+                cur = stepped;
             }
+            cur
         }
     };
     set_cursor(draft, sel, next, extend)
@@ -705,6 +724,15 @@ mod tests {
         assert!(up.cursor <= "hello 👋 world".len());
         let sel = move_cursor(draft, DraftSelection::collapsed(0), 1, "word", true);
         assert_eq!(&draft[sel.range(draft)], "hello");
+
+        // Zero delta is a no-op; multi-step deltas move by their magnitude.
+        assert_eq!(move_cursor(draft, sel, 0, "char", false), sel);
+        let back3 = move_cursor("hello world", DraftSelection::collapsed(11), -3, "char", false);
+        assert_eq!(back3.cursor, 8);
+        let words2 = move_cursor("one two three four", DraftSelection::collapsed(0), 2, "word", false);
+        assert_eq!(words2.cursor, 7);
+        let down2 = move_cursor("aa\nbb\ncc", DraftSelection::collapsed(1), 2, "lineVert", false);
+        assert_eq!(down2.cursor, 7);
     }
 
     #[test]

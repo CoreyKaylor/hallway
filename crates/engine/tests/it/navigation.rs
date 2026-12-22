@@ -83,7 +83,20 @@ fn journal_replays_to_the_same_view() {
     a.run("nav.nextUnread", json!({}));
     a.run("nav.quickSwitch", json!({"query": "design"}));
     a.run("quickSwitch.accept", json!({}));
-    a.run("composer.setText", json!({"text": "hello"}));
+    // Reaction picker workflow (prerequisites react.pick / picker.setQuery must be journaled).
+    a.run("timeline.move", json!({"delta": -1}));
+    a.run("react.pick", json!({}));
+    a.run("picker.setQuery", json!({"query": "rocket"}));
+    a.run("picker.accept", json!({}));
+    // Status modal workflow (status.open / status.setDraft / status.usePreset must be journaled).
+    a.run("status.open", json!({}));
+    a.run("status.setDraft", json!({"text": "Deep focus"}));
+    a.run("status.usePreset", json!({"index": 0}));
+    a.run("status.close", json!({}));
+    // Composer cursor movement with multi-step delta must replay to identical text.
+    a.run("composer.setText", json!({"text": "hello world"}));
+    a.run("composer.moveCursor", json!({"delta": -5, "unit": "char"}));
+    a.run("composer.insert", json!({"text": "brave "}));
     a.run("composer.send", json!({}));
     let mut b = Harness::new("busy-org");
     for e in a.session.journal(false) {
