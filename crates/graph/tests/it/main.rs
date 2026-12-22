@@ -2397,3 +2397,37 @@ fn file_caption_mentions_missing_chat_members_and_patch_edit_preserve_media() {
     );
     assert_eq!(patch_json["attachments"][0]["name"], "spec.pdf", "attachments array preserved on PATCH: {patch_json}");
 }
+
+#[test]
+fn retry_after_supports_http_date_longer_caps_and_photo_batch_throttle() {
+    // 1. HTTP-date Retry-After (>120s, e.g. 180s from t0 = 2026-11-24T15:30:00Z -> 15:33:00 GMT).
+    let transport = tenant().once(
+        Method::Get,
+        "/chats/c-group/messages",
+        Ok(Response::new(429, r#"{"error":{"code":"TooManyRequests","message":"slow"}}"#)
+            .with_header("Retry-After", "Tue, 24 Nov 2026 15:33:00 GMT")),
+    );
+    let mut r = Run::new(transport, Some(tokens(600)));
+    assert_eq!(r.requests_to("/chats/c-group/messages").len(), 1);
+    r.clock.advance(Duration::seconds(130));
+    r.settle();
+    assert_eq!(r.requests_to("/chats/c-group/messages").len(), 1, "HTTP-date >120s must not retry at old 120s cap");
+    r.clock.advance(Duration::seconds(55));
+    r.settle();
+    assert_eq!(r.requests_to("/chats/c-group/messages").len(), 2, "retried once HTTP-date passed");
+
+    // 2. Photo $batch item 429 honors per-item Retry-After instead of hardcoded 2s.
+    let batch_429 = json!({
+        "responses": [
+            {"id": "0", "status": 429, "headers": {"Retry-After": "15"}, "body": {}}
+        ]
+    });
+    let transport = tenant().instead(Method::Post, "/$batch", 200, &batch_429.to_string()).instead(Method::Get, "/photos/48x48/$value", 200, "");
+    let mut r = Run::new(transport, Some(tokens(600)));
+    r.clock.advance(Duration::seconds(5));
+    r.settle();
+    assert_eq!(r.requests_to("/photos/48x48/$value").len(), 0, "photo batch 429 must honor Retry-After: 15 (not 2s)");
+    r.clock.advance(Duration::seconds(12));
+    r.settle();
+    assert!(!r.requests_to("/photos/48x48/$value").is_empty(), "photo retried once per-item Retry-After elapsed");
+}

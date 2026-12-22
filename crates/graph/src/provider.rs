@@ -35,8 +35,8 @@ const PRESENCE_BATCH: usize = 650;
 const MAX_ATTEMPTS: u32 = 4;
 /// Rounds of answers one poll takes in.
 const MAX_PUMP: usize = 64;
-/// Longest wait Graph may ask for before a retry, in seconds.
-const MAX_RETRY_AFTER: i64 = 120;
+/// Longest wait Graph may ask for before a retry, in seconds (5 minutes).
+const MAX_RETRY_AFTER: i64 = 300;
 /// How often watched people's availability is checked without live updates.
 const PRESENCE_EVERY_SECONDS: i64 = 60;
 /// Gentle periodic calendar refresh while the user is Active (15 minutes).
@@ -608,6 +608,14 @@ impl GraphProvider {
         self.inflight.len() + self.parked.len() + self.delayed.len()
     }
 
+    fn retry_delay(&self, header: Option<&str>, fallback_secs: i64) -> Duration {
+        let secs = parse_retry_after(header, self.clock.now(), fallback_secs);
+        // Deterministic sub-second spread (0..750ms) to avoid lock-step retries without exceeding
+        // the next whole second when callers wait for Retry-After.
+        let jitter_ms = i64::try_from(self.next_ticket.wrapping_mul(2_654_435_761) % 750).unwrap_or(0);
+        Duration::seconds(secs) + Duration::milliseconds(jitter_ms)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
@@ -717,8 +725,8 @@ impl GraphProvider {
             429 | 503 | 504 if call.attempts + 1 < MAX_ATTEMPTS && (response.status == 429 || call.job.retriable_on_ambiguous_failure()) => {
                 call.attempts += 1;
                 self.slow_down();
-                let after = response.header("Retry-After").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(1 << call.attempts);
-                self.delayed.push((self.clock.now() + Duration::seconds(after.clamp(1, MAX_RETRY_AFTER)), call));
+                let delay = self.retry_delay(response.header("Retry-After"), 1 << call.attempts);
+                self.delayed.push((self.clock.now().checked_add_signed(delay).unwrap_or(DateTime::<Utc>::MAX_UTC), call));
             }
             // Graph wouldn't give members and last messages in one list: ask for two.
             400 if matches!(call.job, Job::Chats { list: ChatList::Both }) && self.build.is_some() => {
@@ -2626,6 +2634,9 @@ impl GraphProvider {
                     _ => self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: "unexpected answer from Microsoft Graph".into() }),
                 },
                 429 | 503 | 504 => {
+                    self.slow_down();
+                    let retry_hdr = r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("retry-after")).map(|(_, v)| v.as_str());
+                    let delay = self.retry_delay(retry_hdr, 2);
                     let call = Call {
                         job: Job::Image { id: id.clone() },
                         request: Request::get(format!("{}/{id}", self.base)),
@@ -2633,7 +2644,7 @@ impl GraphProvider {
                         reauthed: false,
                         redirects: 0,
                     };
-                    self.delayed.push((self.clock.now() + Duration::seconds(2), call));
+                    self.delayed.push((self.clock.now().checked_add_signed(delay).unwrap_or(DateTime::<Utc>::MAX_UTC), call));
                 }
                 404 => self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: "no photo".into() }),
                 s => self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: format!("Microsoft Graph: HTTP {s}") }),
@@ -2929,6 +2940,16 @@ fn request_name(job: &Job) -> &'static str {
         Job::Reread { request, .. } => request,
         _ => "snapshot",
     }
+}
+
+/// Parse an HTTP `Retry-After` header (either delta-seconds or an HTTP-date in RFC 2822 / IMF
+/// format), clamped to `1..=MAX_RETRY_AFTER`.
+fn parse_retry_after(header: Option<&str>, now: DateTime<Utc>, fallback_secs: i64) -> i64 {
+    let parsed = header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok().or_else(|| DateTime::parse_from_rfc2822(s).ok().map(|dt| (dt.with_timezone(&Utc) - now).num_seconds())));
+    parsed.unwrap_or(fallback_secs).clamp(1, MAX_RETRY_AFTER)
 }
 
 /// A path segment: Graph ids carry `:` and `@`, which stay; anything that could end the
