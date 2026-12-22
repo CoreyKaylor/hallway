@@ -5,11 +5,21 @@
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+/// Treat explicit JSON `null` the same as a missing field (returning `T::default()`), because
+/// Microsoft Graph occasionally returns `null` for empty collections or omitted booleans.
+pub(crate) fn null_to_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 /// A collection page.
 /// The answers to a `$batch` call, each under the id of its request.
 #[derive(Debug, Deserialize)]
 pub struct BatchAnswer {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub responses: Vec<BatchResponse>,
 }
 
@@ -17,15 +27,16 @@ pub struct BatchAnswer {
 pub struct BatchResponse {
     pub id: String,
     pub status: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub headers: std::collections::HashMap<String, String>,
     /// JSON, or base64 for a picture.
     pub body: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub struct Page<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(default = "Vec::new", deserialize_with = "null_to_default")]
     pub value: Vec<T>,
     #[serde(rename = "@odata.nextLink", default)]
     pub next_link: Option<String>,
@@ -75,7 +86,7 @@ pub struct UserProfile {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinnedChatMessage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
     #[serde(default)]
     pub message: Option<ChatMessage>,
@@ -120,7 +131,7 @@ pub struct Chat {
     /// `oneOnOne`, `group` or `meeting`.
     #[serde(default)]
     pub chat_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub members: Vec<Member>,
     #[serde(default)]
     pub last_message_preview: Option<Preview>,
@@ -158,7 +169,7 @@ pub struct Preview {
     /// otherwise.
     #[serde(default)]
     pub message_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_deleted: bool,
     #[serde(default)]
     pub body: Option<Body>,
@@ -169,7 +180,7 @@ pub struct Preview {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Viewpoint {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_hidden: bool,
     #[serde(default)]
     pub last_message_read_date_time: Option<DateTime<Utc>>,
@@ -207,14 +218,14 @@ pub struct ChatMessage {
     pub from: Option<From>,
     #[serde(default)]
     pub body: Option<Body>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub mentions: Vec<Mention>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub reactions: Vec<Reaction>,
     /// With `$expand=replies` on a channel's messages.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub replies: Vec<ChatMessage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub attachments: Vec<ChatAttachment>,
     /// Populated on `systemEventMessage` items (call started/ended/recording/transcript, etc.).
     #[serde(default)]
@@ -234,7 +245,7 @@ pub struct EventDetail {
     pub call_duration: Option<String>,
     #[serde(default)]
     pub initiator: Option<From>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub call_participants: Vec<CallParticipantInfo>,
     #[serde(default)]
     pub call_recording_display_name: Option<String>,
@@ -289,7 +300,7 @@ pub struct OnlineMeeting {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
     #[serde(default)]
     pub subject: Option<String>,
@@ -297,9 +308,9 @@ pub struct CalendarEvent {
     pub start: Option<DateTimeZone>,
     #[serde(default)]
     pub end: Option<DateTimeZone>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_online_meeting: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub is_cancelled: bool,
     #[serde(default)]
     pub online_meeting_provider: Option<String>,
@@ -307,7 +318,7 @@ pub struct CalendarEvent {
     pub online_meeting: Option<EventOnlineMeeting>,
     #[serde(default)]
     pub organizer: Option<EventRecipient>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub attendees: Vec<EventAttendee>,
 }
 
@@ -355,7 +366,7 @@ pub struct TodoList {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriveItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
@@ -371,7 +382,7 @@ pub struct DriveItem {
     pub folder: Option<DriveFolder>,
     #[serde(default)]
     pub last_modified_by: Option<IdentitySet>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub thumbnails: Vec<ThumbnailSet>,
     #[serde(default)]
     pub parent_reference: Option<ItemReference>,
@@ -486,7 +497,7 @@ pub struct ConversationIdentity {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reaction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub reaction_type: String,
     #[serde(default)]
     pub display_name: Option<String>,
@@ -540,8 +551,8 @@ pub struct ErrorAnswer {
 
 #[derive(Debug, Deserialize)]
 pub struct ErrorBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     pub message: String,
 }

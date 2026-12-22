@@ -33,20 +33,20 @@ pub fn kql(q: &SearchQuery) -> String {
 
 #[derive(Deserialize)]
 pub struct Answer {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::wire::null_to_default")]
     value: Vec<Container>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Container {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::wire::null_to_default")]
     hits_containers: Vec<Hits>,
 }
 
 #[derive(Deserialize)]
 struct Hits {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::wire::null_to_default")]
     hits: Vec<Hit>,
 }
 

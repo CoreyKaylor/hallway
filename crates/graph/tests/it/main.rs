@@ -2218,3 +2218,90 @@ fn two_lists_check_chats_fetches_members_for_newly_discovered_meeting_chat() {
     let notes = r.session.take_notifications();
     assert!(notes.iter().any(|n| n.conversation.as_str() == meet_id), "meeting comment triggered notification: {notes:?}");
 }
+
+#[test]
+fn explicit_null_fields_me_email_and_settings_etag_conflict_work_cleanly() {
+    let msgs_with_nulls = json!({
+        "value": [{
+            "id": "g-null-1",
+            "messageType": "message",
+            "createdDateTime": "2026-11-24T15:00:00Z",
+            "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+            "body": {"contentType": "text", "content": "Null arrays survive"},
+            "mentions": null,
+            "reactions": null,
+            "replies": null,
+            "attachments": null
+        }]
+    });
+    let settings_path = "/me/drive/special/approot:/settings.json:/content";
+    let transport = tenant()
+        .instead(
+            Method::Get,
+            "/me?$select=id,displayName,mail,userPrincipalName",
+            200,
+            &json!({"id": ME, "displayName": "Rosa Quill", "mail": "rosa@contoso.com", "userPrincipalName": "rosa@contoso.com"}).to_string(),
+        )
+        .instead(Method::Get, "/chats/c-group/messages", 200, &msgs_with_nulls.to_string())
+        // First LoadSettings returns ETag v1; SaveSettings gets 412 and reloads remote v2.
+        .once(
+            Method::Get,
+            settings_path,
+            Ok(Response::new(200, json!({"version": 1, "sidebar": ["t-1/ch-gen"], "starred": ["c-dm"]}).to_string())
+                .with_header("ETag", "\"etag-v2\"")),
+        )
+        .once(
+            Method::Get,
+            settings_path,
+            Ok(Response::new(200, json!({"version": 1, "sidebar": ["t-1/ch-gen"]}).to_string()).with_header("ETag", "\"etag-v1\"")),
+        )
+        .once(Method::Put, settings_path, Ok(Response::new(412, r#"{"error":{"code":"preconditionFailed","message":"stale"}}"#)));
+
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    assert!(bodies(&r.view()).iter().any(|b| b == "Null arrays survive"), "explicit null arrays must not blank page");
+
+    // Verify /me requested mail,userPrincipalName.
+    assert!(r.requests_to("/me?$select").iter().any(|q| q.url.contains("mail,userPrincipalName")), "/me should select mail and userPrincipalName");
+
+    // Trigger SaveSettings (star c-group) -> sends If-Match: "etag-v1", receives 412, reloads settings.
+    r.run("sidebar.star", json!({"conversation": "c-group"}));
+    let put = r.requests_to(settings_path).into_iter().find(|q| q.method == Method::Put).expect("PUT settings");
+    assert!(
+        put.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("If-Match") && v == "\"etag-v1\""),
+        "PUT settings should send If-Match from LoadSettings ETag: {:?}",
+        put.headers
+    );
+    let gets = r.requests_to(settings_path).into_iter().filter(|q| q.method == Method::Get).count();
+    assert_eq!(gets, 2, "412 Precondition Failed should trigger a settings reload");
+}
+
+#[test]
+fn mark_unread_while_mark_read_is_in_flight_serializes_and_keeps_chat_unread() {
+    use hallway_provider::{Provider, ProviderRequest};
+
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "markChatUnreadForUser", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    // Advance past READ_EVERY_SECONDS so a fresh MarkRead goes straight onto the wire.
+    r.clock.advance(Duration::seconds(15));
+    // Issue MarkRead directly (leaves it in-flight before poll), then MarkUnread before MarkRead completes.
+    let conv = hallway_model::ConversationId::new("c-group");
+    let msg = hallway_model::MessageId::new("g3");
+    let from = chrono::DateTime::parse_from_rfc3339("2026-11-24T15:00:00Z").unwrap().with_timezone(&chrono::Utc);
+    let _ = r.provider.handle(&ProviderRequest::MarkRead { conversation: conv.clone(), message: msg });
+    let _ = r.provider.handle(&ProviderRequest::MarkUnread { conversation: conv, from });
+    // Before MarkRead settles, MarkUnread must NOT have been sent yet.
+    assert!(r.requests_to("markChatUnreadForUser").is_empty(), "markUnread must wait for in-flight markRead so Graph applies them in order");
+    // Drain events: MarkRead settles without emitting a stale ReadMarked, then MarkUnread goes out.
+    let mut emitted_read_marked = false;
+    for _ in 0..8 {
+        for ev in r.provider.poll() {
+            if matches!(ev, hallway_provider::ProviderEvent::ReadMarked { .. }) {
+                emitted_read_marked = true;
+            }
+        }
+    }
+    assert!(!emitted_read_marked, "superseded MarkRead must not emit stale ReadMarked");
+    assert_eq!(r.requests_to("markChatUnreadForUser").len(), 1, "deferred MarkUnread dispatches after MarkRead completes");
+}

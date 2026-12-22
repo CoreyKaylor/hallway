@@ -16,15 +16,28 @@ use crate::body;
 /// send one per message.
 const READ_EVERY_SECONDS: i64 = 10;
 
-/// Reads to report, batched.
+/// Reads to report, batched and causally serialized with unread requests per chat.
 #[derive(Default)]
 pub(super) struct Reads {
     /// The newest message read in each chat and not reported yet.
     waiting: HashMap<ConversationId, MessageId>,
+    /// A `markUnread` deferred until an in-flight `markRead` for the same chat completes.
+    pending_unread: HashMap<ConversationId, DateTime<Utc>>,
+    /// Per-chat sequence number bumped on every `read` or `unread`, so stale `MarkRead`
+    /// responses never clobber a newer `MarkUnread` state.
+    seq: HashMap<ConversationId, u64>,
     /// When each chat's read was last reported.
     sent: HashMap<ConversationId, DateTime<Utc>>,
     /// Reporting failed and hasn't worked since (said once).
     pub(super) failing: bool,
+}
+
+impl Reads {
+    fn next_seq(&mut self, conversation: &ConversationId) -> u64 {
+        let entry = self.seq.entry(conversation.clone()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
 }
 
 impl GraphProvider {
@@ -292,24 +305,64 @@ impl GraphProvider {
     /// `markRead`: tell Microsoft the chat is read, at most once per chat every few seconds; a
     /// read that has to wait goes with the next one.
     pub(super) fn read(&mut self, conversation: &ConversationId, message: &MessageId) {
+        self.reads.pending_unread.remove(conversation);
+        let seq = self.reads.next_seq(conversation);
         let now = self.clock.now();
         let recent = self.reads.sent.get(conversation).is_some_and(|t| now - *t < Duration::seconds(READ_EVERY_SECONDS));
-        if recent || self.reading(conversation) {
+        if recent || self.reading(conversation) || self.unreading(conversation) {
             self.reads.waiting.insert(conversation.clone(), message.clone());
         } else {
             self.reads.sent.insert(conversation.clone(), now);
-            self.mark_read(conversation, message);
+            self.mark_read(conversation, message, seq);
         }
     }
 
-    /// `markUnread`: a read still waiting to go would undo it, so it doesn't go.
+    /// `markUnread`: a read still waiting to go would undo it, so it doesn't go. If a `markRead`
+    /// is already in flight for this chat, defer `markUnread` until it finishes so Graph applies
+    /// them in causal order.
     pub(super) fn unread(&mut self, conversation: &ConversationId, from: chrono::DateTime<chrono::Utc>) {
         self.reads.waiting.remove(conversation);
-        self.mark_unread(conversation, from);
+        self.reads.next_seq(conversation);
+        if self.reading(conversation) {
+            self.reads.pending_unread.insert(conversation.clone(), from);
+        } else {
+            self.mark_unread(conversation, from);
+        }
+    }
+
+    /// Called when an in-flight `MarkRead` succeeds. Emits `ReadMarked` only when no newer read or
+    /// unread superseded it, then dispatches any deferred `markUnread` for the same chat.
+    pub(super) fn on_read_marked(&mut self, conversation: ConversationId, message: MessageId, seq: u64) {
+        self.reads.failing = false;
+        if self.reads.seq.get(&conversation).copied() == Some(seq) {
+            self.out.push(ProviderEvent::ReadMarked { conversation: conversation.clone(), message });
+        }
+        self.after_read_settled(&conversation);
+    }
+
+    /// Called after a `MarkRead` finishes (success or failure): dispatch any deferred `markUnread`
+    /// waiting behind it.
+    pub(super) fn after_read_settled(&mut self, conversation: &ConversationId) {
+        if let Some(from) = self.reads.pending_unread.remove(conversation) {
+            self.mark_unread(conversation, from);
+        }
+    }
+
+    /// Called after a `MarkUnread` finishes: flush any newer read that waited behind it.
+    pub(super) fn after_unread_settled(&mut self, conversation: &ConversationId) {
+        if let Some(message) = self.reads.waiting.remove(conversation) {
+            let seq = self.reads.seq.get(conversation).copied().unwrap_or(0);
+            self.reads.sent.insert(conversation.clone(), self.clock.now());
+            self.mark_read(conversation, &message, seq);
+        }
     }
 
     fn reading(&self, conversation: &ConversationId) -> bool {
         self.pending(|j| matches!(j, Job::MarkRead { conversation: c, .. } if c == conversation))
+    }
+
+    fn unreading(&self, conversation: &ConversationId) -> bool {
+        self.pending(|j| matches!(j, Job::MarkUnread { conversation: c } if c == conversation))
     }
 
     /// Report reads that waited: those whose turn has come, or (`now`, when the person leaves the
@@ -321,13 +374,14 @@ impl GraphProvider {
             .waiting
             .iter()
             .filter(|(c, _)| now || self.reads.sent.get(*c).is_none_or(|t| at - *t >= Duration::seconds(READ_EVERY_SECONDS)))
-            .filter(|(c, _)| !self.reading(c))
+            .filter(|(c, _)| !self.reading(c) && !self.unreading(c))
             .map(|(c, m)| (c.clone(), m.clone()))
             .collect();
         for (c, m) in due {
             self.reads.waiting.remove(&c);
+            let seq = self.reads.seq.get(&c).copied().unwrap_or(0);
             self.reads.sent.insert(c.clone(), at);
-            self.mark_read(&c, &m);
+            self.mark_read(&c, &m, seq);
         }
     }
 }

@@ -181,8 +181,11 @@ enum Job {
     MarkRead {
         conversation: ConversationId,
         message: MessageId,
+        seq: u64,
     },
-    MarkUnread,
+    MarkUnread {
+        conversation: ConversationId,
+    },
     Image {
         id: ImageId,
     },
@@ -485,6 +488,9 @@ pub struct GraphProvider {
     user_lookups: HashSet<PersonId>,
     /// In-flight channel details fetches (`loadChannelDetails`), waiting on info, members and files.
     channel_details: HashMap<ConversationId, ChannelDetailsFetch>,
+    /// Last known OneDrive `ETag` for `settings.json`, sent as `If-Match` on `SaveSettings` to
+    /// avoid blindly clobbering concurrent edits from another device.
+    settings_etag: Option<String>,
 }
 
 struct ChannelDetailsFetch {
@@ -583,6 +589,7 @@ impl GraphProvider {
             pending_users: Vec::new(),
             user_lookups: HashSet::new(),
             channel_details: HashMap::new(),
+            settings_etag: None,
         }
     }
 
@@ -749,7 +756,16 @@ impl GraphProvider {
                 }
             }
             // No settings kept yet: start from this device's.
-            404 if matches!(call.job, Job::LoadSettings) => self.out.push(ProviderEvent::Settings { settings: None }),
+            404 if matches!(call.job, Job::LoadSettings) => {
+                self.settings_etag = None;
+                self.out.push(ProviderEvent::Settings { settings: None });
+            }
+            // Another device updated settings.json since our last load: refresh instead of clobbering.
+            412 if matches!(call.job, Job::SaveSettings) => {
+                self.settings_etag = None;
+                let request = Request::get(self.url(SETTINGS_PATH));
+                self.start(Job::LoadSettings, request);
+            }
             s if (200..300).contains(&s) => self.complete(call.job, &response),
             _ => {
                 let error = graph_error(&response);
@@ -890,10 +906,15 @@ impl GraphProvider {
             }
             Job::Reread { request, .. } => self.reread_failed(request),
             // Said once; the next read tries again.
-            Job::MarkRead { .. } => {
+            Job::MarkRead { conversation, .. } => {
                 if !std::mem::replace(&mut self.reads.failing, true) {
                     self.out.push(ProviderEvent::Failed { request: "markRead".into(), client_ref: None, error });
                 }
+                self.after_read_settled(&conversation);
+            }
+            Job::MarkUnread { conversation } => {
+                self.out.push(ProviderEvent::Failed { request: "markUnread".into(), client_ref: None, error });
+                self.after_unread_settled(&conversation);
             }
             Job::Messages { conversation, .. } => self.out.push(ProviderEvent::MessagesFailed { conversation, error }),
             job => {
@@ -943,12 +964,14 @@ impl GraphProvider {
                 self.on_reacted(&conversation, &message, &emoji, on);
                 Ok(())
             }
-            Job::MarkRead { conversation, message } => {
-                self.reads.failing = false;
-                self.out.push(ProviderEvent::ReadMarked { conversation, message });
+            Job::MarkRead { conversation, message, seq } => {
+                self.on_read_marked(conversation, message, seq);
                 Ok(())
             }
-            Job::MarkUnread => Ok(()),
+            Job::MarkUnread { conversation } => {
+                self.after_unread_settled(&conversation);
+                Ok(())
+            }
             Job::Edit { conversation, message, root, text, channel_mentions } => {
                 self.changed(&conversation, &message, root.as_ref(), Some((&text, &channel_mentions)));
                 Ok(())
@@ -1057,9 +1080,17 @@ impl GraphProvider {
                 Ok(())
             }),
             Job::LoadSettings => serde_json::from_str::<serde_json::Value>(text).map_err(|e| e.to_string()).map(|v| {
+                if let Some(etag) = response.header("ETag") {
+                    self.settings_etag = Some(etag.to_string());
+                }
                 self.out.push(ProviderEvent::Settings { settings: Some(v) });
             }),
-            Job::SaveSettings => Ok(()),
+            Job::SaveSettings => {
+                if let Some(etag) = response.header("ETag").map(str::to_string).or_else(|| parse::<wire::DriveItem>(text).ok().and_then(|d| d.e_tag)) {
+                    self.settings_etag = Some(etag);
+                }
+                Ok(())
+            }
             Job::Meeting { conversation, subject, reply_to, auto_join } => parse::<wire::OnlineMeeting>(text).and_then(|m| {
                 let url = m.join_web_url.filter(|u| u.starts_with("https://")).ok_or("the meeting came back without a join link")?;
                 self.out.push(ProviderEvent::MeetingCreated { conversation, subject, url, reply_to, auto_join });
@@ -2052,7 +2083,7 @@ impl GraphProvider {
         self.start(Job::React { conversation: conversation.clone(), message: message.clone(), emoji: emoji.into(), on }, request);
     }
 
-    fn mark_read(&mut self, conversation: &ConversationId, message: &MessageId) {
+    fn mark_read(&mut self, conversation: &ConversationId, message: &MessageId, seq: u64) {
         let Some(target) = self.target(conversation, "markRead", None) else { return };
         // Graph documents read state for chats only: a channel's stays on this device.
         let Target::Chat(id) = target else { return };
@@ -2066,7 +2097,7 @@ impl GraphProvider {
         };
         let body = json!({ "user": { "id": me.as_str(), "tenantId": tenant } });
         let request = Request::post_json(self.url(&format!("/chats/{}/markChatReadForUser", seg(&id))), &body);
-        self.start(Job::MarkRead { conversation: conversation.clone(), message: message.clone() }, request);
+        self.start(Job::MarkRead { conversation: conversation.clone(), message: message.clone(), seq }, request);
     }
 
     /// `markUnread`: the chat is unread from the message sent at `from` on (Graph:
@@ -2085,7 +2116,7 @@ impl GraphProvider {
         let read_until = from.checked_sub_signed(Duration::milliseconds(1)).unwrap_or(from).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let body = json!({ "user": { "id": me.as_str(), "tenantId": tenant }, "lastMessageReadDateTime": read_until });
         let request = Request::post_json(self.url(&format!("/chats/{}/markChatUnreadForUser", seg(&id))), &body);
-        self.start(Job::MarkUnread, request);
+        self.start(Job::MarkUnread { conversation: conversation.clone() }, request);
     }
 }
 
@@ -2656,7 +2687,7 @@ impl Provider for GraphProvider {
                     // A listing under way belongs to the last snapshot: drop it.
                     self.listing = Listing { round: self.listing.round + 1, ..Listing::default() };
                     let parts = [
-                        (Job::Me, "/me?$select=id,displayName"),
+                        (Job::Me, "/me?$select=id,displayName,mail,userPrincipalName"),
                         (Job::Org, "/organization?$select=id"),
                         (Job::Teams, "/me/joinedTeams?$select=id,displayName,internalId"),
                         (Job::AssociatedTeams, "/me/teamwork/associatedTeams?$select=id,displayName"),
@@ -2753,7 +2784,10 @@ impl Provider for GraphProvider {
                 self.start(Job::LoadSettings, request);
             }
             ProviderRequest::SaveSettings { settings } => {
-                let request = Request::put_bytes(self.url(SETTINGS_PATH), settings.to_string().into_bytes(), "application/json");
+                let mut request = Request::put_bytes(self.url(SETTINGS_PATH), settings.to_string().into_bytes(), "application/json");
+                if let Some(etag) = &self.settings_etag {
+                    request = request.header("If-Match", etag);
+                }
                 self.start(Job::SaveSettings, request);
             }
             ProviderRequest::CreateReminder { text, at } => {
@@ -2830,7 +2864,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::Send { .. } => "send",
         Job::React { .. } => "react",
         Job::MarkRead { .. } => "markRead",
-        Job::MarkUnread => "markUnread",
+        Job::MarkUnread { .. } => "markUnread",
         Job::Image { .. } | Job::Photos { .. } => "loadImage",
         Job::ResolveUsers { .. } => "resolveUsers",
         Job::LinkPreview { .. } | Job::MarkdownContent { .. } | Job::MessagePreview { .. } => "loadPreview",
