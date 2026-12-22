@@ -228,6 +228,19 @@ fn chunk_account(account: &str, index: usize) -> String {
     format!("{account}:chunk:{index}")
 }
 
+fn chunk_account_gen(account: &str, gen_id: Option<u64>, index: usize) -> String {
+    match gen_id {
+        Some(g) => format!("{account}:g{g}:chunk:{index}"),
+        None => chunk_account(account, index),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkManifest {
+    count: usize,
+    gen_id: Option<u64>,
+}
+
 fn split_utf16_chunks(text: &str, max_utf16_bytes: usize) -> Vec<&str> {
     if text.is_empty() {
         return Vec::new();
@@ -250,7 +263,7 @@ fn split_utf16_chunks(text: &str, max_utf16_bytes: usize) -> Vec<&str> {
     chunks
 }
 
-fn parse_manifest(text: &str) -> Result<Option<usize>, String> {
+fn parse_manifest(text: &str) -> Result<Option<ChunkManifest>, String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return Ok(None);
     };
@@ -269,7 +282,11 @@ fn parse_manifest(text: &str) -> Result<Option<usize>, String> {
     if count == 0 || count > MAX_KEYCHAIN_CHUNKS {
         return Err(format!("saved sign-in is unreadable: invalid keychain chunk count ({count})"));
     }
-    Ok(Some(count))
+    let gen_id = match obj.get("gen") {
+        None => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| "saved sign-in is unreadable: invalid keychain chunk generation".to_string())?),
+    };
+    Ok(Some(ChunkManifest { count, gen_id }))
 }
 
 /// Tokens in the operating system's keychain (macOS Keychain, Windows Credential Manager, the
@@ -322,13 +339,13 @@ impl Keychain {
         self.forget_with(&OsKeyring)
     }
 
-    fn existing_chunk_count(&self, store: &dyn SecretStore) -> usize {
-        store.get(&self.account).ok().flatten().and_then(|text| parse_manifest(&text).ok().flatten()).unwrap_or(0)
+    fn existing_manifest(&self, store: &dyn SecretStore) -> Option<ChunkManifest> {
+        store.get(&self.account).ok().flatten().and_then(|text| parse_manifest(&text).ok().flatten())
     }
 
-    fn delete_chunk_range(&self, store: &dyn SecretStore, start: usize, end: usize) {
+    fn delete_chunk_range(&self, store: &dyn SecretStore, gen_id: Option<u64>, start: usize, end: usize) {
         for idx in start..end {
-            let _ = store.delete(&chunk_account(&self.account, idx));
+            let _ = store.delete(&chunk_account_gen(&self.account, gen_id, idx));
         }
     }
 
@@ -338,12 +355,13 @@ impl Keychain {
         };
         let payload = match parse_manifest(&primary)? {
             None => primary,
-            Some(count) => {
+            Some(manifest) => {
                 let mut combined = String::new();
-                for idx in 0..count {
-                    let key = chunk_account(&self.account, idx);
-                    let chunk =
-                        store.get(&key)?.ok_or_else(|| format!("saved sign-in is incomplete: missing keychain chunk {} of {count}", idx + 1))?;
+                for idx in 0..manifest.count {
+                    let key = chunk_account_gen(&self.account, manifest.gen_id, idx);
+                    let chunk = store
+                        .get(&key)?
+                        .ok_or_else(|| format!("saved sign-in is incomplete: missing keychain chunk {} of {}", idx + 1, manifest.count))?;
                     combined.push_str(&chunk);
                 }
                 combined
@@ -354,43 +372,66 @@ impl Keychain {
 
     fn save_with(&self, store: &dyn SecretStore, tokens: &Tokens) -> Result<(), String> {
         let text = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
-        let old_chunks = self.existing_chunk_count(store);
+        let old = self.existing_manifest(store);
         if utf16_bytes(&text) <= MAX_KEYCHAIN_ENTRY_UTF16_BYTES {
             store.set(&self.account, &text)?;
-            self.delete_chunk_range(store, 0, old_chunks);
+            if let Some(m) = old {
+                self.delete_chunk_range(store, m.gen_id, 0, m.count);
+            }
             return Ok(());
         }
         let chunks = split_utf16_chunks(&text, MAX_KEYCHAIN_ENTRY_UTF16_BYTES);
         if chunks.len() > MAX_KEYCHAIN_CHUNKS {
             return Err("token payload is too large to store in OS keychain".into());
         }
+        // Write the full new payload under a fresh generation before swapping the manifest so a
+        // mid-write failure never corrupts the previously saved tokens.
+        let next_gen = old.and_then(|m| m.gen_id).unwrap_or(0).wrapping_add(1);
         for (idx, chunk) in chunks.iter().enumerate() {
-            if let Err(err) = store.set(&chunk_account(&self.account, idx), chunk) {
-                self.delete_chunk_range(store, old_chunks, idx);
+            if let Err(err) = store.set(&chunk_account_gen(&self.account, Some(next_gen), idx), chunk) {
+                self.delete_chunk_range(store, Some(next_gen), 0, idx);
                 return Err(err);
             }
         }
-        let manifest = serde_json::json!({ CHUNK_MANIFEST_FIELD: chunks.len() }).to_string();
+        let manifest = serde_json::json!({ CHUNK_MANIFEST_FIELD: chunks.len(), "gen": next_gen }).to_string();
         if let Err(err) = store.set(&self.account, &manifest) {
-            self.delete_chunk_range(store, old_chunks, chunks.len());
+            self.delete_chunk_range(store, Some(next_gen), 0, chunks.len());
             return Err(err);
         }
-        self.delete_chunk_range(store, chunks.len(), old_chunks);
+        if let Some(m) = old {
+            self.delete_chunk_range(store, m.gen_id, 0, m.count);
+        }
         Ok(())
     }
 
     fn forget_with(&self, store: &dyn SecretStore) -> Result<(), String> {
-        let old_chunks = self.existing_chunk_count(store);
-        store.delete(&self.account)?;
-        for idx in 0..old_chunks {
-            store.delete(&chunk_account(&self.account, idx))?;
-        }
-        for idx in old_chunks..MAX_KEYCHAIN_CHUNKS {
-            if !store.delete(&chunk_account(&self.account, idx))? {
-                break;
+        let old = self.existing_manifest(store);
+        let mut first_err: Option<String> = None;
+        let mut note = |res: Result<bool, String>| {
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        };
+        if let Some(m) = old {
+            for idx in 0..m.count {
+                note(store.delete(&chunk_account_gen(&self.account, m.gen_id, idx)));
             }
         }
-        Ok(())
+        // Also sweep any legacy unversioned chunks left over from older versions.
+        let legacy_start = old.filter(|m| m.gen_id.is_none()).map_or(0, |m| m.count);
+        for idx in legacy_start..MAX_KEYCHAIN_CHUNKS {
+            match store.delete(&chunk_account(&self.account, idx)) {
+                Ok(false) => break,
+                res => note(res),
+            }
+        }
+        note(store.delete(&self.account));
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -469,7 +510,7 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use hallway_auth::Tokens;
 
-    use super::{Keychain, MAX_KEYCHAIN_CHUNKS, SecretStore, chunk_account, utf16_bytes};
+    use super::{Keychain, MAX_KEYCHAIN_CHUNKS, SecretStore, chunk_account_gen, utf16_bytes};
 
     /// Windows `CRED_MAX_CREDENTIAL_BLOB_SIZE` in bytes.
     const WINDOWS_CRED_MAX_BYTES: usize = 2560;
@@ -478,11 +519,12 @@ mod tests {
         entries: RefCell<BTreeMap<String, String>>,
         max_utf16_bytes: usize,
         fail_on_set: Option<String>,
+        fail_on_delete: Option<String>,
     }
 
     impl MemoryStore {
         fn windows_limited() -> Self {
-            Self { entries: RefCell::new(BTreeMap::new()), max_utf16_bytes: WINDOWS_CRED_MAX_BYTES, fail_on_set: None }
+            Self { entries: RefCell::new(BTreeMap::new()), max_utf16_bytes: WINDOWS_CRED_MAX_BYTES, fail_on_set: None, fail_on_delete: None }
         }
 
         fn len(&self) -> usize {
@@ -515,6 +557,9 @@ mod tests {
         }
 
         fn delete(&self, account: &str) -> Result<bool, String> {
+            if self.fail_on_delete.as_deref() == Some(account) {
+                return Err("injected keychain delete failure".into());
+            }
             Ok(self.entries.borrow_mut().remove(account).is_some())
         }
     }
@@ -602,15 +647,40 @@ mod tests {
         let failing_store = MemoryStore {
             entries: RefCell::new(BTreeMap::new()),
             max_utf16_bytes: WINDOWS_CRED_MAX_BYTES,
-            fail_on_set: Some(chunk_account(&keychain.account, 1)),
+            fail_on_set: Some(chunk_account_gen(&keychain.account, Some(1), 1)),
+            fail_on_delete: None,
         };
         assert!(keychain.save_with(&failing_store, &large).is_err());
         assert!(failing_store.is_empty());
 
-        // Missing chunk surfaces an error instead of pretending the user is signed out.
+        // Overwrite failing mid-way (chunk 1 of gen 2) must leave gen 1 completely intact.
         keychain.save_with(&store, &large)?;
-        store.delete(&chunk_account(&keychain.account, 1))?;
+        let renewed = sample_tokens(2400, Some(1300), "User.Read Chat.ReadWrite");
+        let mid_fail = MemoryStore {
+            entries: RefCell::new(store.entries.borrow().clone()),
+            max_utf16_bytes: WINDOWS_CRED_MAX_BYTES,
+            fail_on_set: Some(chunk_account_gen(&keychain.account, Some(2), 1)),
+            fail_on_delete: None,
+        };
+        assert!(keychain.save_with(&mid_fail, &renewed).is_err());
+        assert_eq!(keychain.load_with(&mid_fail)?, Some(large.clone()), "existing tokens stay intact after partial overwrite");
+        assert_eq!(mid_fail.len(), store.len(), "failed generation chunks were rolled back");
+
+        // Missing chunk surfaces an error instead of pretending the user is signed out.
+        store.delete(&chunk_account_gen(&keychain.account, Some(1), 1))?;
         assert!(keychain.load_with(&store).is_err());
+
+        // forget_with continues deleting remaining chunks + primary even when one chunk delete fails.
+        let forget_store = MemoryStore::windows_limited();
+        keychain.save_with(&forget_store, &large)?;
+        let forget_fail = MemoryStore {
+            entries: RefCell::new(forget_store.entries.borrow().clone()),
+            max_utf16_bytes: WINDOWS_CRED_MAX_BYTES,
+            fail_on_set: None,
+            fail_on_delete: Some(chunk_account_gen(&keychain.account, Some(1), 0)),
+        };
+        assert!(keychain.forget_with(&forget_fail).is_err());
+        assert_eq!(forget_fail.len(), 1, "every entry except the one failing chunk was deleted");
 
         // Invalid chunk count in manifest is rejected.
         store.set(&keychain.account, &serde_json::json!({ "hallway_keychain_chunks": MAX_KEYCHAIN_CHUNKS + 1 }).to_string())?;
