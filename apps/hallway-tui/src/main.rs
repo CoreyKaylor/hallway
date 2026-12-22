@@ -170,6 +170,9 @@ fn run(args: Args) -> Result<(), String> {
     };
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if hallway_engine::in_caught_execute() {
+            return;
+        }
         leave_terminal();
         previous(info);
     }));

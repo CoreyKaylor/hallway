@@ -33,8 +33,34 @@ pub mod time;
 mod ui;
 mod view;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+
+thread_local! {
+    static IN_CAUGHT_EXECUTE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// True on the current thread while [`Session::execute`] is inside its `catch_unwind` boundary.
+/// Front-end panic hooks can check this so a caught command panic does not tear down the terminal.
+pub fn in_caught_execute() -> bool {
+    IN_CAUGHT_EXECUTE.with(Cell::get) > 0
+}
+
+struct ExecuteGuard;
+
+impl ExecuteGuard {
+    fn enter() -> Self {
+        IN_CAUGHT_EXECUTE.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for ExecuteGuard {
+    fn drop(&mut self) {
+        IN_CAUGHT_EXECUTE.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 use hallway_model::Clock;
 use hallway_provider::{Provider, ProviderEvent, ProviderRequest};
@@ -154,7 +180,10 @@ impl Session {
         }
         self.state.now = self.clock.now();
         let before = self.state.clone();
-        let outcome = catch_unwind(AssertUnwindSafe(|| (spec.run)(self, &params)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ExecuteGuard::enter();
+            (spec.run)(self, &params)
+        }));
         // Anything the person does counts as being here; the window reporting itself does not.
         let input = spec.id != "app.window";
         let result = self.finish(spec, params, before, outcome);

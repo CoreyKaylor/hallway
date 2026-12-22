@@ -2053,7 +2053,7 @@ impl GraphProvider {
             });
             return;
         };
-        let read_until = (from - Duration::milliseconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let read_until = from.checked_sub_signed(Duration::milliseconds(1)).unwrap_or(from).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let body = json!({ "user": { "id": me.as_str(), "tenantId": tenant }, "lastMessageReadDateTime": read_until });
         let request = Request::post_json(self.url(&format!("/chats/{}/markChatUnreadForUser", seg(&id))), &body);
         self.start(Job::MarkUnread, request);
@@ -2703,7 +2703,7 @@ impl Provider for GraphProvider {
                 let fmt = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
                 let body = json!({
                     "startDateTime": fmt(start),
-                    "endDateTime": fmt(start + Duration::hours(1)),
+                    "endDateTime": fmt(start.checked_add_signed(Duration::hours(1)).unwrap_or(start)),
                     "subject": subject,
                     "lobbyBypassSettings": {"scope": "organization"}
                 });

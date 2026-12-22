@@ -46,8 +46,8 @@ pub(crate) fn request_listing(state: &mut State) {
         }
     }
     // Back to just before the saved copy (what came since), at most `LIST_CHAT_DAYS`.
-    let floor = state.now - chrono::Duration::days(LIST_CHAT_DAYS);
-    let since = state.ui.copied_at.map_or(floor, |t| (t - chrono::Duration::hours(1)).max(floor));
+    let floor = state.now.checked_sub_signed(chrono::Duration::days(LIST_CHAT_DAYS)).unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
+    let since = state.ui.copied_at.map_or(floor, |t| t.checked_sub_signed(chrono::Duration::hours(1)).unwrap_or(floor).max(floor));
     state.data.listing.since = Some(since);
     state.queue.push_back(ProviderRequest::ListConversations { first, since: Some(since) });
 }
@@ -824,9 +824,8 @@ impl Data {
         self.conversations
             .iter()
             .find(|c| {
-                c.is_channel()
-                    && c.id.as_str().len() > suffix.len()
-                    && c.id.as_str()[c.id.as_str().len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+                let bytes = c.id.as_str().as_bytes();
+                c.is_channel() && bytes.len() > suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
             })
             .map_or_else(|| conv.clone(), |c| c.id.clone())
     }
@@ -1437,4 +1436,37 @@ fn replace_search_stubs(state: &mut State, conversation: &ConversationId, arrive
         list.retain(|m| !drop_stubs.contains(&m.id));
     }
     retarget
+}
+
+#[cfg(test)]
+mod tests {
+    use hallway_model::{Conversation, ConversationId, ConversationKind, TeamId};
+
+    use super::Data;
+
+    #[test]
+    fn resolve_conversation_id_handles_multibyte_utf8_channel_ids_without_panicking() {
+        let mut data = Data::default();
+        let full = ConversationId::new("team-éé/19:chan@thread.tacv2");
+        data.upsert(Conversation {
+            id: full.clone(),
+            kind: ConversationKind::Channel { team: TeamId::new("team-éé") },
+            name: Some("General".into()),
+            primary: true,
+            members: Vec::new(),
+            meeting: false,
+            meeting_url: None,
+            meeting_at: None,
+            muted: false,
+            last_read: None,
+            last_read_at: None,
+            last_activity: None,
+            last_message: None,
+        });
+        // Suffix length lands inside a multi-byte UTF-8 character of `team-éé`.
+        let probe = ConversationId::new("x/19:chan@thread.tacv2");
+        assert_eq!(data.resolve_conversation_id(&probe), probe);
+        // Valid case-insensitive channel suffix still resolves.
+        assert_eq!(data.resolve_conversation_id(&ConversationId::new("19:CHAN@THREAD.TACV2")), full);
+    }
 }

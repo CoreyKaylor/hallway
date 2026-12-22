@@ -286,7 +286,7 @@ fn observe_call_event(state: &mut State, m: &Message, ev: &CallEvent, live: bool
                         detail,
                         join_url,
                         at: now,
-                        expires_at: now + Duration::minutes(STARTED_ALERT_MINUTES),
+                        expires_at: now.checked_add_signed(Duration::minutes(STARTED_ALERT_MINUTES)).unwrap_or(DateTime::<Utc>::MAX_UTC),
                     },
                 );
             }
@@ -342,7 +342,7 @@ fn observe_meeting_invite(state: &mut State, m: &Message, now: DateTime<Utc>) {
             detail,
             join_url: Some(url),
             at: now,
-            expires_at: now + Duration::minutes(INVITE_ALERT_MINUTES),
+            expires_at: now.checked_add_signed(Duration::minutes(INVITE_ALERT_MINUTES)).unwrap_or(DateTime::<Utc>::MAX_UTC),
         },
     );
 }
@@ -367,8 +367,8 @@ pub(crate) fn refresh_calendar_alerts(state: &mut State) {
             if state.is_muted(c) {
                 return None;
             }
-            let lead = start - Duration::minutes(CALENDAR_LEAD_MINUTES);
-            let grace = start + Duration::minutes(CALENDAR_GRACE_MINUTES);
+            let lead = start.checked_sub_signed(Duration::minutes(CALENDAR_LEAD_MINUTES)).unwrap_or(DateTime::<Utc>::MIN_UTC);
+            let grace = start.checked_add_signed(Duration::minutes(CALENDAR_GRACE_MINUTES)).unwrap_or(DateTime::<Utc>::MAX_UTC);
             if now >= lead && now <= grace {
                 let title = c.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Teams meeting".into());
                 Some((c.id.clone(), title, start, url))
@@ -403,7 +403,7 @@ pub(crate) fn refresh_calendar_alerts(state: &mut State) {
                 detail: timing,
                 join_url: Some(url),
                 at: now,
-                expires_at: start + Duration::minutes(CALENDAR_GRACE_MINUTES),
+                expires_at: start.checked_add_signed(Duration::minutes(CALENDAR_GRACE_MINUTES)).unwrap_or(DateTime::<Utc>::MAX_UTC),
             },
         );
     }
@@ -566,5 +566,34 @@ mod tests {
         assert_eq!(format_duration(45), "45s");
         assert_eq!(format_duration(125), "2m 05s");
         assert_eq!(format_duration(3660), "1h 01m");
+    }
+
+    #[test]
+    fn extreme_meeting_timestamps_do_not_panic_in_calendar_alerts() {
+        use chrono::{DateTime, Utc};
+        use hallway_model::{Conversation, ConversationId, ConversationKind};
+
+        let mut state = crate::State::default();
+        for (id, when) in [("min", DateTime::<Utc>::MIN_UTC), ("max", DateTime::<Utc>::MAX_UTC)] {
+            state.data.upsert(Conversation {
+                id: ConversationId::new(id),
+                kind: ConversationKind::Group,
+                name: Some(format!("Meeting {id}")),
+                primary: false,
+                members: Vec::new(),
+                meeting: true,
+                meeting_url: Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_1/0".into()),
+                meeting_at: Some(when),
+                muted: false,
+                last_read: None,
+                last_read_at: None,
+                last_activity: None,
+                last_message: None,
+            });
+        }
+        state.now = DateTime::<Utc>::MIN_UTC;
+        super::refresh_calendar_alerts(&mut state);
+        state.now = DateTime::<Utc>::MAX_UTC;
+        super::refresh_calendar_alerts(&mut state);
     }
 }

@@ -1691,7 +1691,7 @@ fn run_mark_unread(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let before = at.checked_sub(1).map(|i| msgs[i].id.clone());
     let Some(c) = state.data.conversation_mut(&conv) else { return Err(CommandError(format!("no conversation `{conv}`"))) };
     c.last_read = before;
-    c.last_read_at = Some(from - chrono::Duration::milliseconds(1));
+    c.last_read_at = Some(from.checked_sub_signed(chrono::Duration::milliseconds(1)).unwrap_or(from));
     state.ui.kept_unread = Some(conv.clone());
     state.ui.new_marker = Some((conv.clone(), message.clone()));
     if state.data.has(Capability::MarkRead) {
