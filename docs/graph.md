@@ -106,8 +106,8 @@ results.
 | Provider request | Graph |
 |---|---|
 | `snapshot` | `GET /me`, `GET /organization`, `GET /me/joinedTeams?$select=id,displayName,internalId` (every page; a team's `internalId` matches the id of its main channel, which goes by the team's name; where Graph leaves it out, the channel called General is taken as the main one) and the first page of chats: `GET /me/chats?$expand=members,lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc`, or, where Graph refuses that, `GET /me/chats?$expand=members` and `GET /me/chats?$expand=lastMessagePreview`. Availability follows on its own: `POST /communications/getPresencesByUserId` (650 ids per request). |
-| `watchPresence` | `POST /communications/getPresencesByUserId` for the people on screen, once a minute. Graph sends presence changes only to a public HTTPS webhook (change notifications on `/communications/presences`); the self-hosted relay of phase 4 will subscribe there and this becomes push. |
-| `watchConversations` | Checks, since Graph pushes changes only to a public webhook (the relay of phase 4). The open chat: `GET /chats/{id}/messages?$orderby=lastModifiedDateTime desc&$filter=lastModifiedDateTime gt {newest change seen}`, so edits, reactions and deletions come too (where Graph refuses the filter, the newest 20 by when they changed). The open channel and, in turns, three of the last 20 channels loaded: `GET /teams/{t}/channels/{c}/messages?$top=10&$expand=replies`, which Graph lists by their newest reply. Every other chat: the chat list's first page, as at start; a chat whose last message moved is reported, and the engine loads it when it is unread and in the sidebar. How often is below. |
+| `watchPresence` | `POST /communications/getPresencesByUserId` for the people on screen (once a minute when active, every 3 minutes when idle, paused when away; or pushed via `hallway-relay` in `docs/relay.md` through a `/communications/presences` change-notification subscription). |
+| `watchConversations` | Fallback checks when no `hallway-relay` (`docs/relay.md`) change-notification subscription covers a conversation. The open chat: `GET /chats/{id}/messages?$orderby=lastModifiedDateTime desc&$filter=lastModifiedDateTime gt {newest change seen}`, so edits, reactions and deletions come too (where Graph refuses the filter, the newest 20 by when they changed). The open channel and, in turns, three of the last 20 channels loaded: `GET /teams/{t}/channels/{c}/messages?$top=10&$expand=replies`, which Graph lists by their newest reply. Every other chat: the chat list's first page, as at start; a chat whose last message moved is reported, and the engine loads it when it is unread and in the sidebar. Cadences and Microsoft's polling policy are below. |
 | `listConversations` | `GET /teams/{id}/channels` for each team, two teams at a time (the teams of channels kept in the sidebar first), the chat lists' later pages back to `since` (newest first, stopping at the first page whose last messages go back further — the engine asks from just before the saved copy, at most 30 days back, so a start reads a page or two instead of every chat), and best-effort `GET /me/calendarView` (30 days back through 14 days ahead, `Prefer: outlook.timezone="UTC"`, up to 10 pages) to fill in Teams meetings whose chat hasn't been listed or never had a message (recurring meetings collapse to the soonest active/upcoming occurrence or most recent past one; channel meetings and cancelled events are skipped; a refusal without `Calendars.Read` is ignored quietly). A channel's id is `{team}/{channel}`, so one kept in the sidebar opens before its team is listed. |
 | `moreChats` | The next page where the list stopped, when the person looks further back in the chat history (moving on past its end, or its "look further back" line). Picking a person needs no listing: `startChat` finds the one-to-one chat with them however old. |
 | `loadMessages` | Chats: `GET /chats/{id}/messages?$top=50&$orderby=createdDateTime desc`. Channels: `GET /teams/{t}/channels/{c}/messages?$top=50&$expand=replies`. Earlier pages (`before`) follow `@odata.nextLink`. |
@@ -189,18 +189,32 @@ file stops keeping one. The headless host (CLI, MCP) never reads or writes it.
   channels: a channel's unread count is known only after it is opened (until then the view says
   `unreadKnown: false`, and a screen reader hears "unread not known until opened"), and its read
   marker stays on this computer, kept across refreshes.
-- **New messages are checked for, not pushed** (Graph sends changes only to a public webhook;
-  the relay of phase 4 will receive them). How often, in seconds:
+- **Live updates, polling cadence, and Microsoft's Teams API polling rule.** Microsoft's
+  [Teams API overview](https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview)
+  ("Polling requirements") states that apps polling to see whether a resource changed should poll
+  at most once per day and use Microsoft Graph change notifications for anything more frequent,
+  noting that non-compliant polling may be throttled, suspended, or terminated under the Microsoft
+  APIs Terms of Use. For ongoing or team-wide use, configure the self-hosted webhook relay
+  (`docs/relay.md`) so updates arrive via Microsoft Graph change notifications, and register your
+  organisation's own Microsoft Entra application ID rather than sharing `BUILT_IN_CLIENT_ID`.
 
-  | | You're using the app | Window behind another, or nothing pressed for 5 minutes | Window hidden or minimised |
+  Without a relay configured, fallback polling checks run at these intervals (in seconds):
+
+  | | Active | Idle (window behind, or 5m inactive) | Away (window hidden/minimised) |
   |---|---|---|---|
-  | Open conversation, a message in the last 2 minutes | 5 | 30 | 120 |
-  | Open conversation, quiet for up to 10 minutes | 15 | 30 | 120 |
-  | Open conversation, quiet for longer | 30 | 60 | 120 |
-  | The chat list (every other chat) | 30 | 60 | 120 |
-  | Channels loaded earlier, three at a time | 120 | 300 | 600 |
+  | Open conversation, message in last 2 minutes | 10 | 60 | 300 |
+  | Open conversation, quiet up to 10 minutes | 20 | 60 | 300 |
+  | Open conversation, quiet longer | 45 | 120 | 300 |
+  | Chat list (every other chat) | 40 | 120 | 300 |
+  | Loaded channels (three per round) | 180 | 600 | 1200 |
+  | Presence (`getPresencesByUserId`) | 60 | 180 | paused |
 
-  Sending, or a message arriving, brings the open conversation back to every 5 seconds; coming
+  With a live relay connected (`docs/relay.md`), messages and presence arrive via Graph change
+  notifications and low-frequency safety-net checks run every 300 / 600 / 1200 s for the open
+  conversation, 240 / 600 / 1800 s for the chat list (120 / 300 / 900 s under org fan-out), and
+  600 / 1200 / 1800 s for presence.
+
+  Sending, or a message arriving, brings the open conversation back to the lively interval; coming
   back to the window checks at once. After a 429, 503 or 504 every check is twice as far apart
   for ten minutes. When checks fail (no network), it is said once and they continue once a
   minute until one works. Messages arriving in the open conversation are read as they arrive
@@ -222,11 +236,13 @@ file stops keeping one. The headless host (CLI, MCP) never reads or writes it.
   is sent as the quoted words in a block quote above yours.
 - **Threads** show up to 200 replies, as Graph returns them with their post.
 - **Hidden chats** stay hidden.
-- **Throttling.** On 429, 503 and 504, a request waits for `Retry-After` (at most two minutes)
-  and is tried up to four times. Network failures back off the same way. A send is the exception:
-  after a 503, a 504 or no answer at all, the message may have arrived, so it is not posted again;
-  it shows as not sent, with a note to refresh before sending it again (`chat.retry`, `r` on the
-  message, sends it again; `chat.discard`, `x`, puts its text back in the draft). A 429 is retried.
+- **Throttling.** On 429, 503 and 504, a request waits for `Retry-After` (delta-seconds or HTTP-date,
+  at most five minutes, with small jitter) and is tried up to four times. Network failures back off
+  the same way. Non-idempotent creations (sending messages, uploading files, starting chats,
+  creating tasks/meetings/subscriptions) are not retried on ambiguous 503/504 or transport errors
+  to prevent duplicate side effects; a 429 (which guarantees the request was not applied) is still
+  retried. Failed sends show as not sent, with a note to refresh before sending again (`chat.retry`,
+  `r` on the message, sends it again; `chat.discard`, `x`, puts its text back in the draft).
 - **A team whose channels can't be listed** (you were just removed, say) is skipped with a notice;
   the rest of the account loads.
 - **Large organisations.** The sidebar shows the channels you keep there (open one, or add it
