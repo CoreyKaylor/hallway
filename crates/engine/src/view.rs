@@ -2381,15 +2381,27 @@ struct Ctx<'a> {
     local: time::Local,
 }
 
+/// Precompute channel replies grouped by root message id in one O(N) pass so rendering a
+/// channel timeline does not scan all messages for every root row.
+fn replies_map<'a>(data: &'a Data, conv: &Conversation) -> HashMap<&'a MessageId, Vec<&'a Message>> {
+    let mut map: HashMap<&'a MessageId, Vec<&'a Message>> = HashMap::new();
+    if conv.is_channel() {
+        for r in data.messages(&conv.id) {
+            if let Some(root_id) = &r.reply_to {
+                map.entry(root_id).or_default().push(r);
+            }
+        }
+    }
+    map
+}
+
 impl Ctx<'_> {
-    fn row(&self, conv: &Conversation, m: &Message, pending: Option<&Option<String>>) -> MessageRow {
+    fn row(&self, conv: &Conversation, m: &Message, pending: Option<&Option<String>>, replies: &[&Message]) -> MessageRow {
         let data = &self.state.data;
         let me = data.me.as_ref();
-        let replies: Vec<&Message> =
-            if conv.is_channel() { data.messages(&conv.id).iter().filter(|r| r.reply_to.as_ref() == Some(&m.id)).collect() } else { Vec::new() };
         let thread = replies.last().map(|last| {
             let mut people: Vec<String> = Vec::new();
-            for r in &replies {
+            for r in replies {
                 let n = first_name(&data.person_name(&r.author)).to_string();
                 if !people.contains(&n) && people.len() < 3 {
                     people.push(n);
@@ -2498,6 +2510,7 @@ impl Ctx<'_> {
     /// Rows for `messages` with day dividers, the "new" line and author grouping.
     fn rows(&self, conv: &Conversation, messages: &[(&Message, Option<&Option<String>>)]) -> Vec<TimelineRow> {
         let today = self.local.date(self.now);
+        let reply_index = replies_map(&self.state.data, conv);
         let mut rows = Vec::new();
         let mut last: Option<(&Message, bool)> = None;
         for (m, pending) in messages {
@@ -2517,7 +2530,8 @@ impl Ctx<'_> {
                 }
                 divided = true;
             }
-            let mut row = self.row(conv, m, *pending);
+            let replies = reply_index.get(&m.id).map_or(&[][..], Vec::as_slice);
+            let mut row = self.row(conv, m, *pending, replies);
             row.continuation = !divided
                 && last.is_some_and(|(l, had_thread)| {
                     l.author == m.author && !had_thread && m.sent - l.sent <= Duration::minutes(GROUP_WITHIN_MINUTES) && m.quotes.is_none()
@@ -3038,14 +3052,15 @@ pub(crate) fn message_link(conv: &Conversation, m: &Message) -> Option<String> {
 fn thread(ctx: &Ctx<'_>, conv: &Conversation, root_id: &MessageId) -> Option<ThreadView> {
     let data = &ctx.state.data;
     let root = data.message(&conv.id, root_id)?;
-    let mut replies: Vec<(&Message, Option<&Option<String>>)> =
-        data.messages(&conv.id).iter().filter(|m| m.reply_to.as_ref() == Some(root_id)).map(|m| (m, None)).collect();
+    let stored_replies: Vec<&Message> = data.messages(&conv.id).iter().filter(|m| m.reply_to.as_ref() == Some(root_id)).collect();
+    let mut replies: Vec<(&Message, Option<&Option<String>>)> = stored_replies.iter().map(|&m| (m, None)).collect();
     replies.extend(pending_for(data, &conv.id, Some(root_id)));
     let (_, label, _) = conversation_label_for(ctx.state, conv);
+    let root_replies: &[&Message] = if conv.is_channel() { &stored_replies } else { &[] };
     Some(ThreadView {
         title: "Thread".into(),
         subtitle: format!("#{label}"),
-        root: ctx.row(conv, root, None),
+        root: ctx.row(conv, root, None, root_replies),
         replies: ctx.rows(conv, &replies),
         composer: composer(ctx.state, conv, true),
         can_meet: data.has(Capability::Meetings),
@@ -3603,11 +3618,13 @@ fn pinned_view(ctx: &Ctx<'_>) -> Option<PinnedView> {
     let title = format!("Pinned in {label}");
     let list = data.pinned.get(conv_id).map(Vec::as_slice).unwrap_or(&[]);
     let chosen = (*selected).min(list.len().saturating_sub(1));
+    let reply_index = replies_map(data, conv);
     let items: Vec<MessageRow> = list
         .iter()
         .enumerate()
         .map(|(i, m)| {
-            let mut row = ctx.row(conv, m, None);
+            let replies = reply_index.get(&m.id).map_or(&[][..], Vec::as_slice);
+            let mut row = ctx.row(conv, m, None, replies);
             row.selected = i == chosen;
             row.actions.clear();
             row
@@ -3640,7 +3657,29 @@ fn has_unread(state: &State) -> bool {
 pub(crate) fn messages_of(state: &State, now: DateTime<Utc>, conversation: &str, limit: usize) -> Option<Vec<MessageRow>> {
     let conv = state.data.find_conversation(conversation)?;
     let ctx = Ctx { state, now, local: local(&state.ui) };
+    let reply_index = replies_map(&state.data, conv);
     let msgs = state.data.messages(&conv.id);
     let start = msgs.len().saturating_sub(limit);
-    Some(msgs[start..].iter().map(|m| ctx.row(conv, m, None)).collect())
+    Some(
+        msgs[start..]
+            .iter()
+            .map(|m| {
+                let replies = reply_index.get(&m.id).map_or(&[][..], Vec::as_slice);
+                ctx.row(conv, m, None, replies)
+            })
+            .collect(),
+    )
+}
+
+/// Update only the active composer (main or thread) on a cached [`View`] without rebuilding the
+/// sidebar or timeline. Returns `false` if no conversation is selected.
+pub(crate) fn patch_composer(state: &State, view: &mut View) -> bool {
+    let Some(conv) = state.ui.selected.as_ref().and_then(|id| state.data.conversation(id)) else {
+        return false;
+    };
+    view.composer = Some(composer(state, conv, false));
+    if let Some(t) = view.thread.as_mut() {
+        t.composer = composer(state, conv, true);
+    }
+    true
 }

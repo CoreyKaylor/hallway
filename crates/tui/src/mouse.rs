@@ -329,7 +329,7 @@ pub fn mouse(host: &mut Host, drawn: &Hits, scroll: &mut Scroll, gesture: Gestur
                     scroll.timeline = next;
                     scroll.follow.timeline = false;
                     let at_top = up && next >= room.timeline.1;
-                    let view = host.session.view();
+                    let view = host.session.view_arc();
                     if at_top && view.timeline.as_ref().is_some_and(|t| t.more && !t.loading_older) {
                         host.execute("timeline.loadOlder", &json!({}))?;
                     }

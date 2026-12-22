@@ -84,7 +84,6 @@ pub use view::{
     ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
 };
 
-use data::Data;
 use ui::Ui;
 
 /// How many rounds of requests and events [`Session::settle`] runs at most.
@@ -107,7 +106,7 @@ impl std::error::Error for CommandError {}
 /// Everything that a command may change and that a failed command must leave as it was.
 #[derive(Clone, Default)]
 pub(crate) struct State {
-    pub(crate) data: Data,
+    pub(crate) data: data::CowData,
     pub(crate) ui: Ui,
     pub(crate) queue: VecDeque<ProviderRequest>,
     /// The clock's time when the last command or event came in (what "recent" is measured from).
@@ -147,7 +146,7 @@ pub struct Session {
     revision: u64,
     /// The last view built: for this revision and minute, it is the view (building it sorts
     /// every conversation, and front-ends ask for it each frame).
-    view_cache: std::sync::Mutex<Option<(u64, i64, View)>>,
+    view_cache: std::sync::Mutex<Option<(u64, i64, std::sync::Arc<View>)>>,
 }
 
 impl Session {
@@ -180,6 +179,23 @@ impl Session {
         }
         self.state.now = self.clock.now();
         let before = self.state.clone();
+        let prev_revision = self.revision;
+        let composer_snap = spec.id.starts_with("composer.").then(|| {
+            (
+                Self::has_any_draft(&before.ui),
+                before.queue.len(),
+                before.ui.focus,
+                before.ui.selected.clone(),
+                before.ui.thread.clone(),
+                before.ui.reader.is_some(),
+                before.ui.notice.clone(),
+                before.ui.editing.is_some(),
+                before.ui.picker.is_none()
+                    && before.ui.confirm_delete.is_none()
+                    && before.ui.status_editor.is_none()
+                    && before.ui.channel_rename.is_none(),
+            )
+        });
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let _guard = ExecuteGuard::enter();
             (spec.run)(self, &params)
@@ -187,6 +203,7 @@ impl Session {
         // Anything the person does counts as being here; the window reporting itself does not.
         let input = spec.id != "app.window";
         let result = self.finish(spec, params, before, outcome);
+        let mut marked_read = false;
         if input {
             self.state.ui.last_input = self.state.now;
             if result.is_ok()
@@ -200,9 +217,53 @@ impl Session {
             {
                 data::mark_read(&mut self.state, &conv);
                 self.revision += 1;
+                marked_read = true;
+            }
+        }
+        // Fast-path: a pure composer edit (typing, cursor moves, backspace, formatting) that does
+        // not change draft presence, focus, selection, modals, notices, or queued requests only
+        // affects the composer slice — patch the cached View in place (Arc::make_mut) instead of
+        // rebuilding the entire sidebar and timeline on every keystroke.
+        if result.is_ok()
+            && !marked_read
+            && self.revision == prev_revision + 1
+            && let Some((had_draft, q_len, focus, selected, thread, had_reader, notice, was_editing, no_modals)) = composer_snap
+            && no_modals
+            && had_draft == Self::has_any_draft(&self.state.ui)
+            && self.state.queue.len() == q_len
+            && self.state.ui.focus == focus
+            && self.state.ui.selected == selected
+            && self.state.ui.thread == thread
+            && self.state.ui.reader.is_some() == had_reader
+            && self.state.ui.notice == notice
+            && self.state.ui.editing.is_some() == was_editing
+            && self.state.ui.picker.is_none()
+            && self.state.ui.confirm_delete.is_none()
+            && self.state.ui.status_editor.is_none()
+            && self.state.ui.channel_rename.is_none()
+        {
+            let minute = self.state.now.timestamp().div_euclid(60);
+            if let Ok(mut cache) = self.view_cache.lock()
+                && let Some((rev, at, view)) = cache.as_mut()
+                && *rev == prev_revision
+                && *at == minute
+                && view::patch_composer(&self.state, std::sync::Arc::make_mut(view))
+            {
+                *rev = self.revision;
             }
         }
         result
+    }
+
+    fn has_any_draft(ui: &ui::Ui) -> bool {
+        let target_key = match (&ui.selected, &ui.thread, ui.focus) {
+            (Some(c), Some(root), Focus::Thread) => Some((c.clone(), Some(root.clone()))),
+            (Some(c), _, _) => Some((c.clone(), None)),
+            _ => None,
+        };
+        target_key.is_some_and(|key| {
+            ui.drafts.get(&key).is_some_and(|d| !d.trim().is_empty()) || ui.draft_attachments.get(&key).is_some_and(|s| !s.is_empty())
+        })
     }
 
     fn finish(
@@ -426,8 +487,8 @@ impl Session {
         self.state.queue.len()
     }
 
-    /// Everything the person can see, as it is now.
-    pub fn view(&self) -> View {
+    /// Everything the person can see, as it is now (shared `Arc` for zero-clone front-end reads).
+    pub fn view_arc(&self) -> std::sync::Arc<View> {
         let now = self.clock.now();
         let minute = now.timestamp().div_euclid(60);
         if let Ok(cache) = self.view_cache.lock()
@@ -435,13 +496,18 @@ impl Session {
             && *revision == self.revision
             && *at == minute
         {
-            return view.clone();
+            return std::sync::Arc::clone(view);
         }
-        let view = view::build(&self.state, now);
+        let view = std::sync::Arc::new(view::build(&self.state, now));
         if let Ok(mut cache) = self.view_cache.lock() {
-            *cache = Some((self.revision, minute, view.clone()));
+            *cache = Some((self.revision, minute, std::sync::Arc::clone(&view)));
         }
         view
+    }
+
+    /// Everything the person can see, as it is now.
+    pub fn view(&self) -> View {
+        (*self.view_arc()).clone()
     }
 
     /// The focused pane.
@@ -730,5 +796,83 @@ fn redact_value(val: &mut Value) {
         }
         Value::Object(_) | Value::Array(_) => redact_params(val),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, Utc};
+    use hallway_fixtures::{FixtureProvider, Scenario};
+    use hallway_model::{Clock, ConversationId, Message, MessageId, PersonId};
+    use serde_json::json;
+
+    use super::{Session, view};
+
+    struct FixedClock(DateTime<Utc>);
+    impl Clock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn composer_typing_shares_data_via_cow_and_fast_patches_cached_view_identically() {
+        let scenario = Scenario::load("busy-org").unwrap();
+        let mut provider = FixtureProvider::new(scenario);
+        let clock = FixedClock(DateTime::parse_from_rfc3339("2026-11-24T15:30:00Z").unwrap().with_timezone(&Utc));
+        let mut session = Session::new(clock);
+        session.settle(&mut provider);
+
+        // First char transitions draft from empty -> non-empty (updates sidebar draft indicator).
+        session.execute("focus.set", &json!({"pane": "composer"})).unwrap();
+        session.execute("composer.insert", &json!({"text": "H"})).unwrap();
+        let v1 = session.view_arc();
+        let v1_again = session.view_arc();
+        assert!(std::sync::Arc::ptr_eq(&v1, &v1_again), "view_arc shares cached View without cloning");
+        drop((v1, v1_again));
+
+        // Subsequent typing neither clones `Data` nor diverges from a full `view::build`.
+        let data_before = session.state.data.clone();
+        session.execute("composer.insert", &json!({"text": "ello world"})).unwrap();
+        assert!(session.state.data.ptr_eq(&data_before), "UI-only keystroke must not deep-clone Data");
+
+        let fast_view = session.view_arc();
+        let fresh_view = view::build(&session.state, session.clock.now());
+        assert_eq!(
+            serde_json::to_value(&*fast_view).unwrap(),
+            serde_json::to_value(&fresh_view).unwrap(),
+            "composer fast-path view must match a fresh full rebuild"
+        );
+    }
+
+    #[test]
+    fn insert_batch_sorts_and_deduplicates_messages_in_one_pass() {
+        let mut data = crate::data::Data::default();
+        let conv = ConversationId::new("c-1");
+        let t = |secs: i64| DateTime::from_timestamp(1_700_000_000 + secs, 0).unwrap();
+        let mk = |id: &str, secs: i64, body: &str| Message {
+            id: MessageId::new(id),
+            conversation: conv.clone(),
+            author: PersonId::new("u-1"),
+            sent: t(secs),
+            body: body.into(),
+            reply_to: None,
+            quotes: None,
+            mentions: Vec::new(),
+            channel_mentions: Vec::new(),
+            reactions: Vec::new(),
+            images: Vec::new(),
+            attachments: Vec::new(),
+            edited: false,
+            deleted: false,
+            web_url: None,
+            call_event: None,
+        };
+        data.insert_batch(&conv, vec![mk("m3", 30, "third"), mk("m1", 10, "first"), mk("m2", 20, "second")]);
+        data.insert_batch(&conv, vec![mk("m2", 20, "second-edited"), mk("m0", 5, "zero")]);
+        let msgs = data.messages(&conv);
+        let ids: Vec<&str> = msgs.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m0", "m1", "m2", "m3"]);
+        assert_eq!(msgs[2].body, "second-edited");
     }
 }

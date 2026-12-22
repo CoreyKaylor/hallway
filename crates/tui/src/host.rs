@@ -16,7 +16,7 @@ pub fn answer(host: &mut Host, method: &str, params: &Value, size: (u16, u16)) -
             let dim =
                 |k: &str, d: u16, min: u16| params.get(k).and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok()).unwrap_or(d).clamp(min, 500);
             let (w, h) = (dim("width", size.0, 20), dim("height", size.1, 8));
-            Ok(json!({"width": w, "height": h, "text": render_text(&host.session.view(), w, h), "revision": host.session.revision()}))
+            Ok(json!({"width": w, "height": h, "text": render_text(&host.session.view_arc(), w, h), "revision": host.session.revision()}))
         }
         _ => dispatch(host, method, params),
     }

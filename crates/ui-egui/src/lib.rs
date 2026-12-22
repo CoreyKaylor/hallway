@@ -276,7 +276,7 @@ impl ChatApp {
                 }
             }
         }
-        let view = self.host.session.view();
+        let view = self.host.session.view_arc();
         let badge = view.badge;
         if self.badge != Some(badge) {
             self.badge = Some(badge);
@@ -354,10 +354,10 @@ impl ChatApp {
     }
 
     fn has_composer_selection(&self) -> bool {
-        let view = self.host.session.view();
+        let view = self.host.session.view_arc();
         match view.focus {
-            Focus::Composer => view.composer.is_some_and(|c| c.anchor.is_some()),
-            Focus::Thread => view.thread.is_some_and(|t| t.composer.anchor.is_some()),
+            Focus::Composer => view.composer.as_ref().is_some_and(|c| c.anchor.is_some()),
+            Focus::Thread => view.thread.as_ref().is_some_and(|t| t.composer.anchor.is_some()),
             _ => false,
         }
     }
@@ -416,15 +416,15 @@ impl ChatApp {
     fn paste(&mut self, text: &str) {
         let outcome = match self.host.session.focus() {
             Focus::QuickSwitcher => {
-                let query = self.host.session.view().quick_switcher.map(|s| s.query).unwrap_or_default();
+                let query = self.host.session.view_arc().quick_switcher.as_ref().map(|s| s.query.clone()).unwrap_or_default();
                 self.host.execute("quickSwitch.setQuery", &json!({"query": query + text}))
             }
             Focus::Search => {
-                let query = self.host.session.view().search.map(|s| s.query).unwrap_or_default();
+                let query = self.host.session.view_arc().search.as_ref().map(|s| s.query.clone()).unwrap_or_default();
                 self.host.execute("search.setQuery", &json!({"query": query + text}))
             }
             Focus::Browser => {
-                let query = self.host.session.view().browser.map(|b| b.query).unwrap_or_default();
+                let query = self.host.session.view_arc().browser.as_ref().map(|b| b.query.clone()).unwrap_or_default();
                 self.host.execute("browse.setQuery", &json!({"query": query + text}))
             }
             Focus::Composer | Focus::Thread => self.host.execute("composer.paste", &json!({"text": text})),
@@ -433,15 +433,15 @@ impl ChatApp {
                 Ok(Value::Null)
             }
             Focus::Picker => {
-                let query = self.host.session.view().picker.map(|p| p.query).unwrap_or_default();
+                let query = self.host.session.view_arc().picker.as_ref().map(|p| p.query.clone()).unwrap_or_default();
                 self.host.execute("picker.setQuery", &json!({"query": query + text}))
             }
             Focus::Status => {
-                let draft = self.host.session.view().status_editor.map(|s| s.text).unwrap_or_default();
+                let draft = self.host.session.view_arc().status_editor.as_ref().map(|s| s.text.clone()).unwrap_or_default();
                 self.host.execute("status.setDraft", &json!({"text": draft + text}))
             }
             Focus::ChannelRename => {
-                let draft = self.host.session.view().channel_rename.map(|r| r.text).unwrap_or_default();
+                let draft = self.host.session.view_arc().channel_rename.as_ref().map(|r| r.text.clone()).unwrap_or_default();
                 self.host.execute("channel.renameSetText", &json!({"text": draft + text}))
             }
             Focus::Sidebar | Focus::Timeline | Focus::Reader => {
@@ -455,7 +455,7 @@ impl ChatApp {
 
     /// Draw, then run what the pointer asked for.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        let view = self.host.session.view();
+        let view = self.host.session.view_arc();
         self.upload_pictures(ui.ctx(), &view);
         let theme = self.theme();
         if self.macos_titlebar {

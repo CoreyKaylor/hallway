@@ -465,7 +465,7 @@ impl Alerts {
                 }
             }
         }
-        let badge = host.session.view().badge;
+        let badge = host.session.view_arc().badge;
         if self.badge != Some(badge) {
             self.badge = Some(badge);
             let title = if badge > 0 { format!("({badge}) Hallway") } else { "Hallway".into() };
@@ -496,7 +496,7 @@ fn pick_notifier(via: Option<&str>) -> Result<Box<dyn hallway_notify::Notifier>,
 /// Draw the view once, with its pictures.
 fn draw_once(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, host: &Host, overlay: &mut Overlay) -> Result<(), String> {
     {
-        let view = host.session.view();
+        let view = host.session.view_arc();
         // The terminal's own colours unless a colour theme is chosen.
         let tokens = &Tokens::for_theme(view.appearance.theme.as_deref());
         let cell = cell_pixels();

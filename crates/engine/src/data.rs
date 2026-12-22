@@ -273,21 +273,22 @@ pub(crate) fn request_previews(state: &mut State) {
         }
     }
     for url in urls {
-        match state.data.previews.get(&url) {
-            None => {
-                state.data.previews.insert(url.clone(), PreviewState::Loading);
-                state.queue.push_back(ProviderRequest::LoadPreview { url });
-            }
+        let missing = !state.data.previews.contains_key(&url);
+        if missing {
+            state.data.previews.insert(url.clone(), PreviewState::Loading);
+            state.queue.push_back(ProviderRequest::LoadPreview { url });
+            continue;
+        }
+        let needs_markdown = matches!(
+            state.data.previews.get(&url),
             Some(PreviewState::Ready(p))
                 if p.markdown.is_none()
                     && p.markdown_error.is_none()
                     && (hallway_model::is_markdown_name(&p.title) || hallway_model::is_markdown_name(&url))
-                    && state.data.markdown_tried.insert(url.clone()) =>
-            {
-                // Cached preview from an earlier saved copy before Markdown content was fetched.
-                state.queue.push_back(ProviderRequest::LoadPreview { url });
-            }
-            _ => {}
+        );
+        if needs_markdown && state.data.markdown_tried.insert(url.clone()) {
+            // Cached preview from an earlier saved copy before Markdown content was fetched.
+            state.queue.push_back(ProviderRequest::LoadPreview { url });
         }
     }
 }
@@ -334,8 +335,9 @@ pub(crate) fn request_images(state: &mut State) {
     // The picture shown big.
     wanted.extend(state.ui.viewer.as_ref().map(|(i, _)| i.id.clone()));
     state.data.image_tick += 1;
+    let tick = state.data.image_tick;
     for id in &wanted {
-        state.data.image_used.insert(id.clone(), state.data.image_tick);
+        state.data.image_used.insert(id.clone(), tick);
     }
     forget_pictures(&mut state.data, &wanted);
     for id in wanted {
@@ -534,6 +536,32 @@ pub(crate) struct Listing {
 
 /// How far back chats are listed at the start without a saved copy (and at most with one).
 const LIST_CHAT_DAYS: i64 = 30;
+
+/// Copy-on-write wrapper around [`Data`]: cloning [`State`] before every command (`Session::execute`)
+/// is an O(1) atomic refcount bump when a command only touches `ui` (every keystroke, cursor move,
+/// switcher query), and clones `Data` only if the command mutates it.
+#[derive(Clone, Default)]
+pub(crate) struct CowData(Arc<Data>);
+
+impl CowData {
+    #[cfg(test)]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for CowData {
+    type Target = Data;
+    fn deref(&self) -> &Data {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CowData {
+    fn deref_mut(&mut self) -> &mut Data {
+        Arc::make_mut(&mut self.0)
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Data {
@@ -765,6 +793,36 @@ impl Data {
                 list.push(message);
                 list.sort_by(|a, b| a.sent.cmp(&b.sent).then_with(|| a.id.cmp(&b.id)));
             }
+        }
+    }
+
+    /// Insert or update a batch of messages in `conversation` with a single sort pass instead of
+    /// sorting after every individual message.
+    pub(crate) fn insert_batch(&mut self, conversation: &ConversationId, incoming: Vec<Message>) {
+        if incoming.is_empty() {
+            return;
+        }
+        if incoming.len() == 1 {
+            if let Some(m) = incoming.into_iter().next() {
+                self.insert(m);
+            }
+            return;
+        }
+        let list = self.messages.entry(conversation.clone()).or_default();
+        let mut by_id: HashMap<MessageId, usize> = list.iter().enumerate().map(|(i, m)| (m.id.clone(), i)).collect();
+        let mut appended = false;
+        for m in incoming {
+            if let Some(&idx) = by_id.get(&m.id) {
+                list[idx] = m;
+            } else {
+                let idx = list.len();
+                by_id.insert(m.id.clone(), idx);
+                list.push(m);
+                appended = true;
+            }
+        }
+        if appended {
+            list.sort_by(|a, b| a.sent.cmp(&b.sent).then_with(|| a.id.cmp(&b.id)));
         }
     }
 
@@ -1390,9 +1448,7 @@ fn messages_loaded(state: &mut State, conversation: ConversationId, messages: Ve
     crate::notify::arrived(state, &messages);
     let retarget = replace_search_stubs(state, &conversation, &messages);
     let observed = messages.clone();
-    for m in messages {
-        state.data.insert(m);
-    }
+    state.data.insert_batch(&conversation, messages);
     crate::calls::observe_messages(state, &observed, !older_page);
     if let Some((real_id, reply_to)) = retarget {
         state.ui.cursor = Some(real_id);
