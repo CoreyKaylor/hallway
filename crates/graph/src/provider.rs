@@ -206,6 +206,11 @@ enum Job {
     Upload {
         share: Share,
     },
+    /// Fetching a chat's members before sharing an uploaded OneDrive file when not cached yet.
+    ChatMembersForShare {
+        share: Share,
+        item: Uploaded,
+    },
     /// Letting a chat's members read a file uploaded to the sender's OneDrive.
     Invite {
         share: Share,
@@ -356,7 +361,9 @@ impl Job {
     fn client_ref(&self) -> Option<String> {
         match self {
             Job::Send { client_ref, .. } | Job::StartChat { client_ref, .. } => Some(client_ref.clone()),
-            Job::FilesFolder { share } | Job::Upload { share } | Job::Invite { share, .. } => Some(share.client_ref.clone()),
+            Job::FilesFolder { share } | Job::Upload { share } | Job::ChatMembersForShare { share, .. } | Job::Invite { share, .. } => {
+                Some(share.client_ref.clone())
+            }
             _ => None,
         }
     }
@@ -470,6 +477,8 @@ pub struct GraphProvider {
     older: HashMap<ConversationId, (MessageId, String)>,
     /// Messages reported, for reactions and quotes.
     cache: HashMap<(ConversationId, MessageId), Message>,
+    /// Raw Graph attachments captured per message so PATCH edits preserve existing attachments.
+    raw_attachments: HashMap<(ConversationId, MessageId), Vec<wire::ChatAttachment>>,
     /// The user ids of each chat's members, for sharing files with them.
     members: HashMap<ConversationId, Vec<String>>,
     /// What is kept current without live updates, and when it was last checked.
@@ -581,6 +590,7 @@ impl GraphProvider {
             people: BTreeMap::new(),
             older: HashMap::new(),
             cache: HashMap::new(),
+            raw_attachments: HashMap::new(),
             members: HashMap::new(),
             live: Live::default(),
             relay: RelayState::default(),
@@ -1051,6 +1061,11 @@ impl GraphProvider {
                 self.upload(share, url);
             }),
             Job::Upload { share } => parse::<wire::DriveItem>(text).map(|item| self.on_uploaded(share, item)),
+            Job::ChatMembersForShare { share, item } => parse::<wire::Page<wire::Member>>(text).map(|page| {
+                let ids: Vec<String> = page.value.into_iter().filter_map(|m| m.user_id).collect();
+                self.members.insert(share.conversation.clone(), ids);
+                self.invite_and_post_file(share, item);
+            }),
             Job::Invite { share, item } => {
                 self.post_file(share, &item);
                 Ok(())
@@ -1911,12 +1926,14 @@ impl GraphProvider {
         let mut people = Vec::new();
         let mut mention_people = Vec::new();
         for m in &page.value {
+            self.remember_attachments(conversation, m);
             if let Some((msg, who, mentions)) = map::message_with_hints(conversation, m, None) {
                 messages.push(msg);
                 people.extend(who);
                 mention_people.extend(mentions);
             }
             for r in &m.replies {
+                self.remember_attachments(conversation, r);
                 if let Some((msg, who, mentions)) = map::message_with_hints(conversation, r, Some(&m.id)) {
                     messages.push(msg);
                     people.extend(who);
@@ -1950,6 +1967,7 @@ impl GraphProvider {
     }
 
     fn on_sent(&mut self, conversation: &ConversationId, client_ref: String, m: &wire::ChatMessage) {
+        self.remember_attachments(conversation, m);
         match map::message_with_hints(conversation, m, None) {
             Some((message, people, mention_people)) => {
                 self.learn(people);
@@ -2169,6 +2187,15 @@ impl GraphProvider {
         self.start(Job::Upload { share }, request);
     }
 
+    pub(super) fn remember_attachments(&mut self, conversation: &ConversationId, m: &wire::ChatMessage) {
+        let key = (conversation.clone(), MessageId::new(m.id.clone()));
+        if m.attachments.is_empty() {
+            self.raw_attachments.remove(&key);
+        } else {
+            self.raw_attachments.insert(key, m.attachments.clone());
+        }
+    }
+
     fn on_uploaded(&mut self, share: Share, item: wire::DriveItem) {
         // An eTag reads "{GUID},1" (quoted); the message attachment uses the GUID.
         let guid = item.e_tag.as_deref().and_then(|e| e.split('{').nth(1)).and_then(|r| r.split('}').next()).unwrap_or_default().to_string();
@@ -2178,6 +2205,22 @@ impl GraphProvider {
             web_url: item.web_url.clone().unwrap_or_default(),
             guid,
         };
+        let target = self
+            .targets
+            .get(&share.conversation)
+            .cloned()
+            .or_else(|| (!share.conversation.as_str().contains('/')).then(|| Target::Chat(share.conversation.to_string())));
+        if let Some(Target::Chat(chat_id)) = target
+            && !self.members.contains_key(&share.conversation)
+        {
+            let url = self.url(&format!("/chats/{}/members", seg(&chat_id)));
+            self.start(Job::ChatMembersForShare { share, item: uploaded }, Request::get(url));
+            return;
+        }
+        self.invite_and_post_file(share, uploaded);
+    }
+
+    fn invite_and_post_file(&mut self, share: Share, uploaded: Uploaded) {
         let others: Vec<String> = self
             .members
             .get(&share.conversation)
@@ -2204,13 +2247,9 @@ impl GraphProvider {
             });
             return;
         }
-        let people: Vec<(String, String)> = self.people.values().map(|p| (p.id.to_string(), p.display_name.clone())).collect();
-        let (html, _) = body::to_html_with(&share.text, &people);
-        let content = format!("{html}<attachment id=\"{}\"></attachment>", item.guid);
-        let body = json!({
-            "body": {"contentType": "html", "content": content},
-            "attachments": [{"id": item.guid, "contentType": "reference", "contentUrl": item.web_url, "name": item.name}],
-        });
+        let (mut body, html, _) = self.build_message_body(&share.text, &[], &[]);
+        body["body"]["content"] = json!(format!("{html}<attachment id=\"{}\"></attachment>", item.guid));
+        body["attachments"] = json!([{"id": item.guid, "contentType": "reference", "contentUrl": item.web_url, "name": item.name}]);
         let url = match (&target, share.reply_to.as_ref()) {
             (Target::Chat(id), _) => self.url(&format!("/chats/{}/messages", seg(id))),
             (Target::Channel { team, channel }, Some(root)) => {
@@ -2868,7 +2907,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::Image { .. } | Job::Photos { .. } => "loadImage",
         Job::ResolveUsers { .. } => "resolveUsers",
         Job::LinkPreview { .. } | Job::MarkdownContent { .. } | Job::MessagePreview { .. } => "loadPreview",
-        Job::FilesFolder { .. } | Job::Upload { .. } | Job::Invite { .. } => "sendFile",
+        Job::FilesFolder { .. } | Job::Upload { .. } | Job::ChatMembersForShare { .. } | Job::Invite { .. } => "sendFile",
         Job::Search { .. } => "search",
         Job::Chat { .. } => "chat",
         Job::SetPresence { .. } => "setPresence",

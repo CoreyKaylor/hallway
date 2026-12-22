@@ -2305,3 +2305,95 @@ fn mark_unread_while_mark_read_is_in_flight_serializes_and_keeps_chat_unread() {
     assert!(!emitted_read_marked, "superseded MarkRead must not emit stale ReadMarked");
     assert_eq!(r.requests_to("markChatUnreadForUser").len(), 1, "deferred MarkUnread dispatches after MarkRead completes");
 }
+
+#[test]
+fn file_caption_mentions_missing_chat_members_and_patch_edit_preserve_media() {
+    use hallway_provider::Provider as _;
+
+    // 1. File caption with @mention includes matching `mentions` array, and missing chat members
+    //    are fetched before calling /invite.
+    let chat_no_members = "19:unlisted_chat@thread.v2";
+    let uploaded = json!({
+        "id": "item-99",
+        "name": "spec.pdf",
+        "webUrl": "https://contoso.sharepoint.com/personal/rosa/Documents/Microsoft%20Teams%20Chat%20Files/spec.pdf",
+        "eTag": "\"{11111111-2222-3333-4444-555555555555},1\""
+    });
+    let posted_file_msg = json!({
+        "id": "m-file-1",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T15:35:00Z",
+        "from": {"user": {"id": ME, "displayName": "Rosa Quill"}},
+        "body": {
+            "contentType": "html",
+            "content": "<at id=\"0\">Bo Lindqvist</at> review this<br><img src=\"https://graph.microsoft.com/v1.0/chats/c-group/messages/m-file-1/hostedContents/h1/$value\" alt=\"chart.png\"><attachment id=\"11111111-2222-3333-4444-555555555555\"></attachment>"
+        },
+        "attachments": [{
+            "id": "11111111-2222-3333-4444-555555555555",
+            "contentType": "reference",
+            "contentUrl": "https://contoso.sharepoint.com/personal/rosa/Documents/Microsoft%20Teams%20Chat%20Files/spec.pdf",
+            "name": "spec.pdf"
+        }]
+    });
+    let members_page = json!({
+        "value": [
+            {"userId": ME, "displayName": "Rosa Quill"},
+            {"userId": "u-bo", "displayName": "Bo Lindqvist"}
+        ]
+    });
+    let transport = tenant()
+        .instead(Method::Put, "/Microsoft%20Teams%20Chat%20Files/spec.pdf:/content", 201, &uploaded.to_string())
+        .instead(Method::Get, &format!("/chats/{chat_no_members}/members"), 200, &members_page.to_string())
+        .instead(Method::Post, "/me/drive/items/item-99/invite", 200, r#"{"value":[]}"#)
+        .instead(Method::Post, &format!("/chats/{chat_no_members}/messages"), 201, &posted_file_msg.to_string())
+        .instead(Method::Patch, &format!("/chats/{chat_no_members}/messages/m-file-1"), 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    // Open an unlisted chat (not in `members` yet) and send a file with an @mention caption.
+    let _ = r.provider.handle(&hallway_provider::ProviderRequest::SendFile {
+        conversation: hallway_model::ConversationId::new(chat_no_members),
+        name: "spec.pdf".into(),
+        bytes: b"%PDF-1.4".to_vec(),
+        text: "@Bo Lindqvist review this".into(),
+        reply_to: None,
+        client_ref: "ref-1".into(),
+    });
+    r.settle();
+    assert_eq!(r.requests_to("/members").len(), 1, "missing chat members must be fetched before invite");
+    assert_eq!(r.requests_to("/me/drive/items/item-99/invite").len(), 1, "uploaded chat file must be shared via /invite");
+    let send_req = r
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|q| q.method == Method::Post && q.url.contains(&format!("/chats/{chat_no_members}/messages")))
+        .cloned()
+        .expect("file message posted");
+    let sent_json: serde_json::Value = serde_json::from_slice(send_req.body.as_deref().unwrap_or_default()).unwrap();
+    assert!(
+        sent_json["body"]["content"].as_str().unwrap_or_default().contains("<at id=\"0\">Bo Lindqvist</at>"),
+        "caption should contain mention tag: {sent_json}"
+    );
+    assert_eq!(sent_json["mentions"][0]["mentioned"]["user"]["id"], "u-bo", "file caption mention must include mentions array: {sent_json}");
+
+    // 2. Editing that message via PATCH preserves both its hosted inline image and its file attachment.
+    let _ = r.provider.handle(&hallway_provider::ProviderRequest::EditMessage {
+        conversation: hallway_model::ConversationId::new(chat_no_members),
+        message: hallway_model::MessageId::new("m-file-1"),
+        root: None,
+        body: "Updated caption".into(),
+        mentions: Vec::new(),
+        channel_mentions: Vec::new(),
+    });
+    r.settle();
+    let patch_req =
+        r.seen.lock().unwrap().iter().find(|q| q.method == Method::Patch && q.url.contains("m-file-1")).cloned().expect("PATCH edit sent");
+    let patch_json: serde_json::Value = serde_json::from_slice(patch_req.body.as_deref().unwrap_or_default()).unwrap();
+    let patch_html = patch_json["body"]["content"].as_str().unwrap_or_default();
+    assert!(patch_html.contains("Updated caption"), "new caption present: {patch_html}");
+    assert!(patch_html.contains("hostedContents/h1/$value"), "hosted image preserved on PATCH: {patch_html}");
+    assert!(
+        patch_html.contains("<attachment id=\"11111111-2222-3333-4444-555555555555\"></attachment>"),
+        "attachment tag preserved on PATCH: {patch_html}"
+    );
+    assert_eq!(patch_json["attachments"][0]["name"], "spec.pdf", "attachments array preserved on PATCH: {patch_json}");
+}

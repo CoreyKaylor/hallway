@@ -851,6 +851,7 @@ impl GraphProvider {
             let since = self.live.since.entry(conversation.clone()).or_insert(at);
             *since = (*since).max(at);
         }
+        self.remember_attachments(conversation, w);
         self.learn(people);
         self.learn_fallback(mention_people);
         let key = (conversation.clone(), message.id.clone());

@@ -251,7 +251,9 @@ impl GraphProvider {
     pub(super) fn sending(&self, conversation: &ConversationId) -> bool {
         self.pending(|j| match j {
             Job::Send { conversation: c, .. } => c == conversation,
-            Job::FilesFolder { share } | Job::Upload { share } | Job::Invite { share, .. } => &share.conversation == conversation,
+            Job::FilesFolder { share } | Job::Upload { share } | Job::ChatMembersForShare { share, .. } | Job::Invite { share, .. } => {
+                &share.conversation == conversation
+            }
             _ => false,
         })
     }
@@ -323,6 +325,7 @@ impl GraphProvider {
             let replies = m.replies.iter().map(|r| (r, Some(m.id.as_str())));
             for (w, root) in root.chain(replies) {
                 let Some((msg, who, mentions)) = map::message_with_hints(conversation, w, root) else { continue };
+                self.remember_attachments(conversation, w);
                 people.extend(who);
                 mention_people.extend(mentions);
                 match self.cache.get(&(conversation.clone(), msg.id.clone())) {

@@ -434,6 +434,8 @@ pub struct ItemReference {
 #[serde(rename_all = "camelCase")]
 pub struct ChatAttachment {
     #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
     pub content_type: Option<String>,
     #[serde(default)]
     pub content_url: Option<String>,

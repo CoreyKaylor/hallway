@@ -73,7 +73,7 @@ impl GraphProvider {
         out
     }
 
-    fn build_message_body(
+    pub(super) fn build_message_body(
         &self,
         text: &str,
         explicit: &[OutgoingMention],
@@ -150,8 +150,10 @@ impl GraphProvider {
     /// Where a message lives: `…/messages/{id}`, or `…/messages/{root}/replies/{id}` for a
     /// channel reply. Chats are addressed under `base` (the chat paths differ by request).
     fn message_path(&self, conversation: &ConversationId, message: &MessageId, root: Option<&MessageId>, chat_base: &str) -> Option<String> {
-        let target = self.targets.get(conversation).cloned().or_else(|| {
-            conversation.as_str().split_once('/').map(|(team, channel)| Target::Channel { team: team.into(), channel: channel.into() })
+        let target = self.targets.get(conversation).cloned().or_else(|| match conversation.as_str().split_once('/') {
+            Some((team, channel)) => Some(Target::Channel { team: team.into(), channel: channel.into() }),
+            None if !conversation.as_str().is_empty() => Some(Target::Chat(conversation.to_string())),
+            None => None,
         })?;
         let root = root.cloned().or_else(|| self.cache.get(&(conversation.clone(), message.clone())).and_then(|m| m.reply_to.clone()));
         Some(match (target, root) {
@@ -169,7 +171,8 @@ impl GraphProvider {
         self.out.push(ProviderEvent::Failed { request: request.into(), client_ref: Some(message.to_string()), error });
     }
 
-    /// `editMessage`: `PATCH` the message with its new words.
+    /// `editMessage`: `PATCH` the message with its new words, preserving existing hosted images
+    /// and Graph attachments so editing a caption never wipes attached media or files.
     pub(super) fn edit(
         &mut self,
         conversation: &ConversationId,
@@ -182,7 +185,7 @@ impl GraphProvider {
         let Some(path) = self.message_path(conversation, message, root, "") else {
             return self.change_failed("editMessage", message, format!("no conversation {conversation}; refresh the list"));
         };
-        let (payload, html, sent_mentions) = self.build_message_body(text, mentions, channel_mentions);
+        let (mut payload, html, sent_mentions) = self.build_message_body(text, mentions, channel_mentions);
         let mut channel_ids = Vec::new();
         let mut edited_channels = Vec::new();
         for (i, m) in sent_mentions.iter().enumerate() {
@@ -198,6 +201,61 @@ impl GraphProvider {
             }
         }
         let stored = body::read_with_mentions(&html, true, &channel_ids).0;
+        let key = (conversation.clone(), message.clone());
+        let mut patch_html = html;
+        if let Some(cached) = self.cache.get(&key) {
+            for img in &cached.images {
+                if img.preview || !body::graph_picture(&img.id) {
+                    continue;
+                }
+                if !patch_html.is_empty() {
+                    patch_html.push_str("<br>");
+                }
+                patch_html.push_str(&format!("<img src=\"{}/{}\"", self.base, craft_html::escape(img.id.as_str())));
+                if let Some(alt) = &img.alt {
+                    patch_html.push_str(&format!(" alt=\"{}\"", craft_html::escape(alt)));
+                }
+                if let Some(w) = img.width {
+                    patch_html.push_str(&format!(" width=\"{w}\""));
+                }
+                if let Some(h) = img.height {
+                    patch_html.push_str(&format!(" height=\"{h}\""));
+                }
+                patch_html.push('>');
+            }
+        }
+        if let Some(raw_atts) = self.raw_attachments.get(&key) {
+            let mut preserved = Vec::with_capacity(raw_atts.len());
+            for att in raw_atts {
+                let mut obj = serde_json::Map::new();
+                if let Some(id) = &att.id {
+                    obj.insert("id".into(), json!(id));
+                    patch_html.push_str(&format!("<attachment id=\"{}\"></attachment>", craft_html::escape(id)));
+                }
+                if let Some(ct) = &att.content_type {
+                    obj.insert("contentType".into(), json!(ct));
+                }
+                if let Some(url) = &att.content_url {
+                    obj.insert("contentUrl".into(), json!(url));
+                }
+                if let Some(content) = &att.content {
+                    obj.insert("content".into(), json!(content));
+                }
+                if let Some(name) = &att.name {
+                    obj.insert("name".into(), json!(name));
+                }
+                if let Some(thumb) = &att.thumbnail_url {
+                    obj.insert("thumbnailUrl".into(), json!(thumb));
+                }
+                if !obj.is_empty() {
+                    preserved.push(serde_json::Value::Object(obj));
+                }
+            }
+            if !preserved.is_empty() {
+                payload["attachments"] = serde_json::Value::Array(preserved);
+            }
+        }
+        payload["body"]["content"] = json!(patch_html);
         let request = Request::patch_json(self.url(&path), &payload);
         self.start(
             Job::Edit {
@@ -288,6 +346,7 @@ impl GraphProvider {
 
     /// A message read back after a change: report it as it now is.
     pub(super) fn on_reread(&mut self, conversation: &ConversationId, root: Option<&MessageId>, m: &crate::wire::ChatMessage) {
+        self.remember_attachments(conversation, m);
         if let Some((message, people, mention_people)) = crate::map::message_with_hints(conversation, m, root.map(MessageId::as_str)) {
             self.learn(people);
             self.learn_fallback(mention_people);
