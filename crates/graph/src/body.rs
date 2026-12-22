@@ -197,7 +197,7 @@ pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (St
                 }
                 "blockquote" => {
                     w.block();
-                    w.quote += 1;
+                    w.quote = w.quote.saturating_add(1);
                 }
                 "b" | "strong" => w.raw("*"),
                 "i" | "em" => w.raw("_"),
@@ -278,6 +278,9 @@ pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (St
     (tidy(&w.out), w.images)
 }
 
+/// Maximum `> ` quote prefix levels emitted per line, bounding nested `<blockquote>` expansion.
+const MAX_QUOTE_DEPTH: usize = 8;
+
 #[derive(Default)]
 struct Writer {
     out: String,
@@ -329,7 +332,7 @@ impl Writer {
 
     fn prefix(&mut self) {
         if self.at_line_start() {
-            for _ in 0..self.quote {
+            for _ in 0..self.quote.min(MAX_QUOTE_DEPTH) {
                 self.out.push_str("> ");
             }
         }
@@ -942,5 +945,24 @@ mod tests {
         let plain_body = to_markup("Plain \x1b]52;c;ZGF0YQ==\x07\u{009b}H\r\nsecond\tcol", false);
         assert!(!plain_body.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "plain body kept controls: {plain_body:?}");
         assert!(plain_body.contains("\nsecond\tcol"), "{plain_body:?}");
+    }
+
+    #[test]
+    fn deeply_nested_blockquotes_cap_emitted_quote_prefix_depth() {
+        let depth = 1_000;
+        let lines = 100;
+        let mut html = "<blockquote>".repeat(depth);
+        for _ in 0..lines {
+            html.push_str("a<br>");
+        }
+        html.push_str(&"</blockquote>".repeat(depth));
+        html.push_str("<p>after</p>");
+
+        let out = to_markup(&html, true);
+        let max_prefix = "> ".repeat(super::MAX_QUOTE_DEPTH);
+        let too_deep = "> ".repeat(super::MAX_QUOTE_DEPTH + 1);
+        assert!(out.lines().any(|l| l.starts_with(&max_prefix)), "expected capped quote prefix: {out:?}");
+        assert!(!out.contains(&too_deep), "quote prefix exceeded cap");
+        assert!(out.lines().last() == Some("after"), "closing tags should still unwind back to depth 0: {:?}", out.lines().last());
     }
 }
