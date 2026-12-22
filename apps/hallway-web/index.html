@@ -3,13 +3,20 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <!--
+      Defense-in-depth CSP matching `MicrosoftOnly`.
+      `'unsafe-inline'` in `script-src` is required for Trunk's generated `<script type="module">`
+      loader; `script-src-attr 'none'` still blocks inline event handlers. See `docs/web.md` for
+      tightening with HTTP headers (`frame-ancestors 'none'`, script SHA-256 hash, or custom relay).
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; script-src-attr 'none'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https://login.microsoftonline.com https://graph.microsoft.com https://*.sharepoint.com https://*.sharepoint.us https://*.svc.ms https://*.1drv.com https://*.livefilestore.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self' https://login.microsoftonline.com;"
+    >
     <title>Hallway</title>
+    <link data-trunk rel="css" href="style.css">
     <link data-trunk rel="rust" data-bin="hallway-web" data-wasm-opt="z" data-wasm-opt-params="--all-features">
-    <style>
-      html, body { margin: 0; height: 100%; overflow: hidden; background: #ffffff; }
-      @media (prefers-color-scheme: dark) { html, body { background: #17191c; } }
-      canvas { display: block; width: 100%; height: 100%; }
-    </style>
   </head>
   <body>
     <canvas id="hallway"></canvas>

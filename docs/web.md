@@ -57,3 +57,21 @@ signs in again, which Microsoft's own session usually makes a quick redirect. Re
   desktop and terminal apps have it.
 - **Screen readers:** egui's web screen reader speaks focus changes through the browser's speech
   synthesis; the full accessibility tree is a desktop feature (AccessKit).
+
+## Security headers and Content-Security-Policy
+
+`apps/hallway-web/index.html` ships a `<meta http-equiv="Content-Security-Policy">` policy and
+`<meta name="referrer" content="no-referrer">` matching `MicrosoftOnly`:
+
+- `connect-src` is limited to `'self'` and Microsoft's sign-in, Graph, and file-download hosts.
+  If you deploy with a cross-origin `?relay=`, proxy the relay under the same origin or serve a
+  matching HTTP `Content-Security-Policy` header that includes your relay origin (and remove the
+  restrictive `connect-src` entry from the meta tag, since browsers enforce the intersection of
+  multiple CSPs).
+- `style-src 'self'` loads styles from `style.css` (blocking injected `<style>` elements), while
+  `style-src-attr 'unsafe-inline'` allows `eframe`'s canvas/IME element positioning.
+- `script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'` allows WebAssembly compilation and
+  Trunk's generated `<script type="module">` bootstrapper, while `script-src-attr 'none'` blocks
+  inline event handlers. Static hosts SHOULD also send `X-Content-Type-Options: nosniff` and
+  `Content-Security-Policy: frame-ancestors 'none'` (browsers ignore `frame-ancestors` in `<meta>`
+  tags), and may replace `'unsafe-inline'` with the SHA-256 hash of Trunk's built `<script>` tag.
