@@ -280,6 +280,9 @@ enum Job {
     Check {
         conversation: ConversationId,
         filtered: bool,
+        pages: usize,
+        high_water: Option<DateTime<Utc>>,
+        last_next: Option<String>,
     },
     /// The chat list's first page, for chats whose newest message moved.
     CheckChats {
@@ -912,7 +915,9 @@ impl GraphProvider {
             Job::Messages { conversation, before } => {
                 parse::<wire::Page<wire::ChatMessage>>(text).map(|p| self.on_messages(&conversation, before.is_some(), p))
             }
-            Job::Check { conversation, .. } => parse::<wire::Page<wire::ChatMessage>>(text).map(|p| self.on_check(&conversation, &p)),
+            Job::Check { conversation, filtered, pages, high_water, last_next } => {
+                parse::<wire::Page<wire::ChatMessage>>(text).map(|p| self.on_check(&conversation, filtered, pages, high_water, last_next.as_deref(), &p))
+            }
             Job::CheckChats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_check_chats(p, list)),
             Job::Send { conversation, client_ref } => parse::<wire::ChatMessage>(text).map(|m| self.on_sent(&conversation, client_ref, &m)),
             Job::React { conversation, message, emoji, on } => {

@@ -177,3 +177,57 @@ fn when_graph_asks_to_wait_checks_slow_down() {
     wait(&mut slowed, 5);
     assert!(checks(&slowed) - b < checks(&calm) - a, "fewer checks after Graph said it was busy");
 }
+
+#[test]
+fn multipage_check_burst_follows_next_link_and_recovers_if_interrupted() {
+    let page2_url = "https://graph.microsoft.com/v1.0/chats/c-group/messages?$skiptoken=burst-p2";
+    let page1 = json!({
+        "value": [message("g5", "2026-11-24T15:32:00Z", "u-bo", "Newest after sleep")],
+        "@odata.nextLink": page2_url
+    });
+    let page2 = json!({
+        "value": [message("g4", "2026-11-24T15:31:00Z", "u-bo", "Older burst message")]
+    });
+
+    // First attempt: page 2 fails (500), so `since` must stay at 15:00:00Z.
+    // Second attempt: both pages succeed, delivering both messages and advancing `since` to 15:32:00Z.
+    let transport = tenant()
+        .instead(Method::Get, "$skiptoken=burst-p2", 200, &page2.to_string())
+        .instead(Method::Get, "lastModifiedDateTime%20gt%202026-11-24T15:00:00.000Z", 200, &page1.to_string())
+        .instead(Method::Get, "lastModifiedDateTime%20gt%202026-11-24T15:32:00.000Z", 200, r#"{"value": []}"#)
+        .once(Method::Get, "$skiptoken=burst-p2", Ok(Response::new(500, r#"{"error":{"code":"InternalServerError","message":"transient"}}"#)));
+    let mut r = with_group_open(transport);
+
+    // First check runs on opening the already-loaded unread chat: page 1 arrives, page 2 fails ->
+    // `g5` shows, `g4` not yet, and `since` must not advance past `g4`.
+    let shown = bodies(&r.view());
+    assert!(shown.iter().any(|b| b == "Newest after sleep"), "page 1 message arrived: {shown:?}");
+    assert!(!shown.iter().any(|b| b == "Older burst message"), "page 2 failed on first try");
+
+    // After the 60s failure backoff, retry still queries from 15:00:00Z and recovers `g4`, then
+    // advances `since` to 15:32:00Z for subsequent checks.
+    wait(&mut r, 2);
+    let shown = bodies(&r.view());
+    assert!(shown.iter().any(|b| b == "Older burst message"), "page 2 message recovered on retry: {shown:?}");
+    assert!(
+        r.requests_to("/chats/c-group/messages").iter().any(|q| q.url.contains("lastModifiedDateTime%20gt%202026-11-24T15:32:00.000Z")),
+        "since advances to 15:32:00Z once pagination completes"
+    );
+}
+
+#[test]
+fn repeating_next_link_in_check_stops_without_looping() {
+    let loop_url = "https://graph.microsoft.com/v1.0/chats/c-group/messages?$skiptoken=same";
+    let looping = json!({
+        "value": [message("g5", "2026-11-24T15:32:00Z", "u-bo", "Loop page")],
+        "@odata.nextLink": loop_url
+    });
+    let transport = tenant()
+        .instead(Method::Get, "$skiptoken=same", 200, &looping.to_string())
+        .instead(Method::Get, "lastModifiedDateTime%20gt%202026-11-24T15:00:00.000Z", 200, &looping.to_string())
+        .instead(Method::Get, "lastModifiedDateTime%20gt%202026-11-24T15:32:00.000Z", 200, r#"{"value": []}"#);
+    let mut r = with_group_open(transport);
+    wait(&mut r, 1);
+    let followups = r.requests_to("$skiptoken=same").len();
+    assert_eq!(followups, 1, "repeating nextLink is followed at most once: {followups}");
+}

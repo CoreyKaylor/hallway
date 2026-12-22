@@ -22,6 +22,9 @@ const CHANNELS_PER_ROUND: usize = 3;
 const CHANGES_PAGE: u32 = 50;
 const CHANNEL_PAGE: u32 = 10;
 const NEWEST_PAGE: u32 = 20;
+/// Most consecutive `@odata.nextLink` pages followed during a single check round (caps runaway
+/// catch-up bursts at ~500 messages for chats / ~100 threads for channels).
+const MAX_CHECK_PAGES: usize = 10;
 /// After Graph asks to slow down, checks are this much further apart, for this long.
 const SLOWER: i32 = 2;
 const SLOW_MINUTES: i64 = 10;
@@ -266,7 +269,7 @@ impl GraphProvider {
             }
         };
         let url = self.url(&path);
-        self.start(Job::Check { conversation: conversation.clone(), filtered }, Request::get(url));
+        self.start(Job::Check { conversation: conversation.clone(), filtered, pages: 0, high_water: None, last_next: None }, Request::get(url));
     }
 
     /// Graph refused the filter on when messages changed: check by the newest page from now on.
@@ -276,14 +279,33 @@ impl GraphProvider {
     }
 
     /// What a check found: messages not seen before are posted, changed ones changed.
-    pub(super) fn on_check(&mut self, conversation: &ConversationId, page: &wire::Page<wire::ChatMessage>) {
+    ///
+    /// Follows `@odata.nextLink` (up to [`MAX_CHECK_PAGES`]) when a burst exceeds one page, and
+    /// commits `live.since` only once pagination finishes so an interrupted multi-page catch-up
+    /// never advances past unfetched messages.
+    pub(super) fn on_check(
+        &mut self,
+        conversation: &ConversationId,
+        filtered: bool,
+        pages: usize,
+        high_water: Option<DateTime<Utc>>,
+        last_next: Option<&str>,
+        page: &wire::Page<wire::ChatMessage>,
+    ) {
         self.recovered();
         let sending = self.sending(conversation);
+        let prev_since = self.live.since.get(conversation).copied();
+        let mut reached_known = false;
         let mut posted: Vec<Message> = Vec::new();
         let mut changed: Vec<Message> = Vec::new();
         let mut people = Vec::new();
         let mut mention_people = Vec::new();
         for m in &page.value {
+            if self.cache.contains_key(&(conversation.clone(), hallway_model::MessageId::new(m.id.clone())))
+                || prev_since.is_some_and(|s| m.last_modified_date_time.or(m.created_date_time).is_some_and(|t| t <= s))
+            {
+                reached_known = true;
+            }
             let root = std::iter::once((m, None));
             let replies = m.replies.iter().map(|r| (r, Some(m.id.as_str())));
             for (w, root) in root.chain(replies) {
@@ -299,10 +321,11 @@ impl GraphProvider {
                 }
             }
         }
-        if let Some(at) = newest_change(&page.value) {
-            let since = self.live.since.entry(conversation.clone()).or_insert(at);
-            *since = (*since).max(at);
-        }
+        let page_newest = newest_change(&page.value);
+        let next_high_water = match (high_water, page_newest) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         if !posted.is_empty() && self.live.open.as_ref() == Some(conversation) {
             self.live.lively_at = Some(self.clock.now());
         }
@@ -316,6 +339,30 @@ impl GraphProvider {
         for message in changed {
             self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
             self.out.push(ProviderEvent::MessageChanged { message });
+        }
+
+        let should_follow = !page.value.is_empty() && (filtered || !reached_known);
+        if should_follow
+            && let Some(next) = page.next_link.as_deref()
+            && last_next != Some(next)
+            && pages + 1 < MAX_CHECK_PAGES
+        {
+            self.start(
+                Job::Check {
+                    conversation: conversation.clone(),
+                    filtered,
+                    pages: pages + 1,
+                    high_water: next_high_water,
+                    last_next: Some(next.to_string()),
+                },
+                Request::get(next.to_string()),
+            );
+            return;
+        }
+
+        if let Some(at) = next_high_water {
+            let since = self.live.since.entry(conversation.clone()).or_insert(at);
+            *since = (*since).max(at);
         }
     }
 
