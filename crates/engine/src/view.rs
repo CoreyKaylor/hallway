@@ -2664,6 +2664,7 @@ fn rewrite_channel_links(state: &State, body: &str, for_edit: bool) -> (String, 
             continue;
         }
         let mut i = 0;
+        let mut next_gt: Option<Option<usize>> = None;
         while i < line.len() {
             let rest = &line[i..];
             if rest.starts_with('`')
@@ -2674,41 +2675,54 @@ fn rewrite_channel_links(state: &State, body: &str, for_edit: bool) -> (String, 
                 i += end;
                 continue;
             }
-            if rest.starts_with("<https://")
-                && let Some(close) = rest.find('>')
-            {
-                let inner = &rest[1..close];
-                let (url, link_text) = match inner.split_once('|') {
-                    Some((u, t)) => (u, t),
-                    None => (inner, inner),
+            if rest.starts_with("<https://") {
+                let gt_abs = match next_gt {
+                    Some(Some(g)) if g > i => Some(g),
+                    Some(None) => None,
+                    _ => {
+                        let found = rest.find('>').map(|p| i + p);
+                        next_gt = Some(found);
+                        found
+                    }
                 };
-                if crate::data::is_channel_link(url) && !url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                    let conv = channel_from_teams_url(state, url);
-                    let known = conv.as_ref().and_then(|id| state.data.conversation(id)).map(|c| conversation_label_for(state, c).1);
-                    if for_edit {
-                        if let (Some(conv_id), Some(shown)) = (conv, known) {
-                            let start = out.len();
-                            let token = format!("#{shown}");
-                            out.push_str(&token);
-                            draft_mentions.push(crate::ui::DraftChannelMention { start, len: token.len(), conversation: conv_id });
-                            i += close + 1;
-                            continue;
-                        }
-                    } else {
-                        let shown = known.or_else(|| {
-                            let raw = link_text.strip_prefix('#').unwrap_or(link_text).trim();
-                            if raw.is_empty() || raw.starts_with("https://") || raw.starts_with("http://") {
-                                None
-                            } else if slug {
-                                Some(channel_slug(raw))
-                            } else {
-                                Some(raw.to_string())
+                if let Some(gt_abs) = gt_abs {
+                    let close = gt_abs - i;
+                    let url_rel_end = rest[1..close].find(|c: char| matches!(c, '|' | '<') || c.is_whitespace() || c.is_control());
+                    let valid_url_span = match url_rel_end {
+                        None => Some((&rest[1..close], &rest[1..close])),
+                        Some(off) if rest.as_bytes()[1 + off] == b'|' => Some((&rest[1..1 + off], &rest[2 + off..close])),
+                        Some(_) => None,
+                    };
+                    if let Some((url, link_text)) = valid_url_span
+                        && crate::data::is_channel_link(url)
+                    {
+                        let conv = channel_from_teams_url(state, url);
+                        let known = conv.as_ref().and_then(|id| state.data.conversation(id)).map(|c| conversation_label_for(state, c).1);
+                        if for_edit {
+                            if let (Some(conv_id), Some(shown)) = (conv, known) {
+                                let start = out.len();
+                                let token = format!("#{shown}");
+                                out.push_str(&token);
+                                draft_mentions.push(crate::ui::DraftChannelMention { start, len: token.len(), conversation: conv_id });
+                                i += close + 1;
+                                continue;
                             }
-                        });
-                        if let Some(shown) = shown {
-                            out.push_str(&format!("<{url}|#{shown}>"));
-                            i += close + 1;
-                            continue;
+                        } else {
+                            let shown = known.or_else(|| {
+                                let raw = link_text.strip_prefix('#').unwrap_or(link_text).trim();
+                                if raw.is_empty() || raw.starts_with("https://") || raw.starts_with("http://") {
+                                    None
+                                } else if slug {
+                                    Some(channel_slug(raw))
+                                } else {
+                                    Some(raw.to_string())
+                                }
+                            });
+                            if let Some(shown) = shown {
+                                out.push_str(&format!("<{url}|#{shown}>"));
+                                i += close + 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2718,12 +2732,13 @@ fn rewrite_channel_links(state: &State, body: &str, for_edit: bool) -> (String, 
                 && (rest.starts_with("https://teams.microsoft.com/l/channel/") || rest.starts_with("https://teams.cloud.microsoft/l/channel/"))
             {
                 let raw_end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"')).unwrap_or(rest.len());
+                let first_open = rest[..raw_end].find('(');
                 let mut end = raw_end;
                 while end > 0 {
                     let last = rest[..end].chars().next_back();
                     match last {
                         Some('.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~') => end -= 1,
-                        Some(')') if !rest[..end].contains('(') => end -= 1,
+                        Some(')') if first_open.is_none_or(|p| p >= end) => end -= 1,
                         _ => break,
                     }
                 }

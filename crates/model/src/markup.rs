@@ -44,20 +44,6 @@ pub fn short(url: &str) -> String {
     format!("{cut}…")
 }
 
-/// `<https://…>` or `<https://…|text>`, as (address, text); `None` for anything else, so a `<`
-/// in prose stays as typed.
-fn angle_link(inner: &str) -> Option<(String, String)> {
-    let inner = inner.strip_prefix('<')?.strip_suffix('>')?;
-    let (url, text) = match inner.split_once('|') {
-        Some((u, t)) if !t.trim().is_empty() => (u, t),
-        Some((u, _)) => (u, u),
-        None => (inner, inner),
-    };
-    let ok =
-        (url.starts_with("https://") || url.starts_with("http://")) && url.len() > 8 && !url.chars().any(|c| c.is_whitespace() || c.is_control());
-    ok.then(|| (url.to_string(), text.to_string()))
-}
-
 /// The text of a body as read: markers gone, links as their text, lines kept.
 pub fn plain(body: &str) -> String {
     lines(body)
@@ -252,11 +238,67 @@ pub fn inline(text: &str, names: &[String]) -> Vec<Run> {
     inline_spans(text, names).into_iter().map(|s| s.run).collect()
 }
 
+/// Precomputed single-pass indexes for one line so link scanners stay O(n) on hostile input.
+struct LineIndex {
+    next_gt: Vec<Option<usize>>,
+    matching_paren: Vec<Option<usize>>,
+}
+
+impl LineIndex {
+    fn build(chars: &[(usize, char)]) -> Self {
+        let has_angle = chars.iter().any(|&(_, c)| c == '<');
+        let next_gt = if has_angle {
+            let mut out = vec![None; chars.len()];
+            let mut last_gt = None;
+            for (idx, &(_, c)) in chars.iter().enumerate().rev() {
+                if c == '>' {
+                    last_gt = Some(idx);
+                }
+                out[idx] = last_gt;
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        let has_bracket = chars.iter().any(|&(_, c)| c == '[');
+        let matching_paren = if has_bracket {
+            let mut out = vec![None; chars.len()];
+            let mut stack = Vec::new();
+            for (idx, &(_, c)) in chars.iter().enumerate() {
+                match c {
+                    '(' => stack.push(idx),
+                    ')' => {
+                        if let Some(open) = stack.pop() {
+                            out[open] = Some(idx);
+                        }
+                    }
+                    c if c.is_whitespace() || c.is_control() || matches!(c, '<' | '>') => stack.clear(),
+                    _ => {}
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
+        Self { next_gt, matching_paren }
+    }
+}
+
+struct SpanCtx<'a> {
+    text: &'a str,
+    index: &'a LineIndex,
+    names: &'a [String],
+}
+
 /// Like [`inline`], returning each styled run with its exact source byte ranges (`group` and `inner`).
 pub fn inline_spans(text: &str, names: &[String]) -> Vec<Span> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let index = LineIndex::build(&chars);
+    let ctx = SpanCtx { text, index: &index, names };
     let mut out = Vec::new();
-    parse_spans(text, &chars, names, StyleFlags::default(), None, &mut out);
+    parse_spans(&ctx, &chars, 0, StyleFlags::default(), None, &mut out);
     out
 }
 
@@ -271,39 +313,78 @@ fn starts_address_indexed(chars: &[(usize, char)]) -> bool {
 
 fn address_len_indexed(chars: &[(usize, char)]) -> usize {
     let mut end = chars.iter().position(|&(_, c)| c.is_whitespace() || matches!(c, '<' | '>' | '"')).unwrap_or(chars.len());
+    let first_open = chars[..end].iter().position(|&(_, c)| c == '(');
     loop {
         match chars[..end].last().map(|&(_, c)| c) {
             Some('.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~') => end -= 1,
-            Some(')') if !chars[..end].iter().any(|&(_, c)| c == '(') => end -= 1,
+            Some(')') if first_open.is_none_or(|p| p >= end) => end -= 1,
             _ => break end,
         }
     }
 }
 
-fn match_angle(text: &str, chars: &[(usize, char)], i: usize, end_byte: usize) -> Option<(usize, String, String, std::ops::Range<usize>)> {
+fn match_angle(
+    text: &str,
+    chars: &[(usize, char)],
+    i: usize,
+    base: usize,
+    end_byte: usize,
+    index: &LineIndex,
+) -> Option<(usize, String, String, std::ops::Range<usize>)> {
     if chars[i].1 != '<' || !starts_address_indexed(&chars[i + 1..]) {
         return None;
     }
-    let close = chars[i..].iter().position(|&(_, x)| x == '>').map(|p| p + i)?;
-    let start_b = chars[i].0;
-    let close_end_b = byte_at(chars, close + 1, end_byte);
-    let raw_slice = &text[start_b..close_end_b];
-    let (url, label) = angle_link(raw_slice)?;
-    let inner_range = if let Some(pipe_off) = raw_slice.find('|') {
-        let label_start = start_b + pipe_off + 1;
-        let label_end = close_end_b.saturating_sub(1);
+    let mut j = i + 1;
+    let mut pipe: Option<usize> = None;
+    let mut close: Option<usize> = None;
+    while j < chars.len() {
+        match chars[j].1 {
+            '>' => {
+                close = Some(j);
+                break;
+            }
+            '|' => {
+                pipe = Some(j);
+                let next_global = index.next_gt.get(base + j + 1).copied().flatten()?;
+                if next_global < base + chars.len() {
+                    close = Some(next_global - base);
+                }
+                break;
+            }
+            '<' => return None,
+            c if c.is_whitespace() || c.is_control() => return None,
+            _ => j += 1,
+        }
+    }
+    let close = close?;
+    let url_start_b = chars[i + 1].0;
+    let url_end_b = chars[pipe.unwrap_or(close)].0;
+    let url = &text[url_start_b..url_end_b];
+    if url.len() <= 8 {
+        return None;
+    }
+    let (label, inner_range) = if let Some(pipe_i) = pipe {
+        let label_start = byte_at(chars, pipe_i + 1, end_byte);
+        let label_end = chars[close].0;
         if label_start < label_end && !text[label_start..label_end].trim().is_empty() {
-            label_start..label_end
+            (text[label_start..label_end].to_string(), label_start..label_end)
         } else {
-            (start_b + 1)..(start_b + pipe_off)
+            (url.to_string(), url_start_b..url_end_b)
         }
     } else {
-        (start_b + 1)..close_end_b.saturating_sub(1)
+        (url.to_string(), url_start_b..url_end_b)
     };
-    Some((close + 1, url, label, inner_range))
+    Some((close + 1, url.to_string(), label, inner_range))
 }
 
-fn match_md_link(text: &str, chars: &[(usize, char)], i: usize, end_byte: usize) -> Option<(usize, String, String, std::ops::Range<usize>)> {
+fn match_md_link(
+    text: &str,
+    chars: &[(usize, char)],
+    i: usize,
+    base: usize,
+    end_byte: usize,
+    index: &LineIndex,
+) -> Option<(usize, String, String, std::ops::Range<usize>)> {
     if chars[i].1 != '[' {
         return None;
     }
@@ -311,36 +392,26 @@ fn match_md_link(text: &str, chars: &[(usize, char)], i: usize, end_byte: usize)
     if chars[close_b].1 != ']' || close_b == i + 1 {
         return None;
     }
-    if chars.get(close_b + 1).map(|&(_, c)| c) != Some('(') {
+    let open_paren = close_b + 1;
+    if chars.get(open_paren).map(|&(_, c)| c) != Some('(') {
         return None;
     }
     let url_start_i = close_b + 2;
     if !starts_address_indexed(&chars[url_start_i..]) {
         return None;
     }
-    let mut depth = 1usize;
-    let mut j = url_start_i;
-    while j < chars.len() {
-        match chars[j].1 {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            c if c.is_whitespace() || c.is_control() => return None,
-            _ => {}
-        }
-        j += 1;
+    let close_paren_global = index.matching_paren.get(base + open_paren).copied().flatten()?;
+    if close_paren_global >= base + chars.len() {
+        return None;
     }
-    if depth != 0 || j <= url_start_i {
+    let j = close_paren_global - base;
+    if j <= url_start_i {
         return None;
     }
     let url_start_b = chars[url_start_i].0;
     let url_end_b = byte_at(chars, j, end_byte);
     let url = &text[url_start_b..url_end_b];
-    if url.len() <= 8 || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>')) {
+    if url.len() <= 8 {
         return None;
     }
     let label_start_b = chars[i + 1].0;
@@ -427,13 +498,16 @@ fn match_hash_mention(chars: &[(usize, char)], i: usize, boundary: bool, names: 
 }
 
 fn parse_spans(
-    text: &str,
+    ctx: &SpanCtx<'_>,
     chars: &[(usize, char)],
-    names: &[String],
+    base: usize,
     flags: StyleFlags,
     outer_group: Option<std::ops::Range<usize>>,
     out: &mut Vec<Span>,
 ) {
+    let text = ctx.text;
+    let index = ctx.index;
+    let names = ctx.names;
     let end_byte = chars.last().map_or(0, |&(b, c)| b + c.len_utf8());
     let mut plain_start: Option<usize> = None;
     let flush = |out: &mut Vec<Span>, plain_start: &mut Option<usize>, upto: usize| {
@@ -450,7 +524,9 @@ fn parse_spans(
     while i < chars.len() {
         let (byte_i, c) = chars[i];
         let boundary = i == 0 || !chars[i - 1].1.is_alphanumeric();
-        if let Some((next_i, url, label, inner_range)) = match_angle(text, chars, i, end_byte).or_else(|| match_md_link(text, chars, i, end_byte)) {
+        if let Some((next_i, url, label, inner_range)) =
+            match_angle(text, chars, i, base, end_byte, index).or_else(|| match_md_link(text, chars, i, base, end_byte, index))
+        {
             flush(out, &mut plain_start, byte_i);
             let raw_end = byte_at(chars, next_i, end_byte);
             let channel_link = label.starts_with('#')
@@ -487,7 +563,7 @@ fn parse_spans(
                 flags.apply(&mut run);
                 out.push(Span { group, inner: inner_start..inner_end, run });
             } else {
-                parse_spans(text, &chars[i + len..end], names, flags.with_delim(delim), Some(group), out);
+                parse_spans(ctx, &chars[i + len..end], base + i + len, flags.with_delim(delim), Some(group), out);
             }
             i = end + len;
             continue;
@@ -608,5 +684,35 @@ mod tests {
         assert!(runs.iter().any(|r| r.bold && r.italic && r.text == "both"));
         assert!(runs.iter().any(|r| r.text == "docs" && r.link.as_deref() == Some("https://example.com/d")));
         assert_eq!(super::links(doc), vec!["https://example.com/d"]);
+    }
+
+    #[test]
+    fn pathological_unclosed_links_and_trailing_parens_parse_cleanly() {
+        let trailing_parens = format!("https://example.com/a{}", ")".repeat(20_000));
+        let runs = inline(&trailing_parens, &[]);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].link.as_deref(), Some("https://example.com/a"));
+        assert_eq!(runs[1].text.len(), 20_000);
+
+        let unclosed_angles = "<https://example.com/a".repeat(5_000);
+        let angle_runs = inline(&unclosed_angles, &[]);
+        assert_eq!(angle_runs.iter().map(|r| r.text.len()).sum::<usize>(), unclosed_angles.len());
+
+        let invalid_angles_with_gt = format!("{} >", "<https://example.com/a b ".repeat(5_000));
+        let invalid_runs = inline(&invalid_angles_with_gt, &[]);
+        assert!(invalid_runs.iter().any(|r| r.link.as_deref() == Some("https://example.com/a")));
+
+        let unclosed_md = "[x](https://example.com/a".repeat(5_000);
+        let md_runs = inline(&unclosed_md, &[]);
+        assert_eq!(md_runs.iter().map(|r| r.text.len()).sum::<usize>(), unclosed_md.len());
+
+        let nested_unclosed_md = format!("{})", "[x](https://(".repeat(5_000));
+        let nested_runs = inline(&nested_unclosed_md, &[]);
+        assert!(!nested_runs.is_empty());
+
+        // Balanced parens in a valid Markdown link and an inner valid link after an unclosed outer one.
+        let balanced = inline("[wiki](https://example.com/a_(b)) and [outer](https://x( [inner](https://example.com/y))", &[]);
+        let links: Vec<(&str, &str)> = balanced.iter().filter_map(|r| Some((r.text.as_str(), r.link.as_deref()?))).collect();
+        assert_eq!(links, [("wiki", "https://example.com/a_(b)"), ("https://x(", "https://x("), ("inner", "https://example.com/y")]);
     }
 }
