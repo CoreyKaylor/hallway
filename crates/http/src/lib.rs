@@ -161,7 +161,7 @@ pub trait Transport: Send {
 /// The host of an `https://host/path` URL; empty when there is none.
 pub fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let host = rest.get(..end).unwrap_or_default();
     host.rsplit_once('@').map_or(host, |(_, h)| h)
 }
@@ -315,6 +315,7 @@ mod tests {
         assert_eq!(host_of("https://graph.microsoft.com/v1.0/me"), "graph.microsoft.com");
         assert_eq!(host_of("https://login.microsoftonline.com?x=1"), "login.microsoftonline.com");
         assert_eq!(host_of("http://u:p@localhost:8080/cb"), "localhost:8080");
+        assert_eq!(host_of("https://evil.example\\@graph.microsoft.com/v1.0/me"), "evil.example");
         assert_eq!(host_of("not a url"), "not a url");
     }
 
