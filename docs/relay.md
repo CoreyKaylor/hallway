@@ -32,8 +32,11 @@ a tenant restricts a delegated subscription.
 - **Per-channel stream secrets & key rotation.** Creating a channel (`POST /v1/channels`) requires a
   bearer token from `RELAY_TOKENS` (unless `--allow-unauthenticated` is set for private networks or
   Tailscale). The relay returns a random 256-bit `stream_token` scoped strictly to that channel for
-  SSE streaming, renewal, and deletion. `RELAY_PREVIOUS_SECRET` allows zero-downtime secret
-  rotation.
+  SSE streaming, renewal, and deletion. To rotate `RELAY_SECRET` without dropping active webhooks,
+  move the old value to `RELAY_PREVIOUS_SECRET`, set the new value in `RELAY_SECRET`, and bump
+  `RELAY_KEY_ID` (with `RELAY_PREVIOUS_KEY_ID` set to the old id; if key ids are left at defaults,
+  verification still falls back to `RELAY_PREVIOUS_SECRET`). Once all prior channels have expired or
+  renewed, unset `RELAY_PREVIOUS_SECRET`.
 
 ## Wire protocol (`crates/relay-protocol`)
 

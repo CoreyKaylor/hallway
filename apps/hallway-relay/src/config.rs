@@ -301,7 +301,7 @@ fn build_key_ring(secret: Option<&str>, previous_secret: Option<&str>, key_id: u
             let prev = parse_secret(prev_raw)?;
             KeyRing::with_previous(key_id, current, previous_key_id, prev)
         }
-        None => KeyRing::with_previous(key_id, current.clone(), key_id, current),
+        None => KeyRing::with_id(key_id, current),
     };
     Ok((ring, ephemeral))
 }

@@ -142,7 +142,12 @@ impl std::error::Error for TokenError {}
 impl KeyRing {
     /// Create a key ring with one active secret (`key_id = 1`).
     pub const fn single(secret: HookSecret) -> Self {
-        Self { current_id: 1, current: secret, previous: None }
+        Self::with_id(1, secret)
+    }
+
+    /// Create a key ring with one active secret and explicit `current_id`.
+    pub const fn with_id(current_id: u8, current: HookSecret) -> Self {
+        Self { current_id, current, previous: None }
     }
 
     /// Create a key ring supporting verification with a previous secret during rotation.
@@ -174,9 +179,21 @@ impl KeyRing {
             return Err(TokenError::UnsupportedVersion);
         }
         let key_id = raw[1];
-        let secret = self.secret_for(key_id).ok_or(TokenError::UnknownKey)?;
-        let expected = compute_mac(secret, &raw[..PAYLOAD_LEN]);
-        if !bool::from(expected.ct_eq(&raw[PAYLOAD_LEN..])) {
+        let payload = &raw[..PAYLOAD_LEN];
+        let tag = &raw[PAYLOAD_LEN..];
+        let verified = if key_id == self.current_id {
+            let current_ok = bool::from(compute_mac(&self.current, payload).ct_eq(tag));
+            // Fall back to the previous secret when operators rotate `RELAY_SECRET` ->
+            // `RELAY_PREVIOUS_SECRET` without bumping `RELAY_KEY_ID` / `RELAY_PREVIOUS_KEY_ID`.
+            current_ok || self.previous.as_ref().is_some_and(|(_, prev)| bool::from(compute_mac(prev, payload).ct_eq(tag)))
+        } else if let Some((prev_id, ref prev)) = self.previous
+            && prev_id == key_id
+        {
+            bool::from(compute_mac(prev, payload).ct_eq(tag))
+        } else {
+            return Err(TokenError::UnknownKey);
+        };
+        if !verified {
             return Err(TokenError::InvalidSignature);
         }
         let mut cid = [0u8; 16];
@@ -189,18 +206,6 @@ impl KeyRing {
             return Err(TokenError::Expired);
         }
         Ok(VerifiedHook { channel_id: ChannelId::from_bytes(cid), expires_at, key_id })
-    }
-
-    fn secret_for(&self, key_id: u8) -> Option<&HookSecret> {
-        if key_id == self.current_id {
-            return Some(&self.current);
-        }
-        if let Some((prev_id, ref prev)) = self.previous
-            && prev_id == key_id
-        {
-            return Some(prev);
-        }
-        None
     }
 }
 
@@ -309,6 +314,17 @@ mod tests {
         assert_eq!(v_old.key_id, 1);
         assert_eq!(v_new.channel_id, cid);
         assert_eq!(v_new.key_id, 2);
+
+        // Rotating RELAY_SECRET -> RELAY_PREVIOUS_SECRET without bumping RELAY_KEY_ID /
+        // RELAY_PREVIOUS_KEY_ID (defaults: current_id = 1, previous_id = 0) must still verify
+        // existing tokens signed with the previous secret under key_id = 1.
+        let default_ids_ring = KeyRing::with_previous(1, HookSecret::from_bytes([0x22; 32]), 0, HookSecret::from_bytes([0x11; 32]));
+        let v_fallback = default_ids_ring.verify(&old_tok, now).expect("previous secret fallback verifies");
+        assert_eq!(v_fallback.channel_id, cid);
+        let new_default_tok = default_ids_ring.sign(cid, expires);
+        assert_eq!(default_ids_ring.verify(&new_default_tok, now).expect("new key verifies").channel_id, cid);
+        // Unrelated key_id still fails with UnknownKey.
+        assert_eq!(default_ids_ring.verify(&new_tok, now), Err(TokenError::UnknownKey));
     }
 
     #[test]
