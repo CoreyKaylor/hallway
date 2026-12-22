@@ -175,7 +175,7 @@ impl<B: Backend> Tools for AppTools<B> {
                 "journal",
                 "Journal",
                 "The commands run so far, replayable.",
-                object(json!({"redact": {"type": "boolean", "description": "Hide message text (default false)"}}), &[]),
+                object(json!({"redact": {"type": "boolean", "description": "Hide message text and sensitive fields (default true)"}}), &[]),
                 Effect::ReadOnly,
             ),
             tool(
@@ -265,7 +265,10 @@ impl<B: Backend> Tools for AppTools<B> {
                 }
                 self.json("engine.execute", json!({"command": "chat.sendFile", "params": params}))
             }
-            "journal" => self.json("engine.journal", json!({"redact": get("redact")})),
+            "journal" => {
+                let redact = args.get("redact").and_then(Value::as_bool).unwrap_or(true);
+                self.json("engine.journal", json!({"redact": redact}))
+            }
             "save_journal" => self.save_journal(args),
             "load_scenario" => self.load_scenario(args),
             _ => text_result(format!("unknown tool {name}"), true),
@@ -326,6 +329,8 @@ mod tests {
         assert_ne!(r["result"]["isError"], true, "{r}");
         let state = call(&mut s, 6, "tools/call", json!({"name": "inspect", "arguments": {}}));
         assert!(text(&state).contains("from an agent"));
+        let journal = call(&mut s, 7, "tools/call", json!({"name": "journal", "arguments": {}}));
+        assert!(!text(&journal).contains("from an agent"), "MCP journal defaults to redacting message text: {journal}");
     }
 
     #[test]

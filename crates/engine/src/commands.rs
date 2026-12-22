@@ -1128,11 +1128,14 @@ fn run_attach(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
         return Err(CommandError("`name` must be a file name, without folders".into()));
     }
     let data = str_param(p, "data")?;
-    if data.len() > MAX_FILE / 3 * 4 + 4 {
+    if data.len() > MAX_FILE.div_ceil(3) * 4 {
         return Err(CommandError(format!("files over {} MB can't be shared here", MAX_FILE >> 20)));
     }
     let bytes =
         base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| CommandError("`data` must be the file's bytes in base64".into()))?;
+    if bytes.len() > MAX_FILE {
+        return Err(CommandError(format!("files over {} MB can't be shared here", MAX_FILE >> 20)));
+    }
     let mime = hallway_model::inline_image_mime(&name).map(str::to_string);
     let inline_image = mime.is_some() && bytes.len() <= hallway_model::MAX_INLINE_IMAGE_BYTES;
     let state = s.state_mut();
@@ -2445,11 +2448,14 @@ fn run_send_file(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
         return Err(CommandError("`name` must be a file name, without folders".into()));
     }
     let data = str_param(p, "data")?;
-    if data.len() > MAX_FILE / 3 * 4 + 4 {
+    if data.len() > MAX_FILE.div_ceil(3) * 4 {
         return Err(CommandError(format!("files over {} MB can't be shared here", MAX_FILE >> 20)));
     }
     let bytes =
         base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| CommandError("`data` must be the file's bytes in base64".into()))?;
+    if bytes.len() > MAX_FILE {
+        return Err(CommandError(format!("files over {} MB can't be shared here", MAX_FILE >> 20)));
+    }
     let text = opt_str(p, "text")?.unwrap_or_default().trim().to_string();
     let reply_to = match opt_str(p, "replyTo")? {
         Some(r) => Some(message_arg(s, &conv, &json!({"message": r}))?),

@@ -96,11 +96,29 @@ fn journal_replays_to_the_same_view() {
 #[test]
 fn redacted_journal_hides_text_but_keeps_commands() {
     let mut h = Harness::new("new-user");
-    h.run("composer.setText", json!({"text": "secret plans"}));
+    h.run("composer.setText", json!({"text": "secret plans", "extra": "unknown-secret"}));
+    let secret_b64 = "VE9QX1NFQ1JFVF9LRVk="; // "TOP_SECRET_KEY"
+    h.run("chat.sendFile", json!({"name": "id_rsa", "data": secret_b64, "text": "private caption"}));
+    let people =
+        h.provider.scenario().people.iter().filter(|p| p.id != h.provider.scenario().me).take(1).map(|p| p.id.to_string()).collect::<Vec<_>>();
+    h.run("chat.start", json!({"people": people}));
+
+    // Even unredacted journals must never retain uploaded file bytes.
+    let raw = serde_json::to_string(&h.session.journal(false)).unwrap();
+    assert!(!raw.contains(secret_b64), "unredacted journal leaked file bytes: {raw}");
+
     let j = h.session.journal(true);
     let text = serde_json::to_string(&j).unwrap();
     assert!(!text.contains("secret plans"));
+    assert!(!text.contains("unknown-secret"), "unknown extra keys must be redacted");
+    assert!(!text.contains("id_rsa"), "file name must be redacted");
+    assert!(!text.contains("private caption"), "caption must be redacted");
+    assert!(!text.contains(secret_b64), "file bytes must never appear");
+    if let Some(pid) = people.first() {
+        assert!(!text.contains(pid), "people array entries must be redacted: {text}");
+    }
     assert!(text.contains("composer.setText"));
+    assert!(text.contains("chat.sendFile"));
 }
 
 #[test]

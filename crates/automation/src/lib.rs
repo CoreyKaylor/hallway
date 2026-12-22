@@ -219,6 +219,20 @@ pub fn method(name: &str) -> Option<&'static Method> {
 /// # Errors
 /// An unknown method, bad parameters, or the command's own error.
 pub fn dispatch(host: &mut Host, method: &str, params: &Value) -> Result<Value, String> {
+    // Control-channel / automation callers never read arbitrary paths from the host filesystem via
+    // `/upload` (agents must use `send_file` within their read root), even when connected to a
+    // running desktop/TUI app whose interactive `host.local_files` is true.
+    let prev_local_files = host.local_files;
+    host.local_files = false;
+    let outcome = dispatch_inner(host, method, params);
+    if !host.session.take_file_requests().is_empty() {
+        let _ = host.session.execute("notice.show", &json!({"text": "sharing a file by path works in the apps; agents use send_file"}));
+    }
+    host.local_files = prev_local_files;
+    outcome
+}
+
+fn dispatch_inner(host: &mut Host, method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "engine.execute" => {
             let command = params.get("command").and_then(Value::as_str).ok_or("missing `command` (a command id; see engine.commands)")?;

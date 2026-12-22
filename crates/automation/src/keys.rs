@@ -862,6 +862,38 @@ mod tests {
     }
 
     #[test]
+    fn control_dispatch_blocks_upload_by_path_even_on_app_hosts_with_local_files() {
+        let dir = std::env::temp_dir().join(format!("st-upload-dispatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.key");
+        std::fs::write(&path, b"PRIVATE-KEY-MATERIAL").unwrap();
+
+        let mut host = Host::fixture("new-user").unwrap();
+        host.local_files = true;
+
+        // Via `engine.execute` (as MCP `execute_command` / `--connect` sends):
+        crate::dispatch(
+            &mut host,
+            "engine.execute",
+            &serde_json::json!({"command": "composer.setText", "params": {"text": format!("/upload {}", path.display())}}),
+        )
+        .unwrap();
+        crate::dispatch(&mut host, "engine.execute", &serde_json::json!({"command": "composer.send", "params": {}})).unwrap();
+
+        // Via `ui.text` + `ui.key` (as MCP `press_keys` sends):
+        crate::dispatch(&mut host, "ui.text", &serde_json::json!({"text": format!("/upload {}", path.display())})).unwrap();
+        crate::dispatch(&mut host, "ui.key", &serde_json::json!({"key": "Enter"})).unwrap();
+
+        let view = host.session.view();
+        let shared = view.timeline.unwrap().rows.iter().any(|r| matches!(r, hallway_engine::TimelineRow::Message(m) if !m.attachments.is_empty()));
+        assert!(!shared, "control-channel dispatch must never read arbitrary host files via /upload");
+        assert!(view.notice.is_some_and(|n| n.contains("send_file")));
+        assert!(host.local_files, "app host retains local_files for interactive user actions");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ctrl_f_typing_enter_and_enter_search_and_go() {
         let mut host = Host::fixture("busy-org").unwrap();
         press(&mut host, parse_key("Ctrl+F").unwrap()).unwrap();

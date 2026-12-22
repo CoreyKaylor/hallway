@@ -207,7 +207,8 @@ impl Session {
         }
     }
 
-    fn record(&mut self, command: &str, params: Value) {
+    fn record(&mut self, command: &str, mut params: Value) {
+        strip_journal_blobs(&mut params);
         self.journal.push_back(JournalEntry { seq: self.next_seq, command: command.into(), params });
         self.next_seq += 1;
         while self.journal.len() > MAX_JOURNAL {
@@ -602,18 +603,103 @@ impl Session {
     }
 }
 
-const REDACTED_KEYS: [&str; 4] = ["text", "body", "query", "name"];
+/// Parameter keys that carry only structural/UI state (never message text, file bytes, URLs,
+/// names, people, tokens, or arbitrary extra data) and stay readable in redacted journals.
+const SAFE_JOURNAL_KEYS: &[&str] = &[
+    "activity",
+    "all",
+    "autoJoin",
+    "channelEdits",
+    "clear",
+    "collapsed",
+    "compact",
+    "confirm",
+    "delta",
+    "density",
+    "direction",
+    "enabled",
+    "expiry",
+    "extend",
+    "focus",
+    "focused",
+    "format",
+    "height",
+    "index",
+    "kind",
+    "limit",
+    "mark",
+    "mode",
+    "muted",
+    "on",
+    "open",
+    "order",
+    "page",
+    "pane",
+    "presence",
+    "preset",
+    "redact",
+    "reset",
+    "scale",
+    "scope",
+    "starred",
+    "step",
+    "style",
+    "tab",
+    "theme",
+    "toggle",
+    "visible",
+    "width",
+    "zoom",
+];
 
-fn redact_params(v: &mut Value) {
-    if let Value::Object(map) = v {
-        for (k, val) in map.iter_mut() {
-            if let Value::String(s) = val
-                && REDACTED_KEYS.contains(&k.as_str())
-            {
-                *val = Value::String(format!("<redacted: {} characters>", s.chars().count()));
-            } else {
-                redact_params(val);
+/// Strip raw base64 file payloads (`data`) before storing a command in the in-memory journal so
+/// uploaded file bytes are neither retained in memory nor exposed by `engine.journal`.
+fn strip_journal_blobs(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if k == "data" {
+                    let len = val.as_str().map_or(0, str::len);
+                    *val = Value::String(format!("<omitted: {len} base64 chars>"));
+                } else {
+                    strip_journal_blobs(val);
+                }
             }
         }
+        Value::Array(items) => {
+            for item in items {
+                strip_journal_blobs(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_params(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if SAFE_JOURNAL_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                redact_value(val);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_value(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *val = Value::String(format!("<redacted: {} characters>", s.chars().count()));
+        }
+        Value::Object(_) | Value::Array(_) => redact_params(val),
+        _ => {}
     }
 }
