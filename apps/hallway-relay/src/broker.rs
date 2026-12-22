@@ -83,10 +83,12 @@ pub trait Broker: Send + Sync {
         &self,
         id: ChannelId,
         owner_hash: Option<[u8; 32]>,
+        user_id: Option<String>,
         stream_token_hash: [u8; 32],
         expires_at: DateTime<Utc>,
     ) -> Result<(), BrokerError>;
     fn authorize(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError>;
+    fn channel_user(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<Option<String>, BrokerError>;
     fn renew(&self, id: ChannelId, stream_token_hash: &[u8; 32], new_expiry: DateTime<Utc>) -> Result<(), BrokerError>;
     fn remove(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError>;
     fn set_watched(&self, id: ChannelId, stream_token_hash: &[u8; 32], conversations: Vec<String>) -> Result<usize, BrokerError>;
@@ -122,6 +124,7 @@ pub struct InMemoryBroker {
 
 struct ChannelSlot {
     owner_hash: Option<[u8; 32]>,
+    user_id: Option<String>,
     stream_token_hash: [u8; 32],
     expires_at: RwLock<DateTime<Utc>>,
     ring: Mutex<RingState>,
@@ -285,6 +288,7 @@ impl Broker for InMemoryBroker {
         &self,
         id: ChannelId,
         owner_hash: Option<[u8; 32]>,
+        user_id: Option<String>,
         stream_token_hash: [u8; 32],
         expires_at: DateTime<Utc>,
     ) -> Result<(), BrokerError> {
@@ -305,6 +309,7 @@ impl Broker for InMemoryBroker {
         let (tx, _rx) = broadcast::channel(self.cfg.ring_capacity.clamp(16, 128));
         let slot = Arc::new(ChannelSlot {
             owner_hash,
+            user_id,
             stream_token_hash,
             expires_at: RwLock::new(expires_at),
             ring: Mutex::new(RingState {
@@ -340,6 +345,10 @@ impl Broker for InMemoryBroker {
 
     fn authorize(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError> {
         self.get_authorized(&id, stream_token_hash).map(|_| ())
+    }
+
+    fn channel_user(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<Option<String>, BrokerError> {
+        self.get_authorized(&id, stream_token_hash).map(|slot| slot.user_id.clone())
     }
 
     fn renew(&self, id: ChannelId, stream_token_hash: &[u8; 32], new_expiry: DateTime<Utc>) -> Result<(), BrokerError> {
@@ -566,7 +575,7 @@ mod tests {
         let now = Utc::now();
         let tok = [0x11; 32];
         let id1 = ChannelId::from_bytes([1; 16]);
-        broker.register(id1, Some([0xaa; 32]), tok, now + ChronoDuration::seconds(10)).unwrap();
+        broker.register(id1, Some([0xaa; 32]), None, tok, now + ChronoDuration::seconds(10)).unwrap();
         let mut sub1 = broker.subscribe(id1, &tok, None).unwrap();
 
         // Sweeping past expiry evicts the channel AND tells the live SSE subscriber to reconnect.
@@ -576,7 +585,7 @@ mod tests {
 
         // Explicit removal also tells the live SSE subscriber to reconnect.
         let id2 = ChannelId::from_bytes([2; 16]);
-        broker.register(id2, Some([0xaa; 32]), tok, now + ChronoDuration::hours(1)).unwrap();
+        broker.register(id2, Some([0xaa; 32]), None, tok, now + ChronoDuration::hours(1)).unwrap();
         let mut sub2 = broker.subscribe(id2, &tok, None).unwrap();
         broker.remove(id2, &tok).unwrap();
         assert!(matches!(sub2.receiver.try_recv(), Ok(BrokerEvent::Reconnect { reason }) if reason == "channel_removed"));

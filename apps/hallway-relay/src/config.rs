@@ -14,6 +14,9 @@ const MAX_CHANNEL_TTL_SECS: u64 = 7 * 24 * 3600;
 const MIN_GRAPH_SUB_TTL_MINS: u64 = 15;
 const MAX_GRAPH_SUB_TTL_MINS: u64 = 4200;
 const DEFAULT_GRAPH_BASE_URL: &str = "https://graph.microsoft.com/v1.0";
+/// Hallway's built-in multi-tenant public client ID, accepted alongside `RELAY_CLIENT_ID` when
+/// `RELAY_ALLOWED_CLIENT_IDS` is not explicitly restricted.
+const BUILT_IN_HALLWAY_CLIENT_ID: &str = "4723e714-8e6b-4f5b-bd99-78215015d82c";
 
 /// CLI arguments (every option can also be supplied via `RELAY_*` environment variables).
 #[derive(Parser, Debug, Clone)]
@@ -133,6 +136,11 @@ pub struct RelayArgs {
     /// Maximum number of watched conversation IDs a single client channel may register.
     #[arg(long, env = "RELAY_MAX_WATCHED_PER_CHANNEL", default_value_t = 500)]
     pub max_watched_per_channel: usize,
+
+    /// Comma-separated Entra client application IDs whose OIDC `id_token` audiences are accepted
+    /// in org fan-out mode. Defaults to `RELAY_CLIENT_ID` plus Hallway's built-in client ID.
+    #[arg(long, env = "RELAY_ALLOWED_CLIENT_IDS", value_delimiter = ',')]
+    pub allowed_client_ids: Vec<String>,
 }
 
 /// Optional org-wide Microsoft Graph application credentials for tenant-level poke fan-out.
@@ -144,6 +152,8 @@ pub struct OrgGraphConfig {
     pub sub_ttl: Duration,
     pub graph_base_url: String,
     pub token_url: String,
+    pub jwks_url: String,
+    pub allowed_client_ids: Vec<String>,
 }
 
 impl std::fmt::Debug for OrgGraphConfig {
@@ -155,6 +165,8 @@ impl std::fmt::Debug for OrgGraphConfig {
             .field("sub_ttl", &self.sub_ttl)
             .field("graph_base_url", &self.graph_base_url)
             .field("token_url", &self.token_url)
+            .field("jwks_url", &self.jwks_url)
+            .field("allowed_client_ids", &self.allowed_client_ids)
             .finish()
     }
 }
@@ -229,8 +241,13 @@ impl RelayArgs {
         let ttl_secs = self.channel_ttl_seconds.clamp(MIN_CHANNEL_TTL_SECS, MAX_CHANNEL_TTL_SECS);
         let cors_origins: Vec<String> = self.cors_origins.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
 
-        let org_graph =
-            build_org_graph(self.tenant_id.as_deref(), self.client_id.as_deref(), self.client_secret.as_deref(), self.graph_sub_ttl_minutes)?;
+        let org_graph = build_org_graph(
+            self.tenant_id.as_deref(),
+            self.client_id.as_deref(),
+            self.client_secret.as_deref(),
+            self.graph_sub_ttl_minutes,
+            &self.allowed_client_ids,
+        )?;
 
         Ok(RelayConfig {
             listen: self.listen,
@@ -264,6 +281,7 @@ fn build_org_graph(
     client_id: Option<&str>,
     client_secret: Option<&str>,
     sub_ttl_minutes: u64,
+    allowed_client_ids: &[String],
 ) -> Result<Option<OrgGraphConfig>, String> {
     let norm = |opt: Option<&str>| opt.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     match (norm(tenant_id), norm(client_id), norm(client_secret)) {
@@ -271,6 +289,14 @@ fn build_org_graph(
         (Some(tenant_id), Some(client_id), Some(client_secret)) => {
             let mins = sub_ttl_minutes.clamp(MIN_GRAPH_SUB_TTL_MINS, MAX_GRAPH_SUB_TTL_MINS);
             let token_url = format!("https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token");
+            let jwks_url = format!("https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys");
+            let mut audiences: Vec<String> = allowed_client_ids.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if audiences.is_empty() {
+                audiences.push(client_id.clone());
+                if !client_id.eq_ignore_ascii_case(BUILT_IN_HALLWAY_CLIENT_ID) {
+                    audiences.push(BUILT_IN_HALLWAY_CLIENT_ID.to_string());
+                }
+            }
             Ok(Some(OrgGraphConfig {
                 tenant_id,
                 client_id,
@@ -278,6 +304,8 @@ fn build_org_graph(
                 sub_ttl: Duration::from_secs(mins * 60),
                 graph_base_url: DEFAULT_GRAPH_BASE_URL.to_string(),
                 token_url,
+                jwks_url,
+                allowed_client_ids: audiences,
             }))
         }
         _ => Err("RELAY_TENANT_ID, RELAY_CLIENT_ID, and RELAY_CLIENT_SECRET must all be set together to enable org fan-out".to_string()),

@@ -355,7 +355,13 @@ async fn end_to_end_native_relay_feed_drives_graph_provider_and_session() {
 
         let seen = transport.seen.clone();
         let feed = NativeRelayFeed::connect(RelayClientConfig { url: base_url, token: Some("e2e-token".into()) });
-        let tokens = Tokens { access_token: "tok".into(), refresh_token: None, expires_at: now + ChronoDuration::hours(1), scope: String::new() };
+        let tokens = Tokens {
+            access_token: "tok".into(),
+            refresh_token: None,
+            id_token: None,
+            expires_at: now + ChronoDuration::hours(1),
+            scope: String::new(),
+        };
         let mut provider = GraphProvider::new(
             Config::new("client-1"),
             Some(tokens),
@@ -457,7 +463,8 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
     use axum::routing::{delete as axum_delete, get as axum_get, post as axum_post};
     use axum::{Json, Router};
     use hallway_relay::config::OrgGraphConfig;
-    use hallway_relay_protocol::{PokePayload, WatchConversationsRequest};
+    use hallway_relay_protocol::validation::TestIssuer;
+    use hallway_relay_protocol::{CreateChannelRequest, PokePayload, WatchConversationsRequest};
     use serde_json::json;
 
     #[derive(Default)]
@@ -466,8 +473,18 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
         deleted: Mutex<Vec<String>>,
     }
 
+    let issuer = TestIssuer::new([0x31; 32], "kid-org-1").expect("test issuer");
+    let impostor = TestIssuer::new([0x99; 32], "kid-org-1").expect("impostor issuer");
+    let jwks_json = issuer.jwks();
+    let now = chrono::Utc::now();
+    let user_a_token = issuer.sign(&TestIssuer::user_claims("client-1", "tenant-1", "user-a", now)).expect("sign a");
+    let user_b_token = issuer.sign(&TestIssuer::user_claims("client-1", "tenant-1", "user-b", now)).expect("sign b");
+    let forged_token = impostor.sign(&TestIssuer::user_claims("client-1", "tenant-1", "user-b", now)).expect("forged");
+    let wrong_tenant_token = issuer.sign(&TestIssuer::user_claims("client-1", "other-tenant", "user-a", now)).expect("wrong tid");
+
     let mock = Arc::new(MockGraph::default());
     let mock_router = Router::new()
+        .route("/discovery/v2.0/keys", axum_get(move || async move { jwks_json.clone() }))
         .route("/oauth2/v2.0/token", axum_post(|| async { Json(json!({"access_token": "mock-app-token", "expires_in": 3600})) }))
         .route(
             "/v1.0/subscriptions",
@@ -491,6 +508,22 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
                 StatusCode::NO_CONTENT
             }),
         )
+        .route(
+            "/v1.0/teams/{team}/channels/{chan}/members",
+            axum_get(|AxumPath((team, chan)): AxumPath<(String, String)>| async move {
+                if team == "t1" && chan == "c1" {
+                    Json(json!({"value": [{"userId": "user-a"}, {"userId": "user-b"}]}))
+                } else {
+                    Json(json!({"value": []}))
+                }
+            }),
+        )
+        .route(
+            "/v1.0/chats/{chat}/members",
+            axum_get(|AxumPath(chat): AxumPath<String>| async move {
+                if chat == "19:boss_hr@unq.gbl.spaces" { Json(json!({"value": [{"userId": "user-b"}]})) } else { Json(json!({"value": []})) }
+            }),
+        )
         .with_state(Arc::clone(&mock));
 
     let mock_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock graph");
@@ -507,6 +540,8 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
         sub_ttl: Duration::from_secs(3600),
         graph_base_url: format!("http://{mock_addr}/v1.0"),
         token_url: format!("http://{mock_addr}/oauth2/v2.0/token"),
+        jwks_url: format!("http://{mock_addr}/discovery/v2.0/keys"),
+        allowed_client_ids: vec!["client-1".into()],
     });
     let relay = RunningRelay::start(cfg).await;
 
@@ -535,13 +570,27 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
         assert_eq!(val.status().as_u16(), 200);
         assert_eq!(val.body_mut().read_to_string().expect("body"), "tenant-ok");
 
-        // Two separate users register channels and both watch the same shared channel `t1/c1`.
-        let register = || -> CreateChannelResponse {
+        // Org fan-out rejects channel creation without a verified Entra identity token.
+        for bad_id in [None, Some(forged_token), Some(wrong_tenant_token)] {
+            let body = serde_json::to_string(&CreateChannelRequest { ttl_seconds: None, identity_token: bad_id }).expect("json");
+            let resp = agent
+                .post(format!("{base_url}/v1/channels"))
+                .header("Authorization", "Bearer org-token")
+                .header("Content-Type", "application/json")
+                .send(body.as_str())
+                .expect("create bad");
+            assert_eq!(resp.status().as_u16(), 401, "missing/forged/wrong-tenant id_token must be refused");
+        }
+
+        // User A (member of t1/c1 ONLY) attempts to watch BOTH t1/c1 AND private chat 19:boss_hr@unq.gbl.spaces.
+        // User B (member of BOTH) watches both.
+        let register = |id_token: String, convs: Vec<String>| -> CreateChannelResponse {
+            let body = serde_json::to_string(&CreateChannelRequest { ttl_seconds: None, identity_token: Some(id_token) }).expect("json");
             let mut resp = agent
                 .post(format!("{base_url}/v1/channels"))
                 .header("Authorization", "Bearer org-token")
                 .header("Content-Type", "application/json")
-                .send("{}")
+                .send(body.as_str())
                 .expect("create");
             assert_eq!(resp.status().as_u16(), 201);
             let ch: CreateChannelResponse = serde_json::from_str(&resp.body_mut().read_to_string().expect("json")).expect("parse");
@@ -550,21 +599,45 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
                 .put(format!("{base_url}/v1/channels/{}/watch", ch.channel_id))
                 .header("Authorization", format!("Bearer {}", ch.stream_token))
                 .header("Content-Type", "application/json")
-                .send(serde_json::to_string(&WatchConversationsRequest { conversations: vec!["t1/c1".into()] }).expect("json").as_str())
+                .send(serde_json::to_string(&WatchConversationsRequest { conversations: convs }).expect("json").as_str())
                 .expect("watch");
             assert_eq!(watch.status().as_u16(), 204);
             ch
         };
-        let ch1 = register();
-        let ch2 = register();
+        let ch_a = register(user_a_token, vec!["t1/c1".into(), "19:boss_hr@unq.gbl.spaces".into()]);
+        let ch_b = register(user_b_token, vec!["t1/c1".into(), "19:boss_hr@unq.gbl.spaces".into()]);
 
-        let mut sse1 =
-            agent.get(format!("{base_url}{}", ch1.stream_url)).header("Authorization", format!("Bearer {}", ch1.stream_token)).call().expect("sse1");
-        let mut sse2 =
-            agent.get(format!("{base_url}{}", ch2.stream_url)).header("Authorization", format!("Bearer {}", ch2.stream_token)).call().expect("sse2");
+        let mut sse_a = agent
+            .get(format!("{base_url}{}", ch_a.stream_url))
+            .header("Authorization", format!("Bearer {}", ch_a.stream_token))
+            .call()
+            .expect("sse_a");
+        let mut sse_b = agent
+            .get(format!("{base_url}{}", ch_b.stream_url))
+            .header("Authorization", format!("Bearer {}", ch_b.stream_token))
+            .call()
+            .expect("sse_b");
 
-        // Single Graph webhook delivery fans out `event: poke` to BOTH clients watching `t1/c1`.
-        let envelope = GraphNotificationEnvelope {
+        // 1. Webhook for private 1:1 chat `19:boss_hr@unq.gbl.spaces` MUST go ONLY to User B, never User A.
+        let secret_env = GraphNotificationEnvelope {
+            value: vec![GraphNotification {
+                subscription_id: "sub-live-1".into(),
+                client_state: Some(client_state.clone()),
+                change_type: Some("created".into()),
+                resource: Some("chats('19:boss_hr@unq.gbl.spaces')/messages('m-secret')".into()),
+                ..GraphNotification::default()
+            }],
+            validation_tokens: Vec::new(),
+        };
+        let hook1 = agent
+            .post(&tenant_hook_url)
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_string(&secret_env).expect("json").as_str())
+            .expect("post secret hook");
+        assert_eq!(hook1.status().as_u16(), 202);
+
+        // 2. Webhook for shared channel `t1/c1` goes to BOTH User A and User B.
+        let shared_env = GraphNotificationEnvelope {
             value: vec![GraphNotification {
                 subscription_id: "sub-live-2".into(),
                 client_state: Some(client_state),
@@ -574,20 +647,25 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
             }],
             validation_tokens: Vec::new(),
         };
-        let hook = agent
+        let hook2 = agent
             .post(&tenant_hook_url)
             .header("Content-Type", "application/json")
-            .send(serde_json::to_string(&envelope).expect("json").as_str())
-            .expect("post tenant hook");
-        assert_eq!(hook.status().as_u16(), 202);
+            .send(serde_json::to_string(&shared_env).expect("json").as_str())
+            .expect("post shared hook");
+        assert_eq!(hook2.status().as_u16(), 202);
 
-        for sse in [&mut sse1, &mut sse2] {
-            let frames = read_sse_frames(sse, 1);
-            assert_eq!(frames[0].event.as_deref(), Some("poke"));
-            let poke: PokePayload = serde_json::from_str(&frames[0].data).expect("poke json");
-            assert_eq!(poke.conversation, "t1/c1");
-            assert_eq!(poke.change_type.as_deref(), Some("created"));
-        }
+        // User B receives BOTH pokes in order: first the private chat, then t1/c1.
+        let b_frames = read_sse_frames(&mut sse_b, 2);
+        let b_pokes: Vec<PokePayload> = b_frames.iter().map(|f| serde_json::from_str(&f.data).expect("poke")).collect();
+        assert_eq!(b_pokes[0].conversation, "19:boss_hr@unq.gbl.spaces");
+        assert_eq!(b_pokes[1].conversation, "t1/c1");
+
+        // User A's VERY FIRST frame is t1/c1 — the unauthorized private chat poke was NEVER delivered.
+        let a_frames = read_sse_frames(&mut sse_a, 1);
+        assert_eq!(a_frames[0].event.as_deref(), Some("poke"));
+        let a_poke: PokePayload = serde_json::from_str(&a_frames[0].data).expect("poke json");
+        assert_eq!(a_poke.conversation, "t1/c1");
+        assert_eq!(a_poke.change_type.as_deref(), Some("created"));
     })
     .await;
 

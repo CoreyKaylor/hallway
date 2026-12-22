@@ -110,6 +110,9 @@ pub trait RelayFeed: Send {
     fn poll(&mut self) -> Vec<RelayInput>;
     /// Tell an org fan-out relay which canonical conversation IDs this client wants pokes for.
     fn set_watched(&mut self, _conversations: Vec<String>) {}
+    /// Supply the signed-in user's Microsoft Entra OpenID Connect `id_token` (proves user identity
+    /// to an org fan-out relay; never a Microsoft Graph access token).
+    fn set_identity_token(&mut self, _token: Option<String>) {}
 }
 
 /// Live relay diagnostic state surfaced to settings and diagnostics.
@@ -173,6 +176,7 @@ pub(super) struct RelayState {
     presence_covered: Vec<String>,
     presence_dirty_since: Option<DateTime<Utc>>,
     watched_sent: Vec<String>,
+    identity_token_sent: Option<String>,
     last_poke_check: HashMap<ConversationId, DateTime<Utc>>,
     recheck_pokes: HashSet<ConversationId>,
     last_poke_chats_at: Option<DateTime<Utc>>,
@@ -191,6 +195,7 @@ impl RelayState {
         self.had_disconnect = false;
         self.reconnecting = None;
         self.watched_sent.clear();
+        self.identity_token_sent = None;
         self.last_poke_check.clear();
         self.recheck_pokes.clear();
         self.last_poke_chats_at = None;
@@ -267,6 +272,7 @@ impl GraphProvider {
     #[must_use]
     pub fn with_relay(mut self, feed: Box<dyn RelayFeed>, crypto_seed: [u8; 32]) -> Self {
         self.relay.attach(feed, crypto_seed);
+        self.sync_relay_identity_token();
         self
     }
 
@@ -287,7 +293,20 @@ impl GraphProvider {
         }
     }
 
+    fn sync_relay_identity_token(&mut self) {
+        let current = self.tokens.as_ref().and_then(|t| t.id_token.as_deref());
+        if self.relay.identity_token_sent.as_deref() == current {
+            return;
+        }
+        let next = current.map(str::to_string);
+        self.relay.identity_token_sent = next.clone();
+        if let Some(feed) = self.relay.feed.as_mut() {
+            feed.set_identity_token(next);
+        }
+    }
+
     pub(super) fn poll_relay(&mut self) {
+        self.sync_relay_identity_token();
         let inputs = match self.relay.feed.as_mut() {
             Some(feed) => feed.poll(),
             None => return,

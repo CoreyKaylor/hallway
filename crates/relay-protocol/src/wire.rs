@@ -22,6 +22,11 @@ pub struct CreateChannelRequest {
     /// Requested channel lifetime in seconds; the relay clamps this to its configured bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u64>,
+    /// OpenID Connect `id_token` JWT proving the signed-in Microsoft Entra user (`oid` / `tid`).
+    /// Required by relays running in org fan-out mode so watched conversations can be checked
+    /// against Microsoft Graph membership. Never a Microsoft Graph access token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_token: Option<String>,
 }
 
 /// Response body from `POST /v1/channels`.

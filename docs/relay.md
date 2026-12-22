@@ -11,9 +11,11 @@ a tenant restricts a delegated subscription.
 
 ## Security model
 
-- **Zero Microsoft credentials on the relay.** Hallway never sends Microsoft OAuth tokens to the
-  relay and never relaxes `MicrosoftOnly`. The client registers, renews, and deletes subscriptions
-  directly against `graph.microsoft.com/v1.0/subscriptions`.
+- **Zero Microsoft Graph access tokens on the relay.** Hallway never sends Microsoft Graph access
+  or refresh tokens to the relay and never relaxes `MicrosoftOnly`. The client registers, renews,
+  and deletes delegated subscriptions directly against `graph.microsoft.com/v1.0/subscriptions`.
+  In org fan-out mode only, clients prove their Entra user identity (`oid`) to the relay with an
+  OpenID Connect `id_token` (signed by Microsoft Entra ID; carries no Graph API permissions).
 - **End-to-end encrypted payloads (`includeResourceData: true`).** Each client generates an
   ephemeral 2048-bit RSA keypair and self-signed X.509v3 certificate in memory. Microsoft Graph
   encrypts each notification's resource JSON (`RSA-OAEP-SHA1` symmetric key wrap, `HMAC-SHA256`
@@ -61,7 +63,7 @@ SSE event types:
 
 ## Multi-user organization fan-out mode
 
-Microsoft Graph enforces a hard limit of **1 active subscription per `(app, chat)` or `(app, channel)`** across a tenant, plus a cumulative **10,000 Teams subscription** tenant cap. For an organization where multiple people share channels or chats, configure `hallway-relay` with an internal Entra app registration holding admin-consented Application permissions (`Chat.Read.All` and `ChannelMessage.Read.All`):
+Microsoft Graph enforces a hard limit of **1 active subscription per `(app, chat)` or `(app, channel)`** across a tenant, plus a cumulative **10,000 Teams subscription** tenant cap. For an organization where multiple people share channels or chats, configure `hallway-relay` with an internal Entra app registration holding admin-consented Application permissions (`Chat.Read.All`, `ChannelMessage.Read.All`, and `ChannelMember.Read.All` for verifying channel watch membership):
 
 ```sh
 RELAY_PUBLIC_URL=https://relay.example.com \
@@ -70,6 +72,7 @@ RELAY_SECRET=$(openssl rand -hex 32) \
 RELAY_TENANT_ID=<tenant-id> \
 RELAY_CLIENT_ID=<app-id> \
 RELAY_CLIENT_SECRET=<app-secret> \
+RELAY_ALLOWED_CLIENT_IDS=<client-app-id> \
 RELAY_GRAPH_SUB_TTL_MINUTES=1440 \
 hallway-relay --listen 0.0.0.0:8080
 ```
@@ -79,8 +82,10 @@ For local testing over Tailscale Funnel, use a shorter TTL (e.g., `RELAY_GRAPH_S
 In org fan-out mode:
 
 - `hallway-relay` maintains just **2** Graph subscriptions for the entire organization (`/chats/getAllMessages` and `/teams/getAllMessages`) with **`includeResourceData: false`** so message bodies never touch the relay.
-- Each connected Hallway client receives `orgFanout: true`, skips creating per-chat and per-channel Graph subscriptions, keeps its **1** delegated E2E-encrypted presence subscription (up to 650 watched people), and registers its watched conversation IDs via `PUT /v1/channels/{id}/watch`.
-- Total Graph subscriptions for a 680-user org stay at **682** (`2` message + `680` presence), with zero collisions and sub-second delivery.
+- Each connecting Hallway client sends its Microsoft Entra OpenID Connect `id_token` in `POST /v1/channels` (never its Graph `access_token`). The relay verifies the JWT signature against `login.microsoftonline.com/{tenant}/discovery/v2.0/keys`, checks `tid` and `aud` (against `RELAY_ALLOWED_CLIENT_IDS`, defaulting to `RELAY_CLIENT_ID` plus Hallway's built-in client ID), and binds the channel to the verified user `oid`.
+- When the client registers watched conversation IDs via `PUT /v1/channels/{id}/watch`, the relay checks Microsoft Graph membership (`/chats/{id}/members` and `/teams/{t}/channels/{c}/members`, cached briefly in memory and failing closed on errors) and delivers `poke` events **only** for conversations that verified user belongs to.
+- Each connected Hallway client receives `orgFanout: true`, skips creating per-chat and per-channel Graph subscriptions, and keeps its **1** delegated E2E-encrypted presence subscription (up to 650 watched people).
+- Total Graph subscriptions for a 680-user org stay at **682** (`2` message + `680` presence), with zero collisions, per-user membership isolation, and sub-second delivery.
 
 ## Hosting & deployment (`deploy/relay/`)
 

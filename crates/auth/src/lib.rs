@@ -33,6 +33,7 @@ pub const BUILT_IN_CLIENT_ID: Option<&str> = Some("4723e714-8e6b-4f5b-bd99-78215
 
 /// The delegated permissions the Graph provider asks for (docs/graph.md says what each is for).
 pub const SCOPES: &[&str] = &[
+    "openid",
     "offline_access",
     "User.Read",
     "User.ReadBasic.All",
@@ -65,6 +66,7 @@ pub struct ScopeInfo {
 
 /// Every delegated Microsoft Graph permission Hallway uses, in setup order.
 pub const SCOPE_DETAILS: &[ScopeInfo] = &[
+    ScopeInfo { name: "openid", purpose: "Signed OpenID Connect identity token for relay verification", admin_consent: false, optional: false },
     ScopeInfo { name: "offline_access", purpose: "Stay signed in with refresh tokens", admin_consent: false, optional: false },
     ScopeInfo { name: "User.Read", purpose: "Your profile and organisation id", admin_consent: false, optional: false },
     ScopeInfo { name: "User.ReadBasic.All", purpose: "Teammates' names, photos, and directory search", admin_consent: false, optional: false },
@@ -261,6 +263,9 @@ fn renewal_scope(config: &Config, granted: &str) -> String {
     if !scopes.iter().any(|s| s.eq_ignore_ascii_case("offline_access")) {
         scopes.push("offline_access");
     }
+    if !scopes.iter().any(|s| s.eq_ignore_ascii_case("openid")) {
+        scopes.push("openid");
+    }
     scopes.join(" ")
 }
 
@@ -319,12 +324,16 @@ pub fn parse_device_code(response: &Response) -> Result<DeviceCode, AuthError> {
     serde_json::from_slice(&response.body).map_err(|e| AuthError::Other(format!("unexpected device code answer: {e}")))
 }
 
-/// An access token, the refresh token that renews it, and when it expires.
+/// An access token, the refresh token that renews it, an optional OIDC identity token, and when
+/// the access token expires.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
+    /// OpenID Connect `id_token` JWT (signed by Microsoft Entra ID; carries no Graph API access).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_token: Option<String>,
     pub expires_at: DateTime<Utc>,
     #[serde(default)]
     pub scope: String,
@@ -349,6 +358,8 @@ struct TokenAnswer {
     #[serde(default)]
     refresh_token: Option<String>,
     #[serde(default)]
+    id_token: Option<String>,
+    #[serde(default)]
     expires_in: i64,
     #[serde(default)]
     scope: String,
@@ -367,6 +378,7 @@ pub fn parse_tokens(response: &Response, now: DateTime<Utc>, previous_refresh: O
     Ok(Tokens {
         access_token: a.access_token,
         refresh_token: a.refresh_token.or_else(|| previous_refresh.map(str::to_string)),
+        id_token: a.id_token.filter(|s| !s.is_empty()),
         expires_at: now + Duration::seconds(a.expires_in.max(0)),
         scope: a.scope,
     })

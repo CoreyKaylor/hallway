@@ -136,6 +136,7 @@ fn tokens(expires_in_minutes: i64) -> Tokens {
     Tokens {
         access_token: "access-1".into(),
         refresh_token: Some("refresh-1".into()),
+        id_token: None,
         expires_at: t0() + Duration::minutes(expires_in_minutes),
         scope: String::new(),
     }

@@ -566,7 +566,13 @@ mod tests {
 
     fn sample_tokens(access_len: usize, refresh_len: Option<usize>, scope: &str) -> Tokens {
         let expires_at = Utc.timestamp_opt(1_800_000_000, 0).single().unwrap_or_else(Utc::now);
-        Tokens { access_token: "a".repeat(access_len), refresh_token: refresh_len.map(|n| "r".repeat(n)), expires_at, scope: scope.to_string() }
+        Tokens {
+            access_token: "a".repeat(access_len),
+            refresh_token: refresh_len.map(|n| "r".repeat(n)),
+            id_token: None,
+            expires_at,
+            scope: scope.to_string(),
+        }
     }
 
     fn test_keychain() -> Keychain {

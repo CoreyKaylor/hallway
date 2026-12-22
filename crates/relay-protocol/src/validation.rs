@@ -9,7 +9,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use rsa::{BigUint, Pkcs1v15Sign, RsaPublicKey};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -23,6 +23,19 @@ pub const GRAPH_PUBLISHER_APP_ID: &str = "0bf30f3b-4a52-48df-9a82-234910c4a086";
 const CLOCK_SKEW_SECONDS: i64 = 300;
 /// Upper bound on validation tokens verified in one notification envelope.
 const MAX_VALIDATION_TOKENS: usize = 16;
+
+/// Verified claims extracted from a client's Microsoft Entra OpenID Connect `id_token`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedIdentity {
+    /// Entra user object ID (`oid` claim).
+    pub user_id: String,
+    /// Entra tenant ID (`tid` claim).
+    pub tenant_id: String,
+    /// Client application ID (`aud` claim).
+    pub audience: String,
+    /// Token expiry time (`exp` claim).
+    pub expires_at: DateTime<Utc>,
+}
 
 /// Why a validation token was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +52,8 @@ pub enum ValidationError {
     WrongTenant,
     WrongIssuer,
     WrongPublisher,
+    /// The identity token did not carry a valid Entra user object ID (`oid`).
+    MissingSubject,
 }
 
 impl fmt::Display for ValidationError {
@@ -53,6 +68,7 @@ impl fmt::Display for ValidationError {
             ValidationError::WrongTenant => "validation token is for another tenant",
             ValidationError::WrongIssuer => "validation token has the wrong issuer",
             ValidationError::WrongPublisher => "validation token is not from Microsoft Graph",
+            ValidationError::MissingSubject => "identity token is missing a valid user object id",
         })
     }
 }
@@ -105,6 +121,22 @@ struct Claims {
     appid: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct IdentityClaims {
+    #[serde(default)]
+    ver: Option<String>,
+    aud: String,
+    iss: String,
+    tid: String,
+    exp: i64,
+    #[serde(default)]
+    nbf: Option<i64>,
+    #[serde(default)]
+    iat: Option<i64>,
+    #[serde(default)]
+    oid: Option<String>,
+}
+
 impl SigningKeys {
     /// Read a JSON Web Key Set, skipping keys that aren't usable RSA keys.
     ///
@@ -134,7 +166,30 @@ impl SigningKeys {
         tokens.iter().try_for_each(|t| self.verify(t, app_id, tenant, now))
     }
 
+    /// Verify a client's Microsoft Entra OpenID Connect `id_token` for `tenant` and one of
+    /// `allowed_audiences`, returning the verified Entra user object ID (`oid`).
+    ///
+    /// # Errors
+    /// Returns the first validation failure if the signature, expiry, tenant, issuer, audience,
+    /// or `oid` claim is invalid.
+    pub fn verify_user_identity(
+        &self,
+        token: &str,
+        allowed_audiences: &[String],
+        tenant: &str,
+        now: DateTime<Utc>,
+    ) -> Result<VerifiedIdentity, ValidationError> {
+        let (claims_b64, key) = self.verify_signature(token)?;
+        let claims: IdentityClaims = part(claims_b64)?;
+        check_identity_claims(&claims, key, allowed_audiences, tenant, now)
+    }
+
     fn verify(&self, token: &str, app_id: &str, tenant: &str, now: DateTime<Utc>) -> Result<(), ValidationError> {
+        let (claims_b64, key) = self.verify_signature(token)?;
+        check_claims(&part(claims_b64)?, key, app_id, tenant, now)
+    }
+
+    fn verify_signature<'a>(&self, token: &'a str) -> Result<(&'a str, &SigningKey), ValidationError> {
         let (signed, signature) = token.rsplit_once('.').ok_or(ValidationError::Malformed)?;
         let (header, claims) = signed.split_once('.').ok_or(ValidationError::Malformed)?;
         if claims.contains('.') {
@@ -149,8 +204,51 @@ impl SigningKeys {
         let key = self.0.get(&header.kid).ok_or(ValidationError::UnknownKey)?;
         let digest = sha2::Sha256::digest(signed.as_bytes());
         key.public.verify(Pkcs1v15Sign::new::<sha2::Sha256>(), &digest, &signature).map_err(|_| ValidationError::BadSignature)?;
-        check_claims(&part(claims)?, key, app_id, tenant, now)
+        Ok((claims, key))
     }
+}
+
+fn check_identity_claims(
+    c: &IdentityClaims,
+    key: &SigningKey,
+    allowed_audiences: &[String],
+    tenant: &str,
+    now: DateTime<Utc>,
+) -> Result<VerifiedIdentity, ValidationError> {
+    let now_ts = now.timestamp();
+    let not_before = c.nbf.or(c.iat).ok_or(ValidationError::Malformed)?;
+    if now_ts >= c.exp.saturating_add(CLOCK_SKEW_SECONDS) || now_ts < not_before.saturating_sub(CLOCK_SKEW_SECONDS) {
+        return Err(ValidationError::WrongTime);
+    }
+    if allowed_audiences.is_empty() || !allowed_audiences.iter().any(|a| !a.is_empty() && c.aud.eq_ignore_ascii_case(a)) {
+        return Err(ValidationError::WrongAudience);
+    }
+    if tenant.is_empty() || !c.tid.eq_ignore_ascii_case(tenant) {
+        return Err(ValidationError::WrongTenant);
+    }
+    let tid_lower = c.tid.to_ascii_lowercase();
+    let expected_issuer = match c.ver.as_deref().unwrap_or("2.0") {
+        "1.0" => format!("https://sts.windows.net/{tid_lower}/"),
+        "2.0" => format!("https://login.microsoftonline.com/{tid_lower}/v2.0"),
+        _ => return Err(ValidationError::Malformed),
+    };
+    let key_serves_tenant = key.issuer.as_ref().is_none_or(|i| {
+        let lower = i.to_ascii_lowercase();
+        lower.contains("{tenantid}") || lower.contains(&tid_lower)
+    });
+    if !c.iss.eq_ignore_ascii_case(&expected_issuer) || !key_serves_tenant {
+        return Err(ValidationError::WrongIssuer);
+    }
+    let oid = c
+        .oid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    let Some(user_id) = oid else {
+        return Err(ValidationError::MissingSubject);
+    };
+    let expires_at = Utc.timestamp_opt(c.exp, 0).single().ok_or(ValidationError::Malformed)?;
+    Ok(VerifiedIdentity { user_id: user_id.to_string(), tenant_id: c.tid.clone(), audience: c.aud.clone(), expires_at })
 }
 
 fn check_claims(c: &Claims, key: &SigningKey, app_id: &str, tenant: &str, now: DateTime<Utc>) -> Result<(), ValidationError> {
@@ -226,11 +324,19 @@ impl TestIssuer {
         .to_string()
     }
 
-    /// The claims of a genuine v2.0 token, valid for a day from `now`.
+    /// The claims of a genuine v2.0 notification validation token, valid for a day from `now`.
     pub fn claims(app_id: &str, tenant: &str, now: DateTime<Utc>) -> serde_json::Value {
         serde_json::json!({
             "ver": "2.0", "aud": app_id, "tid": tenant, "iss": format!("https://login.microsoftonline.com/{tenant}/v2.0"),
             "azp": GRAPH_PUBLISHER_APP_ID, "nbf": now.timestamp(), "exp": now.timestamp() + 86_400
+        })
+    }
+
+    /// The claims of a genuine v2.0 user OIDC `id_token`, valid for an hour from `now`.
+    pub fn user_claims(app_id: &str, tenant: &str, oid: &str, now: DateTime<Utc>) -> serde_json::Value {
+        serde_json::json!({
+            "ver": "2.0", "aud": app_id, "tid": tenant, "iss": format!("https://login.microsoftonline.com/{tenant}/v2.0"),
+            "oid": oid, "nbf": now.timestamp(), "iat": now.timestamp(), "exp": now.timestamp() + 3600
         })
     }
 
@@ -385,5 +491,33 @@ mod tests {
         mixed["tid"] = json!(upper_tenant);
         mixed["iss"] = json!(format!("https://login.microsoftonline.com/{upper_tenant}/v2.0"));
         assert_eq!(check(&keys_tenant, ms.sign(&mixed).expect("sign"), now()), Ok(()));
+    }
+
+    #[test]
+    fn verifies_user_identity_tokens_and_rejects_wrong_audience_tenant_or_missing_oid() {
+        let ms = issuer();
+        let keys = SigningKeys::parse(&ms.jwks()).expect("jwks");
+        let allowed = vec![APP.to_string()];
+
+        let genuine = ms.sign(&TestIssuer::user_claims(APP, TENANT, "user-oid-123", now())).expect("sign");
+        let verified = keys.verify_user_identity(&genuine, &allowed, TENANT, now()).expect("valid id_token");
+        assert_eq!(verified.user_id, "user-oid-123");
+        assert_eq!(verified.tenant_id, TENANT);
+
+        // Graph access-token audience is rejected.
+        let mut graph_aud = TestIssuer::user_claims(APP, TENANT, "user-oid-123", now());
+        graph_aud["aud"] = json!("00000003-0000-0000-c000-000000000000");
+        assert_eq!(keys.verify_user_identity(&ms.sign(&graph_aud).expect("sign"), &allowed, TENANT, now()), Err(ValidationError::WrongAudience));
+
+        // Wrong tenant is rejected.
+        let other_tid = "99999999-9999-9999-9999-999999999999";
+        let wrong_tenant = ms.sign(&TestIssuer::user_claims(APP, other_tid, "user-oid-123", now())).expect("sign");
+        assert_eq!(keys.verify_user_identity(&wrong_tenant, &allowed, TENANT, now()), Err(ValidationError::WrongTenant));
+
+        // Missing or path-traversal oid is rejected.
+        let mut no_oid = TestIssuer::user_claims(APP, TENANT, "../admin", now());
+        assert_eq!(keys.verify_user_identity(&ms.sign(&no_oid).expect("sign"), &allowed, TENANT, now()), Err(ValidationError::MissingSubject));
+        no_oid["oid"] = Value::Null;
+        assert_eq!(keys.verify_user_identity(&ms.sign(&no_oid).expect("sign"), &allowed, TENANT, now()), Err(ValidationError::MissingSubject));
     }
 }

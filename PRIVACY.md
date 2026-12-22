@@ -65,7 +65,10 @@ this off anytime in **Settings → Privacy & Cache** or with `[previews] externa
 
 Configuring a webhook relay is completely optional (off by default):
 
-- Hallway **never sends Microsoft OAuth tokens** to a relay.
+- Hallway **never sends Microsoft Graph access or refresh tokens** to a relay. In org fan-out mode,
+  clients send their signed Microsoft Entra OpenID Connect `id_token` (which proves user identity
+  only and grants zero Graph API access) so the relay can verify chat and channel membership before
+  delivering `poke` events.
 - In delegated mode (`includeResourceData: true`), Microsoft Graph encrypts notification payloads
   to an ephemeral RSA key generated in your client's memory; the relay forwards opaque ciphertext
   only and cannot read message bodies or presence states.

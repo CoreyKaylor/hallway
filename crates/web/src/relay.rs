@@ -10,7 +10,8 @@ use chrono::{DateTime, Utc};
 use hallway_graph::{RelayFeed, RelayInput};
 use hallway_model::Clock as _;
 use hallway_relay_protocol::{
-    CreateChannelResponse, PokePayload, ReconnectPayload, RenewChannelResponse, ResyncPayload, SseParser, WatchConversationsRequest,
+    CreateChannelRequest, CreateChannelResponse, PokePayload, ReconnectPayload, RenewChannelResponse, ResyncPayload, SseParser,
+    WatchConversationsRequest,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -24,6 +25,7 @@ pub struct WebRelayFeed {
     inbox: Arc<Mutex<Vec<RelayInput>>>,
     watch_target: WatchTarget,
     watched: Arc<Mutex<Vec<String>>>,
+    identity_token: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -32,15 +34,17 @@ impl WebRelayFeed {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let watch_target: WatchTarget = Arc::new(Mutex::new(None));
         let watched = Arc::new(Mutex::new(Vec::new()));
+        let identity_token = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let tx = Arc::clone(&inbox);
         let wt = Arc::clone(&watch_target);
         let wlist = Arc::clone(&watched);
+        let id_tok = Arc::clone(&identity_token);
         let flag = Arc::clone(&stop);
         wasm_bindgen_futures::spawn_local(async move {
-            run_web_relay(url, token, tx, wt, wlist, flag).await;
+            run_web_relay(url, token, tx, wt, wlist, id_tok, flag).await;
         });
-        Self { inbox, watch_target, watched, stop }
+        Self { inbox, watch_target, watched, identity_token, stop }
     }
 }
 
@@ -66,6 +70,10 @@ impl RelayFeed for WebRelayFeed {
             });
         }
     }
+
+    fn set_identity_token(&mut self, token: Option<String>) {
+        *self.identity_token.lock().unwrap_or_else(PoisonError::into_inner) = token;
+    }
 }
 
 fn push(inbox: &Arc<Mutex<Vec<RelayInput>>>, input: RelayInput) {
@@ -78,6 +86,7 @@ async fn run_web_relay(
     inbox: Arc<Mutex<Vec<RelayInput>>>,
     watch_target: WatchTarget,
     watched: Arc<Mutex<Vec<String>>>,
+    identity_token: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 ) {
     let base_url = raw_url.trim().trim_end_matches('/').to_string();
@@ -95,46 +104,49 @@ async fn run_web_relay(
     while !stop.load(Ordering::Relaxed) {
         let active = match channel.as_ref() {
             Some(c) => c.clone(),
-            None => match register_channel(&base_url, token.as_deref()).await {
-                Ok(created) => {
-                    last_event_id = None;
-                    if let Some(prev) = renew_stop.replace(Arc::new(AtomicBool::new(false))) {
-                        prev.store(true, Ordering::Relaxed);
-                    }
-                    if created.org_fanout {
-                        let cid = created.channel_id.to_string();
-                        let stok = created.stream_token.clone();
-                        *watch_target.lock().unwrap_or_else(PoisonError::into_inner) = Some((base_url.clone(), cid.clone(), stok.clone()));
-                        let existing = watched.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                        if !existing.is_empty() {
-                            let _ = put_watched(&base_url, &cid, &stok, existing).await;
+            None => {
+                let id_tok = identity_token.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                match register_channel(&base_url, token.as_deref(), id_tok).await {
+                    Ok(created) => {
+                        last_event_id = None;
+                        if let Some(prev) = renew_stop.replace(Arc::new(AtomicBool::new(false))) {
+                            prev.store(true, Ordering::Relaxed);
                         }
-                    } else {
-                        *watch_target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        if created.org_fanout {
+                            let cid = created.channel_id.to_string();
+                            let stok = created.stream_token.clone();
+                            *watch_target.lock().unwrap_or_else(PoisonError::into_inner) = Some((base_url.clone(), cid.clone(), stok.clone()));
+                            let existing = watched.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                            if !existing.is_empty() {
+                                let _ = put_watched(&base_url, &cid, &stok, existing).await;
+                            }
+                        } else {
+                            *watch_target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                        }
+                        if let Some(cancel) = renew_stop.as_ref() {
+                            spawn_renew_loop(RenewCtx {
+                                base_url: base_url.clone(),
+                                channel_id: created.channel_id.to_string(),
+                                stream_token: created.stream_token.clone(),
+                                expires_at: created.expires_at,
+                                org_fanout: created.org_fanout,
+                                inbox: Arc::clone(&inbox),
+                                stop: Arc::clone(&stop),
+                                cancel: Arc::clone(cancel),
+                            });
+                        }
+                        push(&inbox, RelayInput::Ready { hook_url: created.hook_url.clone(), org_fanout: created.org_fanout });
+                        channel = Some(created.clone());
+                        created
                     }
-                    if let Some(cancel) = renew_stop.as_ref() {
-                        spawn_renew_loop(RenewCtx {
-                            base_url: base_url.clone(),
-                            channel_id: created.channel_id.to_string(),
-                            stream_token: created.stream_token.clone(),
-                            expires_at: created.expires_at,
-                            org_fanout: created.org_fanout,
-                            inbox: Arc::clone(&inbox),
-                            stop: Arc::clone(&stop),
-                            cancel: Arc::clone(cancel),
-                        });
+                    Err(reason) => {
+                        push(&inbox, RelayInput::Reconnecting { reason });
+                        sleep_ms(backoff_ms).await;
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        continue;
                     }
-                    push(&inbox, RelayInput::Ready { hook_url: created.hook_url.clone(), org_fanout: created.org_fanout });
-                    channel = Some(created.clone());
-                    created
                 }
-                Err(reason) => {
-                    push(&inbox, RelayInput::Reconnecting { reason });
-                    sleep_ms(backoff_ms).await;
-                    backoff_ms = (backoff_ms * 2).min(30_000);
-                    continue;
-                }
-            },
+            }
         };
 
         let stream_url = if active.stream_url.starts_with("http://") || active.stream_url.starts_with("https://") {
@@ -186,7 +198,7 @@ async fn run_web_relay(
     push(&inbox, RelayInput::Disconnected);
 }
 
-async fn register_channel(base_url: &str, token: Option<&str>) -> Result<CreateChannelResponse, String> {
+async fn register_channel(base_url: &str, token: Option<&str>, identity_token: Option<String>) -> Result<CreateChannelResponse, String> {
     let window = web_sys::window().ok_or("no window")?;
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
@@ -197,13 +209,14 @@ async fn register_channel(base_url: &str, token: Option<&str>) -> Result<CreateC
         headers.set("Authorization", &format!("Bearer {tok}")).map_err(|e| js_error(&e))?;
     }
     init.set_headers(&headers);
-    init.set_body(&js_sys::Uint8Array::from(b"{}".as_slice()));
+    let payload = serde_json::to_vec(&CreateChannelRequest { ttl_seconds: None, identity_token }).unwrap_or_else(|_| b"{}".to_vec());
+    init.set_body(&js_sys::Uint8Array::from(payload.as_slice()));
     let req = web_sys::Request::new_with_str_and_init(&format!("{base_url}/v1/channels"), &init).map_err(|e| js_error(&e))?;
     let resp: web_sys::Response =
         JsFuture::from(window.fetch_with_request(&req)).await.map_err(|e| js_error(&e))?.dyn_into().map_err(|e| js_error(&e))?;
     let status = resp.status();
     if status == 401 || status == 403 {
-        return Err("relay rejected bearer token".into());
+        return Err("relay rejected credentials or identity token".into());
     }
     if !(200..300).contains(&status) {
         return Err(format!("relay returned HTTP {status}"));

@@ -352,11 +352,22 @@ async fn create_channel(
     getrandom::fill(&mut cid_bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     getrandom::fill(&mut stream_secret).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // In org fan-out mode, require a signed Microsoft Entra OIDC `id_token` so every channel is
+    // bound to a verified tenant user ID before `PUT /watch` can subscribe to conversation pokes.
+    let tenant = state.tenant.read().ok().and_then(|g| g.clone());
+    let verified_user = if let Some(tenant_handle) = tenant {
+        let id_tok = req.identity_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or(StatusCode::UNAUTHORIZED)?;
+        let identity = tenant_handle.verify_identity(id_tok).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
+        Some(identity.user_id)
+    } else {
+        None
+    };
+
     let channel_id = ChannelId::from_bytes(cid_bytes);
     let stream_token = URL_SAFE_NO_PAD.encode(stream_secret);
     let stream_token_hash = hash_token(&stream_token);
 
-    state.broker.register(channel_id, owner_hash, stream_token_hash, expires_at).map_err(map_broker_err)?;
+    state.broker.register(channel_id, owner_hash, verified_user, stream_token_hash, expires_at).map_err(map_broker_err)?;
 
     let hook_token = state.config.key_ring.sign(channel_id, expires_at);
     let hook_url = format!("{}/hook/{hook_token}", state.config.public_url);
@@ -386,10 +397,17 @@ async fn watch_channel(
 ) -> Result<StatusCode, StatusCode> {
     let channel_id: ChannelId = id_str.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let token_hash = bearer_hash(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    state.broker.authorize(channel_id, &token_hash).map_err(map_broker_err)?;
+    let channel_user = state.broker.channel_user(channel_id, &token_hash).map_err(map_broker_err)?;
     let bytes = read_body_limited(body, MAX_WATCH_BODY_BYTES).await?;
     let req: WatchConversationsRequest = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
-    state.broker.set_watched(channel_id, &token_hash, req.conversations).map_err(map_broker_err)?;
+    let tenant = state.tenant.read().ok().and_then(|g| g.clone());
+    let authorized = if let Some(tenant_handle) = tenant {
+        let user_id = channel_user.ok_or(StatusCode::FORBIDDEN)?;
+        tenant_handle.filter_authorized_conversations(&user_id, req.conversations, state.config.max_watched_per_channel).await
+    } else {
+        Vec::new()
+    };
+    state.broker.set_watched(channel_id, &token_hash, authorized).map_err(map_broker_err)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

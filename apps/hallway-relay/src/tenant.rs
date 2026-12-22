@@ -11,16 +11,19 @@
 //! watching that conversation, and clients fetch the actual message directly from Graph with
 //! their own delegated tokens.
 
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
-use hallway_relay_protocol::{GraphNotification, GraphNotificationEnvelope, PokePayload, parse_graph_conversation_id};
+use hallway_relay_protocol::{
+    GraphNotification, GraphNotificationEnvelope, PokePayload, SigningKeys, ValidationError, VerifiedIdentity, parse_graph_conversation_id,
+};
 use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tracing::{info, warn};
 
 use crate::broker::Broker;
@@ -30,6 +33,12 @@ use crate::metrics::Metrics;
 const RESOURCES: [&str; 2] = ["/chats/getAllMessages", "/teams/getAllMessages"];
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
 const LOOP_TICK_SECS: u64 = 30;
+const JWKS_MAX_AGE_HOURS: i64 = 24;
+const JWKS_RETRY_MINUTES: i64 = 5;
+const MEMBERSHIP_ALLOW_TTL_SECS: i64 = 300;
+const MEMBERSHIP_DENY_TTL_SECS: i64 = 60;
+const MAX_MEMBERSHIP_CACHE: usize = 50_000;
+const MAX_MEMBER_PAGES: usize = 10;
 
 /// Commands delivered from the HTTP webhook handler or shutdown hook to the background manager.
 #[derive(Debug)]
@@ -39,8 +48,27 @@ enum TenantCmd {
     Shutdown { done: tokio::sync::oneshot::Sender<()> },
 }
 
-/// Shared handle held by [`crate::server::AppState`] for validating and routing tenant webhooks.
+#[derive(Default)]
+struct JwksCache {
+    keys: Option<SigningKeys>,
+    fetched_at: Option<DateTime<Utc>>,
+    attempted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy)]
+struct MembershipEntry {
+    allowed: bool,
+    expires_at: DateTime<Utc>,
+}
+
+/// Shared handle held by [`crate::server::AppState`] for validating and routing tenant webhooks,
+/// verifying client Entra OIDC identities, and authorizing watched conversations via Graph.
 pub struct TenantHandle {
+    cfg: OrgGraphConfig,
+    agent: ureq::Agent,
+    app_token: Arc<AsyncMutex<Option<CachedToken>>>,
+    jwks: Arc<AsyncMutex<JwksCache>>,
+    memberships: Arc<StdMutex<HashMap<(String, String), MembershipEntry>>>,
     hook_token: String,
     client_state: String,
     cmd_tx: mpsc::UnboundedSender<TenantCmd>,
@@ -53,6 +81,113 @@ impl TenantHandle {
     #[must_use]
     pub fn verify_hook_token(&self, candidate: &str) -> bool {
         bool::from(candidate.as_bytes().ct_eq(self.hook_token.as_bytes()))
+    }
+
+    /// Verify a client's Microsoft Entra OpenID Connect `id_token` against the tenant's JWKS.
+    ///
+    /// # Errors
+    /// Returns [`ValidationError`] if the token is invalid, expired, for another tenant/audience,
+    /// or cannot be verified because signing keys could not be fetched.
+    pub async fn verify_identity(&self, token: &str) -> Result<VerifiedIdentity, ValidationError> {
+        let now = Utc::now();
+        let keys = self.load_jwks(false).await.ok_or(ValidationError::UnknownKey)?;
+        match keys.verify_user_identity(token, &self.cfg.allowed_client_ids, &self.cfg.tenant_id, now) {
+            Err(ValidationError::UnknownKey) => {
+                let refreshed = self.load_jwks(true).await.ok_or(ValidationError::UnknownKey)?;
+                refreshed.verify_user_identity(token, &self.cfg.allowed_client_ids, &self.cfg.tenant_id, Utc::now())
+            }
+            other => other,
+        }
+    }
+
+    /// Filter `conversations` down to only those that `user_id` is verified to be a member of in
+    /// Microsoft Graph. Fails closed (drops a conversation) on any Graph error or malformed ID.
+    pub async fn filter_authorized_conversations(&self, user_id: &str, conversations: Vec<String>, max_watched: usize) -> Vec<String> {
+        let candidates = dedup_safe_conversations(conversations, max_watched);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let now = Utc::now();
+        let mut allowed = Vec::new();
+        let mut uncached = Vec::new();
+        if let Ok(cache) = self.memberships.lock() {
+            for conv in candidates {
+                let key = (user_id.to_ascii_lowercase(), conv.clone());
+                match cache.get(&key) {
+                    Some(entry) if entry.expires_at > now => {
+                        if entry.allowed {
+                            allowed.push(conv);
+                        }
+                    }
+                    _ => uncached.push(conv),
+                }
+            }
+        }
+        if uncached.is_empty() {
+            return allowed;
+        }
+        let Some(token) = get_shared_token(&self.cfg, &self.agent, &self.app_token).await else {
+            return allowed;
+        };
+        let agent = self.agent.clone();
+        let base_url = self.cfg.graph_base_url.clone();
+        let uid = user_id.to_string();
+        let probed = tokio::task::spawn_blocking(move || {
+            uncached
+                .into_iter()
+                .map(|conv| {
+                    let ok = graph_user_is_member(&agent, &base_url, &token, &uid, &conv);
+                    (conv, ok)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        let now = Utc::now();
+        if let Ok(mut cache) = self.memberships.lock() {
+            if cache.len() + probed.len() > MAX_MEMBERSHIP_CACHE {
+                cache.retain(|_, v| v.expires_at > now);
+                if cache.len() + probed.len() > MAX_MEMBERSHIP_CACHE {
+                    cache.clear();
+                }
+            }
+            for (conv, is_member) in probed {
+                let ttl = if is_member { MEMBERSHIP_ALLOW_TTL_SECS } else { MEMBERSHIP_DENY_TTL_SECS };
+                cache.insert(
+                    (user_id.to_ascii_lowercase(), conv.clone()),
+                    MembershipEntry { allowed: is_member, expires_at: now + chrono::Duration::seconds(ttl) },
+                );
+                if is_member {
+                    allowed.push(conv);
+                }
+            }
+        }
+        allowed
+    }
+
+    async fn load_jwks(&self, force_unknown_key: bool) -> Option<SigningKeys> {
+        let mut cache = self.jwks.lock().await;
+        let now = Utc::now();
+        let stale = cache.fetched_at.is_none_or(|t| now - t >= chrono::Duration::hours(JWKS_MAX_AGE_HOURS));
+        let recently_tried = cache.attempted_at.is_some_and(|t| now - t < chrono::Duration::minutes(JWKS_RETRY_MINUTES));
+        if (!stale && !force_unknown_key) || (recently_tried && cache.keys.is_some()) {
+            return cache.keys.clone();
+        }
+        if recently_tried && force_unknown_key {
+            return cache.keys.clone();
+        }
+        cache.attempted_at = Some(now);
+        let agent = self.agent.clone();
+        let url = self.cfg.jwks_url.clone();
+        let fetched = tokio::task::spawn_blocking(move || fetch_jwks(&agent, &url)).await;
+        if let Ok(Ok(keys)) = fetched
+            && !keys.is_empty()
+        {
+            cache.keys = Some(keys);
+            cache.fetched_at = Some(Utc::now());
+        }
+        cache.keys.clone()
     }
 
     /// Process a validated Graph change-notification / lifecycle-notification JSON payload.
@@ -141,9 +276,31 @@ pub fn spawn(
     let hook_url = format!("{public_url}/hook/tenant/{hook_token}");
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
-    let handle = Arc::new(TenantHandle { hook_token, client_state: client_state.clone(), cmd_tx, broker: Arc::clone(&broker), metrics });
+    let https_only = cfg.graph_base_url.starts_with("https://") && cfg.token_url.starts_with("https://") && cfg.jwks_url.starts_with("https://");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .https_only(https_only)
+        .max_redirects(0)
+        .user_agent(concat!("hallway-relay/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let app_token = Arc::new(AsyncMutex::new(None));
 
-    let task = tokio::spawn(run_manager(cfg, hook_url, client_state, broker, cmd_rx));
+    let handle = Arc::new(TenantHandle {
+        cfg: cfg.clone(),
+        agent: agent.clone(),
+        app_token: Arc::clone(&app_token),
+        jwks: Arc::new(AsyncMutex::new(JwksCache::default())),
+        memberships: Arc::new(StdMutex::new(HashMap::new())),
+        hook_token,
+        client_state: client_state.clone(),
+        cmd_tx,
+        broker: Arc::clone(&broker),
+        metrics,
+    });
+
+    let task = tokio::spawn(run_manager(cfg, agent, app_token, hook_url, client_state, broker, cmd_rx));
     Ok((handle, task))
 }
 
@@ -165,29 +322,21 @@ struct ManagerState {
     client_state: String,
     broker: Arc<dyn Broker>,
     agent: ureq::Agent,
-    token: Option<CachedToken>,
+    token: Arc<AsyncMutex<Option<CachedToken>>>,
     subs: Vec<ActiveTenantSub>,
     reconciled: bool,
 }
 
 async fn run_manager(
     cfg: OrgGraphConfig,
+    agent: ureq::Agent,
+    token: Arc<AsyncMutex<Option<CachedToken>>>,
     hook_url: String,
     client_state: String,
     broker: Arc<dyn Broker>,
     mut cmd_rx: mpsc::UnboundedReceiver<TenantCmd>,
 ) {
-    let https_only = cfg.graph_base_url.starts_with("https://") && cfg.token_url.starts_with("https://");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .http_status_as_error(false)
-        .https_only(https_only)
-        .max_redirects(0)
-        .user_agent(concat!("hallway-relay/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .into();
-
-    let mut state = ManagerState { cfg, hook_url, client_state, broker, agent, token: None, subs: Vec::new(), reconciled: false };
+    let mut state = ManagerState { cfg, hook_url, client_state, broker, agent, token, subs: Vec::new(), reconciled: false };
 
     // Wait briefly so the HTTP listener is ready to answer Graph's `?validationToken=` probe.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -332,22 +481,27 @@ async fn delete_all(state: &mut ManagerState) {
 }
 
 async fn get_token(state: &mut ManagerState) -> Option<String> {
+    get_shared_token(&state.cfg, &state.agent, &state.token).await
+}
+
+async fn get_shared_token(cfg: &OrgGraphConfig, agent: &ureq::Agent, cache: &Arc<AsyncMutex<Option<CachedToken>>>) -> Option<String> {
+    let mut guard = cache.lock().await;
     let now = Utc::now();
-    if let Some(cached) = &state.token
+    if let Some(cached) = guard.as_ref()
         && cached.expires_at > now + chrono::Duration::seconds(TOKEN_REFRESH_MARGIN_SECS)
     {
         return Some(cached.access_token.clone());
     }
-    let agent = state.agent.clone();
-    let token_url = state.cfg.token_url.clone();
-    let client_id = state.cfg.client_id.clone();
-    let client_secret = state.cfg.client_secret.clone();
+    let agent = agent.clone();
+    let token_url = cfg.token_url.clone();
+    let client_id = cfg.client_id.clone();
+    let client_secret = cfg.client_secret.clone();
 
     let fetched = tokio::task::spawn_blocking(move || fetch_client_credentials_token(&agent, &token_url, &client_id, &client_secret)).await;
     match fetched {
         Ok(Ok(tok)) => {
             let access = tok.access_token.clone();
-            state.token = Some(tok);
+            *guard = Some(tok);
             Some(access)
         }
         Ok(Err(err)) => {
@@ -359,6 +513,92 @@ async fn get_token(state: &mut ManagerState) -> Option<String> {
             None
         }
     }
+}
+
+fn fetch_jwks(agent: &ureq::Agent, url: &str) -> Result<SigningKeys, String> {
+    let mut resp = agent.get(url).call().map_err(|e| format!("jwks GET failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let bytes = resp.body_mut().with_config().limit(256 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("jwks endpoint returned HTTP {status}"));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    SigningKeys::parse(text).map_err(|e| format!("invalid jwks: {e}"))
+}
+
+fn is_safe_graph_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@'))
+}
+
+fn dedup_safe_conversations(conversations: Vec<String>, max_watched: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in conversations {
+        let trimmed = raw.trim();
+        let valid = match trimmed.split_once('/') {
+            Some((team, chan)) => !chan.contains('/') && is_safe_graph_id(team) && is_safe_graph_id(chan),
+            None => is_safe_graph_id(trimmed),
+        };
+        if valid && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+            if out.len() >= max_watched {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct MemberPage {
+    #[serde(default)]
+    value: Vec<GraphMember>,
+    #[serde(rename = "@odata.nextLink", default)]
+    next_link: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphMember {
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+fn graph_user_is_member(agent: &ureq::Agent, graph_base_url: &str, app_token: &str, user_id: &str, conversation: &str) -> bool {
+    let base = graph_base_url.trim_end_matches('/');
+    let mut next_url = match conversation.split_once('/') {
+        Some((team, chan)) => format!("{base}/teams/{team}/channels/{chan}/members?$select=userId"),
+        None => format!("{base}/chats/{conversation}/members?$select=userId"),
+    };
+    let auth = format!("Bearer {app_token}");
+    for _ in 0..MAX_MEMBER_PAGES {
+        let Ok(mut resp) = agent.get(&next_url).header("Authorization", &auth).call() else {
+            return false;
+        };
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return false;
+        }
+        let Ok(bytes) = resp.body_mut().with_config().limit(256 * 1024).read_to_vec() else {
+            return false;
+        };
+        let Ok(page) = serde_json::from_slice::<MemberPage>(&bytes) else {
+            return false;
+        };
+        if page.value.iter().any(|m| m.user_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(user_id))) {
+            return true;
+        }
+        match page.next_link {
+            Some(link) if link.starts_with(base) && link != next_url => next_url = link,
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(Deserialize)]
