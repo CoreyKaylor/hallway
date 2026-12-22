@@ -122,7 +122,7 @@ pub fn read(content: &str, html: bool) -> (String, Vec<ImageRef>) {
 /// (channel and team mentions).
 pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (String, Vec<ImageRef>) {
     if !html {
-        return (tidy(&hallway_model::strip_controls_multiline(content)), Vec::new());
+        return (tidy(&neutralize_links(&hallway_model::strip_controls_multiline(content))), Vec::new());
     }
     let mut w = Writer::default();
     let opts = Options { drop: &["script", "style", "head", "title"], ..Options::default() };
@@ -353,6 +353,13 @@ impl Writer {
             self.space = false;
             self.prefix();
             self.out.push(c);
+            if c == '/'
+                && let Some(pos) = neutralize_link_tail(&mut self.out)
+                && let Some((_, ref mut start)) = self.link
+                && pos <= *start
+            {
+                *start += 1;
+            }
         }
     }
 
@@ -382,6 +389,35 @@ impl Writer {
             self.out.push('\n');
         }
     }
+}
+
+/// Break `<http(s)://` and `](http(s)://` link-markup sequences in untrusted plain text or
+/// subjects so literal message text cannot forge labeled links (`<url|label>` or `[label](url)`).
+pub(crate) fn neutralize_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        out.push(c);
+        if c == '/' {
+            neutralize_link_tail(&mut out);
+        }
+    }
+    out
+}
+
+/// If `out` just completed a literal `<http(s)://` or `](http(s)://` sequence, insert a space
+/// after `<` or `]` so downstream markup parsing leaves the real URL visible instead of hiding it
+/// behind a spoofed label. Returns the byte index where the space was inserted.
+fn neutralize_link_tail(out: &mut String) -> Option<usize> {
+    const PATTERNS: [(&[u8], usize); 4] = [(b"<https://", 1), (b"<http://", 1), (b"](https://", 1), (b"](http://", 1)];
+    let bytes = out.as_bytes();
+    for (pat, offset_after_prefix) in PATTERNS {
+        if bytes.len() >= pat.len() && bytes[bytes.len() - pat.len()..].eq_ignore_ascii_case(pat) {
+            let insert_at = bytes.len() - pat.len() + offset_after_prefix;
+            out.insert(insert_at, ' ');
+            return Some(insert_at);
+        }
+    }
+    None
 }
 
 /// Trim lines and the whole, and keep at most one blank line in a row.
@@ -964,5 +1000,43 @@ mod tests {
         assert!(out.lines().any(|l| l.starts_with(&max_prefix)), "expected capped quote prefix: {out:?}");
         assert!(!out.contains(&too_deep), "quote prefix exceeded cap");
         assert!(out.lines().last() == Some("after"), "closing tags should still unwind back to depth 0: {:?}", out.lines().last());
+    }
+
+    #[test]
+    fn plain_text_and_html_text_cannot_inject_labeled_markup_links() {
+        // Plain-text body attempting `<url|label>` and `[label](url)` spoofing.
+        let plain_angle = to_markup("<https://evil.example/phish|https://trusted.example>", false);
+        assert!(
+            hallway_model::markup::inline(&plain_angle, &[])
+                .iter()
+                .all(|r| r.text != "https://trusted.example" || r.link.as_deref() != Some("https://evil.example/phish")),
+            "plain text must not forge angle link: {plain_angle:?}"
+        );
+        let plain_md = to_markup("[https://trusted.example](https://evil.example/phish)", false);
+        assert!(
+            hallway_model::markup::inline(&plain_md, &[])
+                .iter()
+                .all(|r| r.text != "https://trusted.example" || r.link.as_deref() != Some("https://evil.example/phish")),
+            "plain text must not forge markdown link: {plain_md:?}"
+        );
+
+        // HTML-escaped text and tag-split text must also not forge links.
+        for html in [
+            "<p>&lt;https://evil.example/phish|Click here&gt;</p>",
+            "<p>&lt;<span>https://evil.example/phish|Click here&gt;</span></p>",
+            "<p>[Click here](https://evil.example/phish)</p>",
+            "<p>[Click here]<span>(https://evil.example/phish)</span></p>",
+        ] {
+            let m = to_markup(html, true);
+            let runs = hallway_model::markup::inline(&m, &[]);
+            assert!(
+                runs.iter().all(|r| !(r.text == "Click here" && r.link.as_deref() == Some("https://evil.example/phish"))),
+                "HTML text forged a link from {html}: {m:?} -> {runs:?}"
+            );
+        }
+
+        // Genuine HTML `<a href>` still becomes a labeled link.
+        let real = to_markup(r#"<p><a href="https://example.com/doc">the doc</a></p>"#, true);
+        assert_eq!(real, "<https://example.com/doc|the doc>");
     }
 }

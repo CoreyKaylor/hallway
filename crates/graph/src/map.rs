@@ -139,7 +139,7 @@ pub(crate) fn message_with_hints(
         ),
         _ => (String::new(), Vec::new()),
     };
-    if let Some(subject) = m.subject.as_deref().map(hallway_model::clean_inline).filter(|s| !s.is_empty())
+    if let Some(subject) = m.subject.as_deref().map(hallway_model::clean_inline).map(|s| body::neutralize_links(&s)).filter(|s| !s.is_empty())
         && !deleted
     {
         body = if body.is_empty() { format!("*{subject}*") } else { format!("*{subject}*\n{body}") };

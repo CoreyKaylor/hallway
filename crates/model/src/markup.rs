@@ -18,13 +18,54 @@ pub struct Run {
 }
 
 impl Run {
-    /// What to draw: the text, with a long bare address shortened ([`short`]).
+    /// What to draw: the text, with a long bare address shortened ([`short`]), and the real target
+    /// host revealed when a link's label looks like a URL for a different host.
     pub fn shown(&self) -> String {
         match &self.link {
             Some(url) if *url == self.text => short(url),
-            _ => self.text.clone(),
+            Some(url) => {
+                if let Some(label_host) = url_like_host(&self.text)
+                    && let Some(actual_host) = url_host(url)
+                    && label_host != actual_host
+                {
+                    format!("{} ({actual_host})", self.text)
+                } else {
+                    self.text.clone()
+                }
+            }
+            None => self.text.clone(),
         }
     }
+}
+
+/// Extract the normalized (lowercase, `www.`-stripped) host from an `http(s)://` URL.
+fn url_host(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host =
+        if host_port.starts_with('[') { host_port.split(']').next().map(|h| format!("{h}]"))? } else { host_port.split(':').next()?.to_string() };
+    let host = host.strip_prefix("www.").unwrap_or(&host).trim_end_matches('.');
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// If `label` looks like a URL (`https://…`, `http://…`, `www.…`, or any `scheme://…`), return
+/// its normalized host (or empty sentinel when the scheme is non-HTTP) so mismatches with the
+/// actual link target are surfaced to the reader.
+fn url_like_host(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return Some(url_host(trimmed).unwrap_or_default());
+    }
+    if lower.starts_with("www.") {
+        return Some(url_host(&format!("https://{trimmed}")).unwrap_or_default());
+    }
+    if lower.contains("://") {
+        return Some(String::new());
+    }
+    None
 }
 
 /// Most characters of an address drawn as it is; a longer one is shortened.
@@ -714,5 +755,20 @@ mod tests {
         let balanced = inline("[wiki](https://example.com/a_(b)) and [outer](https://x( [inner](https://example.com/y))", &[]);
         let links: Vec<(&str, &str)> = balanced.iter().filter_map(|r| Some((r.text.as_str(), r.link.as_deref()?))).collect();
         assert_eq!(links, [("wiki", "https://example.com/a_(b)"), ("https://x(", "https://x("), ("inner", "https://example.com/y")]);
+    }
+
+    #[test]
+    fn mismatched_url_labels_reveal_actual_target_host() {
+        let spoofed = inline("<https://evil.example/login|https://login.microsoftonline.com>", &[]);
+        assert_eq!(spoofed[0].shown(), "https://login.microsoftonline.com (evil.example)");
+
+        let www_spoof = inline("[www.microsoft.com/security](https://evil.example/phish)", &[]);
+        assert_eq!(www_spoof[0].shown(), "www.microsoft.com/security (evil.example)");
+
+        let same_host = inline("<https://www.example.com/path?x=1|https://example.com/path>", &[]);
+        assert_eq!(same_host[0].shown(), "https://example.com/path");
+
+        let normal_label = inline("<https://example.com/doc|Release notes>", &[]);
+        assert_eq!(normal_label[0].shown(), "Release notes");
     }
 }
