@@ -9,6 +9,7 @@ use hallway_model::{CallEvent, Conversation, ConversationId, ConversationKind, M
 use serde::{Deserialize, Serialize};
 
 use crate::State;
+use crate::notify::BoundedSet;
 
 /// Where Teams call and meeting links open (`[calls] launcher` in `config.toml`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,8 +104,11 @@ pub(crate) struct CallAlert {
     pub(crate) expires_at: DateTime<Utc>,
 }
 
+/// Maximum alert IDs retained in [`CallState::dismissed`] and [`CallState::os_notified`].
+const MAX_CALL_ALERT_IDS: usize = 512;
+
 /// All transient call state on [`crate::ui::Ui`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct CallState {
     pub(crate) prefs: CallPrefs,
     /// Whether the host OS reported a registered `msteams://` protocol handler.
@@ -115,10 +119,24 @@ pub(crate) struct CallState {
     pub(crate) active: HashMap<ConversationId, ActiveCall>,
     /// Floating alerts currently live (newest/highest-priority rendered first, capped to 2).
     pub(crate) alerts: Vec<CallAlert>,
-    /// Alert ids dismissed or already joined so they don't resurface.
-    pub(crate) dismissed: HashSet<String>,
-    /// Alert ids for which an OS notification was already sent.
-    pub(crate) os_notified: HashSet<String>,
+    /// Alert ids dismissed or already joined so they don't resurface (FIFO bounded).
+    pub(crate) dismissed: BoundedSet<String>,
+    /// Alert ids for which an OS notification was already sent (FIFO bounded).
+    pub(crate) os_notified: BoundedSet<String>,
+}
+
+impl Default for CallState {
+    fn default() -> Self {
+        Self {
+            prefs: CallPrefs::default(),
+            has_teams_app: false,
+            pending: None,
+            active: HashMap::new(),
+            alerts: Vec::new(),
+            dismissed: BoundedSet::with_limit(MAX_CALL_ALERT_IDS),
+            os_notified: BoundedSet::with_limit(MAX_CALL_ALERT_IDS),
+        }
+    }
 }
 
 /// Maximum age of an active call before it is assumed stale (4 hours).

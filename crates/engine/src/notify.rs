@@ -15,9 +15,56 @@ use crate::State;
 
 /// Kept in the view for agents and tests: what was shown lately, newest last.
 const RECENT: usize = 20;
+/// Maximum message IDs retained in [`Outbox::notified`] before FIFO eviction.
+const MAX_NOTIFIED: usize = 2_000;
 /// Another message in the same conversation this soon replaces the notification ("3 new").
 const BURST_SECONDS: i64 = 60;
 const BODY_CHARS: usize = 120;
+
+/// FIFO-bounded deduplication set so long-running sessions do not grow ID tracking sets forever.
+#[derive(Clone, Debug)]
+pub(crate) struct BoundedSet<T> {
+    set: std::collections::HashSet<T>,
+    order: std::collections::VecDeque<T>,
+    max: usize,
+}
+
+impl<T: Eq + std::hash::Hash + Clone> BoundedSet<T> {
+    pub(crate) fn with_limit(max: usize) -> Self {
+        Self { set: std::collections::HashSet::new(), order: std::collections::VecDeque::new(), max: max.max(1) }
+    }
+
+    pub(crate) fn contains<Q: ?Sized + std::hash::Hash + Eq>(&self, value: &Q) -> bool
+    where
+        T: std::borrow::Borrow<Q>,
+    {
+        self.set.contains(value)
+    }
+
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        if !self.set.insert(value.clone()) {
+            return false;
+        }
+        self.order.push_back(value);
+        while self.order.len() > self.max {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Clone> Default for BoundedSet<T> {
+    fn default() -> Self {
+        Self::with_limit(MAX_NOTIFIED)
+    }
+}
 
 /// What notifies (`notifications.set`; `[notifications]` in the settings file).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,8 +111,8 @@ pub struct Notification {
 pub(crate) struct Outbox {
     pub(crate) waiting: Vec<Notification>,
     pub(crate) recent: std::collections::VecDeque<Notification>,
-    /// Messages already notified (or seen as they arrived), so none notifies twice.
-    pub(crate) notified: std::collections::HashSet<MessageId>,
+    /// Messages already notified (or seen as they arrived), bounded FIFO so long sessions don't leak.
+    pub(crate) notified: BoundedSet<MessageId>,
     /// Arrivals count from here: the first answer from the provider. Earlier is backlog.
     pub(crate) since: Option<DateTime<Utc>>,
     /// How the front-end shows them, or why it can't (`Session::set_notification_delivery`).

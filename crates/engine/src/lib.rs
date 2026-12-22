@@ -321,6 +321,7 @@ impl Session {
         if self.state.ui.calls.alerts != before_alerts {
             self.revision += 1;
         }
+        let mut hit_cap = true;
         for _ in 0..MAX_SETTLE_ROUNDS {
             data::request_previews(&mut self.state);
             data::request_images(&mut self.state);
@@ -343,12 +344,17 @@ impl Session {
             }
             events.extend(provider.poll());
             if events.is_empty() && self.state.queue.is_empty() {
+                hit_cap = false;
                 break;
             }
             for event in events {
                 self.apply(event);
                 applied += 1;
             }
+        }
+        if hit_cap {
+            self.state.ui.notice = Some("Sync paused after too many consecutive updates; press F5 to refresh.".into());
+            self.revision += 1;
         }
         let before_alerts = self.state.ui.calls.alerts.clone();
         calls::refresh_calendar_alerts(&mut self.state);
@@ -874,5 +880,43 @@ mod tests {
         let ids: Vec<&str> = msgs.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["m0", "m1", "m2", "m3"]);
         assert_eq!(msgs[2].body, "second-edited");
+    }
+
+    #[test]
+    fn bounded_set_evicts_oldest_and_settle_cap_surfaces_notice() {
+        let mut set = crate::notify::BoundedSet::with_limit(3);
+        for i in 0..5 {
+            assert!(set.insert(format!("id-{i}")));
+        }
+        assert_eq!(set.len(), 3);
+        assert!(!set.contains("id-0") && !set.contains("id-1"));
+        assert!(set.contains("id-2") && set.contains("id-3") && set.contains("id-4"));
+
+        struct EndlessProvider;
+        impl hallway_provider::Provider for EndlessProvider {
+            fn info(&self) -> hallway_provider::ProviderInfo {
+                hallway_provider::ProviderInfo {
+                    id: "endless".into(),
+                    name: "endless".into(),
+                    protocol_version: hallway_provider::PROTOCOL_VERSION,
+                    capabilities: hallway_provider::CapabilitySet::default(),
+                }
+            }
+            fn handle(&mut self, _: &hallway_provider::ProviderRequest) -> Vec<hallway_provider::ProviderEvent> {
+                Vec::new()
+            }
+            fn poll(&mut self) -> Vec<hallway_provider::ProviderEvent> {
+                vec![hallway_provider::ProviderEvent::People { people: Vec::new() }]
+            }
+        }
+        let clock = FixedClock(DateTime::parse_from_rfc3339("2026-11-24T15:30:00Z").unwrap().with_timezone(&Utc));
+        let mut session = Session::new(clock);
+        let mut provider = EndlessProvider;
+        let _ = session.settle(&mut provider);
+        assert!(
+            session.view().notice.as_deref().is_some_and(|n| n.contains("Sync paused")),
+            "hitting MAX_SETTLE_ROUNDS should surface a notice: {:?}",
+            session.view().notice
+        );
     }
 }
