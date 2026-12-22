@@ -143,18 +143,18 @@ async fn run_web_relay(
             format!("{base_url}{}", active.stream_url)
         };
 
-        let started_at = crate::web::BrowserClock.now();
+        let started_at = crate::web::WebClock.now();
         match stream_once(&stream_url, &active.stream_token, last_event_id.as_deref(), &inbox, &stop).await {
             WebStreamOutcome::Stopped => break,
             WebStreamOutcome::Reconnect => {
-                if crate::web::BrowserClock.now() - started_at >= chrono::Duration::seconds(10) {
+                if crate::web::WebClock.now() - started_at >= chrono::Duration::seconds(10) {
                     backoff_ms = 1000;
                 }
                 sleep_ms(backoff_ms).await;
                 backoff_ms = (backoff_ms * 2).min(30_000);
             }
             WebStreamOutcome::ChannelGone(reason) => {
-                if crate::web::BrowserClock.now() - started_at >= chrono::Duration::seconds(10) {
+                if crate::web::WebClock.now() - started_at >= chrono::Duration::seconds(10) {
                     backoff_ms = 1000;
                 }
                 if let Some(cancel) = renew_stop.take() {
@@ -167,7 +167,7 @@ async fn run_web_relay(
                 backoff_ms = (backoff_ms * 2).min(30_000);
             }
             WebStreamOutcome::Error { reason, seen_id } => {
-                if crate::web::BrowserClock.now() - started_at >= chrono::Duration::seconds(10) {
+                if crate::web::WebClock.now() - started_at >= chrono::Duration::seconds(10) {
                     backoff_ms = 1000;
                 }
                 if let Some(id) = seen_id {

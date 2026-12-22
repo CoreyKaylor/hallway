@@ -647,12 +647,14 @@ async fn enforces_per_token_channel_quota_and_rejects_unauthenticated_before_bod
 
     let check = tokio::task::spawn_blocking(move || {
         let agent = http_agent();
-        let big = "x".repeat(64 * 1024);
+        // Exceeds the 4 KiB max_body_bytes cap while fitting in a single loopback send buffer so
+        // early server rejection (without draining the body) cleanly returns the HTTP status.
+        let big = "x".repeat(8 * 1024);
 
         // Oversized unauthenticated channel request and forged webhook are rejected BEFORE body limit (401/404, not 413).
-        let unauth_big = agent.post(format!("{base_url}/v1/channels")).send(big.as_str()).expect("unauth big");
+        let unauth_big = agent.post(format!("{base_url}/v1/channels")).header("Connection", "close").send(big.as_str()).expect("unauth big");
         assert_eq!(unauth_big.status().as_u16(), 401);
-        let forged_big = agent.post(format!("{base_url}/hook/forged")).send(big.as_str()).expect("forged big");
+        let forged_big = agent.post(format!("{base_url}/hook/forged")).header("Connection", "close").send(big.as_str()).expect("forged big");
         assert_eq!(forged_big.status().as_u16(), 404);
 
         // Token A can create up to its quota of 2 channels; the 3rd returns 429.
