@@ -308,6 +308,25 @@ enum Job {
     SigningKeys,
 }
 
+impl Job {
+    /// True when the request is safe to retry after an ambiguous failure (transport error,
+    /// 503, or 504) where Microsoft may already have processed it. Non-idempotent creates
+    /// (`Send`, `Upload`, `StartChat`, `Task`, `Meeting`, `Subscribe`) are only retried on
+    /// explicit 429 throttling, where the server refused the request before acting on it.
+    fn retriable_on_ambiguous_failure(&self) -> bool {
+        !matches!(
+            self,
+            Self::Refresh
+                | Self::Send { .. }
+                | Self::Upload { .. }
+                | Self::StartChat { .. }
+                | Self::Task { .. }
+                | Self::Meeting { .. }
+                | Self::Subscribe { .. }
+        )
+    }
+}
+
 /// A file on its way into a conversation.
 #[derive(Clone, Debug)]
 struct Share {
@@ -650,10 +669,10 @@ impl GraphProvider {
         let response = match answer {
             Ok(r) => r,
             Err(e) => {
-                // A send that got no answer may have arrived: trying again could post it twice.
+                // Non-idempotent creates that got no answer may have succeeded: retrying can duplicate them.
                 if matches!(call.job, Job::Send { .. }) {
                     self.fail(call, format!("no answer from Microsoft, so it may have arrived after all; refresh before sending it again ({e})"));
-                } else if call.attempts + 1 < MAX_ATTEMPTS && !matches!(call.job, Job::Refresh) {
+                } else if call.attempts + 1 < MAX_ATTEMPTS && call.job.retriable_on_ambiguous_failure() {
                     call.attempts += 1;
                     let wait = Duration::seconds(1 << call.attempts);
                     self.delayed.push((self.clock.now() + wait, call));
@@ -676,9 +695,9 @@ impl GraphProvider {
                 self.parked.push(call);
                 self.renew();
             }
-            // 429 means it was not taken; after a 503 or 504 a send may have arrived, so only
-            // other requests try again then.
-            429 | 503 | 504 if call.attempts + 1 < MAX_ATTEMPTS && (response.status == 429 || !matches!(call.job, Job::Send { .. })) => {
+            // 429 means it was not taken; after a 503 or 504 a non-idempotent create may have
+            // succeeded, so only idempotent requests try again then.
+            429 | 503 | 504 if call.attempts + 1 < MAX_ATTEMPTS && (response.status == 429 || call.job.retriable_on_ambiguous_failure()) => {
                 call.attempts += 1;
                 self.slow_down();
                 let after = response.header("Retry-After").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(1 << call.attempts);

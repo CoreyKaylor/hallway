@@ -598,6 +598,59 @@ fn a_send_without_a_clear_answer_is_not_posted_again() {
 }
 
 #[test]
+fn non_idempotent_creates_do_not_retry_on_503_or_transport_error_but_still_retry_on_429() {
+    // 1. Online meeting create: 503 must NOT retry.
+    let transport = tenant().instead(Method::Post, "/me/onlineMeetings", 503, r#"{"error":{"code":"ServiceUnavailable","message":"busy"}}"#);
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    r.run("meeting.create", json!({"subject": "Sync"}));
+    for _ in 0..4 {
+        r.clock.advance(Duration::seconds(30));
+        r.settle();
+    }
+    let meeting_posts = r.seen.lock().unwrap().iter().filter(|q| q.method == Method::Post && q.url.contains("/me/onlineMeetings")).count();
+    assert_eq!(meeting_posts, 1, "503 on onlineMeetings must not auto-retry");
+
+    // 2. Start chat: transport error must NOT retry.
+    let transport = tenant().once(Method::Post, "/chats", Err("connection reset".into()));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("chat.start", json!({"people": ["u-ada"]}));
+    for _ in 0..4 {
+        r.clock.advance(Duration::seconds(30));
+        r.settle();
+    }
+    let chat_posts = r.seen.lock().unwrap().iter().filter(|q| q.method == Method::Post && q.url.ends_with("/chats")).count();
+    assert_eq!(chat_posts, 1, "transport error on POST /chats must not auto-retry");
+
+    // 3. Reminder task: 504 must NOT retry, while 429 MUST still retry.
+    let transport = tenant().instead(Method::Get, "/me/todo/lists", 200, r#"{"value":[{"id":"list-1","wellknownListName":"defaultList"}]}"#).instead(
+        Method::Post,
+        "/me/todo/lists/list-1/tasks",
+        504,
+        r#"{"error":{"code":"GatewayTimeout","message":"late"}}"#,
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("reminder.create", json!({"text": "Call Ada", "at": "2026-11-25T16:00:00Z"}));
+    for _ in 0..4 {
+        r.clock.advance(Duration::seconds(30));
+        r.settle();
+    }
+    let task_posts = r.seen.lock().unwrap().iter().filter(|q| q.method == Method::Post && q.url.contains("/todo/lists/list-1/tasks")).count();
+    assert_eq!(task_posts, 1, "504 on task creation must not auto-retry");
+
+    let transport = tenant()
+        .instead(Method::Get, "/me/todo/lists", 200, r#"{"value":[{"id":"list-1","wellknownListName":"defaultList"}]}"#)
+        .instead(Method::Post, "/me/todo/lists/list-1/tasks", 201, r#"{"id":"task-1"}"#)
+        .once(Method::Post, "/me/todo/lists/list-1/tasks", Ok(Response::new(429, "{}").with_header("Retry-After", "2")));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("reminder.create", json!({"text": "Call Ada", "at": "2026-11-25T16:00:00Z"}));
+    r.clock.advance(Duration::seconds(5));
+    r.settle();
+    let task_posts = r.seen.lock().unwrap().iter().filter(|q| q.method == Method::Post && q.url.contains("/todo/lists/list-1/tasks")).count();
+    assert_eq!(task_posts, 2, "429 on task creation must still retry after Retry-After");
+}
+
+#[test]
 fn one_teams_channels_failing_leaves_the_rest_of_the_account() {
     let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").once(
         Method::Get,
