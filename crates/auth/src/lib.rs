@@ -213,11 +213,11 @@ pub fn authorize_url_with_prompt(config: &Config, redirect_uri: &str, state: &st
 pub fn parse_redirect(query: &str, expected_state: &str) -> Result<String, AuthError> {
     let pairs = parse_form(query.trim_start_matches('?'));
     let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-    if let Some(error) = get("error") {
-        return Err(AuthError::from_code(&error, get("error_description").unwrap_or_default()));
-    }
     if get("state").as_deref() != Some(expected_state) {
         return Err(AuthError::Other("the sign-in answer was not for this request (state does not match)".into()));
+    }
+    if let Some(error) = get("error") {
+        return Err(AuthError::from_code(&error, get("error_description").unwrap_or_default()));
     }
     get("code").filter(|c| !c.is_empty()).ok_or_else(|| AuthError::Other("the sign-in answer has no code".into()))
 }
@@ -473,6 +473,8 @@ mod tests {
     fn redirects_with_another_state_are_refused() {
         assert_eq!(parse_redirect("code=abc&state=s1", "s1"), Ok("abc".into()));
         assert!(matches!(parse_redirect("code=abc&state=evil", "s1"), Err(AuthError::Other(_))));
+        assert!(matches!(parse_redirect("error=access_denied", "s1"), Err(AuthError::Other(_))));
+        assert!(matches!(parse_redirect("error=access_denied&state=evil", "s1"), Err(AuthError::Other(_))));
         assert_eq!(parse_redirect("error=access_denied&state=s1", "s1"), Err(AuthError::Declined));
     }
 

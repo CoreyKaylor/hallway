@@ -246,17 +246,32 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Read the HTTP request line and drain the remaining request headers (capped at 16 KiB) so the
-/// kernel receive buffer is empty before we close the socket — otherwise closing a socket with
-/// unread bytes sends a TCP RST (RFC 1122 §4.2.2.13) and browsers show "This site can't be reached".
+/// Read the HTTP request line and drain the remaining request headers (capped at 16 KiB and a
+/// strict total wall-clock budget) so a trickle/slowloris local connection cannot stall sign-in
+/// while legitimate browsers still get a clean response without TCP RST (RFC 1122 §4.2.2.13).
 fn read_request_target(stream: &std::net::TcpStream) -> String {
+    let conn_deadline = Utc::now() + chrono::Duration::seconds(5);
+    let remaining = || -> Option<Duration> {
+        let ms = (conn_deadline - Utc::now()).num_milliseconds();
+        u64::try_from(ms).ok().filter(|&m| m > 0).map(Duration::from_millis)
+    };
     let Ok(cloned) = stream.try_clone() else { return String::new() };
     let mut reader = BufReader::new(cloned);
+    let Some(t) = remaining() else { return String::new() };
+    if reader.get_ref().set_read_timeout(Some(t)).is_err() {
+        return String::new();
+    }
     let mut first = String::new();
-    let _ = reader.by_ref().take(8192).read_line(&mut first);
+    if reader.by_ref().take(8192).read_line(&mut first).is_err() || first.is_empty() {
+        return String::new();
+    }
     let mut drained = first.len();
     let mut header = String::new();
     while drained < 16_384 {
+        let Some(t) = remaining() else { break };
+        if reader.get_ref().set_read_timeout(Some(t)).is_err() {
+            break;
+        }
         header.clear();
         match reader.by_ref().take(4096).read_line(&mut header) {
             Ok(0) | Err(_) => break,
@@ -272,8 +287,8 @@ fn read_request_target(stream: &std::net::TcpStream) -> String {
 }
 
 /// The first request to the loopback address that is the sign-in answer (it carries this
-/// request's `state`, or an error), with its query string. Anything else is turned away and the
-/// wait goes on, so a stray local request cannot end the sign-in.
+/// request's `state`), with its query string. Anything else — including unauthenticated `?error=`
+/// probes without matching `state` — is turned away and the wait goes on.
 fn wait_for_redirect(listeners: &[TcpListener], state: &str, cancel: Option<&AtomicBool>) -> Result<(std::net::TcpStream, String), String> {
     for l in listeners {
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -299,14 +314,13 @@ fn wait_for_redirect(listeners: &[TcpListener], state: &str, cancel: Option<&Ato
             continue;
         };
         stream.set_nonblocking(false).map_err(|e| e.to_string())?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
         let target = read_request_target(&stream);
         let Some((_, query)) = target.split_once('?') else {
             let _ = respond(&stream, "404 Not Found", "Hallway", "Nothing here.");
             continue;
         };
         let pairs = parse_form(query);
-        let ours = pairs.iter().any(|(k, v)| k == "state" && v == state) || pairs.iter().any(|(k, _)| k == "error");
+        let ours = pairs.iter().any(|(k, v)| k == "state" && v == state);
         if !ours {
             let _ = respond(&stream, "400 Bad Request", "Hallway", "Not a sign-in answer for Hallway.");
             continue;
@@ -356,6 +370,13 @@ mod tests {
             assert_eq!(query, "code=abc&state=st123");
             respond(&stream, "200 OK", "Signed in to Hallway", "You can close this tab.").unwrap();
         });
+
+        // A stray local request with ?error= and no matching state must be turned away.
+        let mut stray = TcpStream::connect(addr).unwrap();
+        stray.write_all(b"GET /?error=access_denied HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut stray_resp = String::new();
+        stray.read_to_string(&mut stray_resp).unwrap();
+        assert!(stray_resp.starts_with("HTTP/1.1 400 Bad Request"), "unexpected stray reply: {stray_resp:?}");
 
         let mut client = TcpStream::connect(addr).unwrap();
         let req = concat!(
