@@ -2716,6 +2716,8 @@ fn settings_overlay(f: &mut Frame, area: Rect, view: &View, s: &hallway_engine::
                 lines.push(Line::raw(""));
                 lines.push(Line::styled(truncate(&format!("Cache folder: {dir}"), iw), t.dim()));
             }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(truncate("Privacy & data deletion: github.com/CoreyKaylor/hallway/blob/main/PRIVACY.md", iw), t.dim()));
         }
     }
 

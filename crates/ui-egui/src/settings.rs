@@ -1270,6 +1270,15 @@ fn draw_privacy_tab(ui: &mut Ui, view: &View, settings: &SettingsView, theme: &T
     if clear.clicked() {
         act(actions, "cache.clear", json!({}));
     }
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(8.0);
+    let privacy = ui.link(RichText::new("Privacy statement & local data deletion").color(theme.accent));
+    privacy.widget_info(|| WidgetInfo::labeled(Role::Link, true, "Privacy statement & local data deletion"));
+    if privacy.clicked() {
+        act(actions, "link.open", json!({"url": "https://github.com/CoreyKaylor/hallway/blob/main/PRIVACY.md"}));
+    }
 }
 
 fn strong(ui: &Ui, text: RichText) -> RichText {

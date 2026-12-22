@@ -151,7 +151,7 @@ Hallway is **automation- and agent-friendly by design**: every user action is a 
 - [CLI reference](docs/cli.md)
 - [MCP server & agent control protocol](docs/mcp.md) · [Control channel](docs/control-protocol.md)
 - [Web build](docs/web.md) · [Notifications](docs/notifications.md)
-- [Security policy](SECURITY.md)
+- [Privacy & local data deletion](PRIVACY.md) · [Security policy](SECURITY.md)
 - [Roadmap](ROADMAP.md) · [Daily workflow gaps](docs/design/ux-gaps.md)
 
 ## Licence
