@@ -2207,8 +2207,8 @@ fn two_lists_check_chats_fetches_members_for_newly_discovered_meeting_chat() {
     let mut r = Run::new(transport, Some(tokens(60)));
     assert!(row(&r.view(), meet_id).is_none());
 
-    // Advance 35s so CheckChats (using ChatList::Previews) discovers the brand-new meeting chat.
-    r.clock.advance(Duration::seconds(35));
+    // Advance 45s so CheckChats (using ChatList::Previews) discovers the brand-new meeting chat.
+    r.clock.advance(Duration::seconds(45));
     r.settle();
 
     let v = r.view();

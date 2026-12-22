@@ -47,6 +47,11 @@ consent to unverified apps at all, and an admin has to.
 
 ### Your own registration & multiple accounts
 
+Microsoft Graph enforces per-app throttling budgets across all users of the same Entra application
+ID. The built-in `BUILT_IN_CLIENT_ID` is convenient for individual trials, but organisations
+rolling Hallway out to a team should register their own Entra app ID (and enable the webhook relay
+in `docs/relay.md` so live updates use change notifications rather than background polling).
+
 An organisation that wants its own registration (its own name, consent and policies) — or anyone
 using multiple Microsoft work/school accounts — can configure profiles right inside **Settings →
 Account** (`Ctrl+,` or **Custom app…** on the Sign-In screen), which also includes a built-in

@@ -1556,13 +1556,23 @@ impl GraphProvider {
     }
 
     /// Ask for the watched people's availability when it is due and isn't on its way already.
-    /// Graph delivers presence changes only to a public webhook (the relay, phase 4); until
-    /// then the provider asks every minute.
+    /// Pauses completely while Away (hidden window), backs off while Idle or under Graph throttle
+    /// slowdown, and falls back to safety-net cadence when covered by a relay subscription.
     fn check_presence(&mut self) {
+        if self.live.watching && self.live.activity == hallway_provider::Activity::Away {
+            return;
+        }
         let now = self.clock.now();
-        let every = if self.relay.covers_presence() { relay_presence_safety_seconds(self.live.activity) } else { PRESENCE_EVERY_SECONDS };
+        let base = if self.relay.covers_presence() {
+            relay_presence_safety_seconds(self.live.activity)
+        } else if self.live.activity == hallway_provider::Activity::Idle {
+            PRESENCE_EVERY_SECONDS * 3
+        } else {
+            PRESENCE_EVERY_SECONDS
+        };
+        let every = base * self.live.slow_multiplier(now);
         let due = self.presence_at.is_none_or(|at| now - at >= Duration::seconds(every));
-        let asking = self.inflight.values().any(|c| matches!(c.job, Job::Presence));
+        let asking = self.pending(|j| matches!(j, Job::Presence));
         if self.watched.is_empty() || !due || asking || self.tokens.is_none() || self.build.is_some() {
             return;
         }

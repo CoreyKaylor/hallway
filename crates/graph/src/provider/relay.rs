@@ -59,6 +59,16 @@ pub(super) fn relay_chats_safety_seconds(activity: Activity) -> i64 {
     }
 }
 
+/// Fallback safety-net polling interval (seconds) for the chat list under org fan-out
+/// (known chats receive pokes; polling only discovers newly created chats and read-state sync).
+pub(super) fn relay_org_fanout_chats_seconds(activity: Activity) -> i64 {
+    match activity {
+        Activity::Active => 120,
+        Activity::Idle => 300,
+        Activity::Away => 900,
+    }
+}
+
 /// Fallback safety-net polling interval (seconds) for presence covered by a live subscription.
 pub(super) fn relay_presence_safety_seconds(activity: Activity) -> i64 {
     match activity {
@@ -196,6 +206,10 @@ impl RelayState {
     }
 
     pub(super) fn covers_all_channels(&self) -> bool {
+        self.connected && self.org_fanout
+    }
+
+    pub(super) fn is_org_fanout_live(&self) -> bool {
         self.connected && self.org_fanout
     }
 

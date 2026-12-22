@@ -231,3 +231,35 @@ fn repeating_next_link_in_check_stops_without_looping() {
     let followups = r.requests_to("$skiptoken=same").len();
     assert_eq!(followups, 1, "repeating nextLink is followed at most once: {followups}");
 }
+
+#[test]
+fn presence_polling_pauses_when_window_is_hidden_and_read_marker_changes_do_not_recheck_open_chat() {
+    let lists = "/me/chats?$expand=members,lastMessagePreview";
+    // Same message timestamp on c-group (15:00:00Z), only read marker moved forward.
+    let read_only_move = json!({"value": [
+        {"id": "c-dm", "chatType": "oneOnOne", "members": [
+            {"userId": "u-me", "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T09:00:00Z"},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T09:05:00Z"}},
+        {"id": "c-group", "chatType": "group", "topic": "Kiln schedule", "members": [
+            {"userId": "u-me", "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"},
+            {"userId": "u-ama", "displayName": "Ama Serwaa"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T15:00:00Z"},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:05:00Z"}}
+    ]})
+    .to_string();
+    let transport = tenant().once(Method::Get, lists, Ok(Response::new(200, read_only_move))).once(
+        Method::Get,
+        lists,
+        Ok(Response::new(200, chat_list("2026-11-24T09:00:00Z"))),
+    );
+    let mut r = with_group_open(transport);
+
+    // Hide the window -> Activity::Away pauses presence polling completely.
+    r.run("app.window", json!({"visible": false}));
+    let presence_before = r.requests_to("getPresencesByUserId").len();
+    let checks_before = checks(&r);
+    wait(&mut r, 3);
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), presence_before, "Away pauses presence polling");
+    assert_eq!(checks(&r), checks_before, "read-marker-only chat list change does not re-check open chat");
+}

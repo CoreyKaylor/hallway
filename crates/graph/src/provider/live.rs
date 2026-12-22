@@ -10,7 +10,7 @@ use hallway_http::Request;
 use hallway_model::{ConversationId, Message};
 use hallway_provider::{Activity, ProviderEvent};
 
-use super::relay::{relay_chats_safety_seconds, relay_conversation_safety_seconds};
+use super::relay::{relay_chats_safety_seconds, relay_conversation_safety_seconds, relay_org_fanout_chats_seconds};
 use super::{ChatList, GraphProvider, Job, Target, seg};
 use crate::{map, wire};
 
@@ -31,35 +31,35 @@ const SLOW_MINUTES: i64 = 10;
 /// While checks fail (no network), at most one a minute.
 const FAILING_SECONDS: i64 = 60;
 
-/// Seconds between checks of the open conversation: often while the person is here and the
-/// conversation is lively, rarely while the window is hidden.
+/// Seconds between checks of the open conversation: moderately paced while the person is here and
+/// the conversation is lively, backing off sharply when quiet, idle, or hidden.
 pub(super) fn open_every(activity: Activity, quiet: Option<Duration>) -> i64 {
     let quiet = quiet.unwrap_or(Duration::MAX);
     match activity {
-        Activity::Active if quiet < Duration::minutes(2) => 5,
-        Activity::Active if quiet < Duration::minutes(10) => 15,
-        Activity::Active => 30,
-        Activity::Idle if quiet < Duration::minutes(10) => 30,
-        Activity::Idle => 60,
-        Activity::Away => 120,
+        Activity::Active if quiet < Duration::minutes(2) => 10,
+        Activity::Active if quiet < Duration::minutes(10) => 20,
+        Activity::Active => 45,
+        Activity::Idle if quiet < Duration::minutes(10) => 60,
+        Activity::Idle => 120,
+        Activity::Away => 300,
     }
 }
 
 /// Seconds between checks of the chat list (every other chat's newest message).
 pub(super) fn chats_every(activity: Activity) -> i64 {
     match activity {
-        Activity::Active => 30,
-        Activity::Idle => 60,
-        Activity::Away => 120,
+        Activity::Active => 40,
+        Activity::Idle => 120,
+        Activity::Away => 300,
     }
 }
 
 /// Seconds between rounds of loaded channels (Graph keeps no summary of them).
 pub(super) fn channels_every(activity: Activity) -> i64 {
     match activity {
-        Activity::Active => 120,
-        Activity::Idle => 300,
-        Activity::Away => 600,
+        Activity::Active => 180,
+        Activity::Idle => 600,
+        Activity::Away => 1200,
     }
 }
 
@@ -97,6 +97,13 @@ pub(super) struct Live {
     failing: bool,
     /// Graph refused the filter on when messages changed: chats are checked by their newest page.
     no_filter: bool,
+}
+
+impl Live {
+    /// Polling interval multiplier during Graph throttle backoff (`SLOWER` while throttled, else `1`).
+    pub(super) fn slow_multiplier(&self, now: DateTime<Utc>) -> i64 {
+        if self.slow_until.is_some_and(|t| t > now) { i64::from(SLOWER) } else { 1 }
+    }
 }
 
 /// The newest change among a page's messages and their replies.
@@ -178,9 +185,9 @@ impl GraphProvider {
             return;
         }
         let now = self.clock.now();
-        let slow = if self.live.slow_until.is_some_and(|t| t > now) { SLOWER } else { 1 };
+        let slow = self.live.slow_multiplier(now);
         let floor = if self.live.failing { FAILING_SECONDS } else { 0 };
-        let every = |s: i64| Duration::seconds((s * i64::from(slow)).max(floor));
+        let every = |s: i64| Duration::seconds((s * slow).max(floor));
         let due = |at: Option<DateTime<Utc>>, gap: Duration| at.is_none_or(|t| now - t >= gap);
         let activity = self.live.activity;
 
@@ -198,7 +205,13 @@ impl GraphProvider {
                 self.check(&open);
             }
         }
-        let chats_base = if self.relay.covers_all_chats() { relay_chats_safety_seconds(activity) } else { chats_every(activity) };
+        let chats_base = if self.relay.covers_all_chats() {
+            relay_chats_safety_seconds(activity)
+        } else if self.relay.is_org_fanout_live() {
+            relay_org_fanout_chats_seconds(activity)
+        } else {
+            chats_every(activity)
+        };
         if due(self.live.chats_at, every(chats_base)) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
             self.live.chats_at = Some(now);
             let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
@@ -373,13 +386,18 @@ impl GraphProvider {
         let created = |c: &wire::Chat| c.last_message_preview.as_ref().and_then(|p| p.created_date_time);
         let read_at = |c: &wire::Chat| c.viewpoint.as_ref().and_then(|v| v.last_message_read_date_time);
         let mut moved = Vec::new();
+        let mut message_moved: HashSet<String> = HashSet::new();
         let mut need_members = Vec::new();
         for c in page.value {
             let before = self.previews.get(&c.id).and_then(created);
             let before_read = self.previews.get(&c.id).and_then(read_at);
             let known = self.chats.contains_key(&c.id);
-            if !known || created(&c) != before || read_at(&c) != before_read {
+            let latest = created(&c);
+            if !known || latest != before || read_at(&c) != before_read {
                 moved.push(c.id.clone());
+            }
+            if !known || latest != before {
+                message_moved.insert(c.id.clone());
             }
             if list != ChatList::Previews {
                 self.store_chat(c.clone());
@@ -400,17 +418,26 @@ impl GraphProvider {
             }
         }
         self.learn(people);
-        let ids: Vec<ConversationId> = conversations.iter().map(|c| c.id.clone()).collect();
         if !conversations.is_empty() {
             self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
         }
         if let Some(open) = self.live.open.clone()
-            && ids.contains(&open)
+            && message_moved.contains(open.as_str())
             && self.live.loaded.contains(&open)
             && !self.checking(&open)
         {
-            self.live.open_at = Some(self.clock.now());
-            self.check(&open);
+            // Only re-check the open chat if its preview timestamp is genuinely newer than what
+            // we already loaded/fetched, avoiding redundant GETs after own reads or open polls.
+            let preview_at = self.previews.get(open.as_str()).and_then(created);
+            let unseen = match (preview_at, self.live.since.get(&open)) {
+                (Some(at), Some(&since)) => at > since,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if unseen {
+                self.live.open_at = Some(self.clock.now());
+                self.check(&open);
+            }
         }
         if std::mem::take(&mut self.relay.recheck_chats) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
             self.live.chats_at = Some(self.clock.now());
