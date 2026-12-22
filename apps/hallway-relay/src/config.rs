@@ -56,6 +56,14 @@ pub struct RelayArgs {
     #[arg(long, env = "RELAY_MAX_CHANNELS", default_value_t = 100_000)]
     pub max_channels: usize,
 
+    /// Maximum simultaneously registered channels per bearer token.
+    #[arg(long, env = "RELAY_MAX_CHANNELS_PER_TOKEN", default_value_t = 100)]
+    pub max_channels_per_token: usize,
+
+    /// Hard cap on simultaneous TCP connections accepted by the listener.
+    #[arg(long, env = "RELAY_MAX_CONNECTIONS", default_value_t = 4096)]
+    pub max_connections: usize,
+
     /// Default channel lifetime in seconds (clamped to 60..=604800).
     #[arg(long, env = "RELAY_CHANNEL_TTL_SECONDS", default_value_t = 86_400)]
     pub channel_ttl_seconds: u64,
@@ -161,6 +169,8 @@ pub struct RelayConfig {
     pub key_ring: KeyRing,
     pub ephemeral_secret: bool,
     pub max_channels: usize,
+    pub max_channels_per_token: usize,
+    pub max_connections: usize,
     pub max_watched_per_channel: usize,
     pub default_channel_ttl: Duration,
     pub idle_evict: Duration,
@@ -230,6 +240,8 @@ impl RelayArgs {
             key_ring,
             ephemeral_secret,
             max_channels: self.max_channels.max(1),
+            max_channels_per_token: self.max_channels_per_token.max(1),
+            max_connections: self.max_connections.max(1),
             max_watched_per_channel: self.max_watched_per_channel.clamp(1, 5000),
             default_channel_ttl: Duration::from_secs(ttl_secs),
             idle_evict: Duration::from_secs(self.idle_evict_seconds.max(5)),

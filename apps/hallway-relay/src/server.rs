@@ -1,6 +1,7 @@
 //! HTTP/1.1 + HTTP/2 router, SSE streaming, Graph webhook ingress, and optional native `rustls`
 //! TLS server for `hallway-relay`.
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode};
@@ -22,7 +23,7 @@ use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use hallway_relay_protocol::wire::{MAX_VALIDATION_TOKEN_BYTES, PROTOCOL_VERSION, ReconnectPayload, ResyncPayload};
 use hallway_relay_protocol::{ChannelId, CreateChannelRequest, CreateChannelResponse, RenewChannelResponse, WatchConversationsRequest};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig;
@@ -31,10 +32,22 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_rustls::TlsAcceptor;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
+
+/// Maximum JSON body accepted on `POST /v1/channels` and `POST /v1/channels/{id}/renew`.
+const MAX_CONTROL_BODY_BYTES: usize = 4 * 1024;
+/// Maximum JSON body accepted on `PUT /v1/channels/{id}/watch`.
+const MAX_WATCH_BODY_BYTES: usize = 64 * 1024;
+/// Upper bound for completing a TLS handshake before closing a stalled socket.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for reading HTTP/1.1 request headers before closing a slowloris connection.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for reading an authenticated POST/PUT request body.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 use crate::broker::{Broker, BrokerError, BrokerEvent, InMemoryBroker, InMemoryBrokerConfig, PublishOutcome, ReplayPlan};
 use crate::config::{RelayConfig, TlsPaths, clamp_ttl, hash_token};
@@ -55,6 +68,7 @@ impl AppState {
         let broker: Arc<dyn Broker> = Arc::new(InMemoryBroker::new(
             InMemoryBrokerConfig {
                 max_channels: config.max_channels,
+                max_channels_per_token: config.max_channels_per_token,
                 max_watched_per_channel: config.max_watched_per_channel,
                 ring_capacity: config.ring_capacity,
                 ring_max_bytes: config.ring_max_bytes,
@@ -158,7 +172,7 @@ where
     info!(%local_addr, public_url = %state.config.public_url, protocol, org_fanout, "hallway-relay listening");
 
     let shutdown_rx = spawn_shutdown_watcher(Arc::clone(&state.broker), shutdown);
-    accept_loop(listener, app, tls_acceptor, shutdown_rx).await;
+    accept_loop(listener, app, tls_acceptor, state.config.max_connections, shutdown_rx).await;
 
     let tenant_handle = state.tenant.read().ok().and_then(|g| g.clone());
     if let Some(handle) = tenant_handle {
@@ -209,7 +223,14 @@ where
     shutdown_rx
 }
 
-async fn accept_loop(listener: TcpListener, app: Router, tls_acceptor: Option<TlsAcceptor>, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+async fn accept_loop(
+    listener: TcpListener,
+    app: Router,
+    tls_acceptor: Option<TlsAcceptor>,
+    max_connections: usize,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let conn_limit = Arc::new(Semaphore::new(max_connections.max(1)));
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -218,12 +239,25 @@ async fn accept_loop(listener: TcpListener, app: Router, tls_acceptor: Option<Tl
                 }
             }
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else { continue };
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        // Brief backoff avoids a 100% CPU spin under EMFILE/ENFILE exhaustion.
+                        warn!(error = %err, "TCP accept error; backing off briefly");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let svc = app.clone();
                 let tls = tls_acceptor.clone();
                 let mut conn_shutdown = shutdown_rx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     serve_connection(stream, svc, tls, &mut conn_shutdown).await;
                 });
             }
@@ -238,10 +272,14 @@ async fn serve_connection(
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) {
     let service = TowerToHyperService::new(router);
-    let builder = AutoHttpBuilder::new(TokioExecutor::new());
+    let mut builder = AutoHttpBuilder::new(TokioExecutor::new());
+    builder.http1().timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);
+    builder.http2().timer(TokioTimer::new()).keep_alive_interval(Some(Duration::from_secs(30))).keep_alive_timeout(Duration::from_secs(15));
     match tls {
         Some(acceptor) => {
-            let Ok(tls_stream) = acceptor.accept(stream).await else { return };
+            let Ok(Ok(tls_stream)) = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
+                return;
+            };
             let io = TokioIo::new(tls_stream);
             let conn = builder.serve_connection(io, service);
             tokio::pin!(conn);
@@ -286,15 +324,26 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, StatusCode> {
+    match tokio::time::timeout(BODY_READ_TIMEOUT, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+    }
+}
+
 async fn create_channel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Option<Json<CreateChannelRequest>>,
+    body: Body,
 ) -> Result<(StatusCode, Json<CreateChannelResponse>), StatusCode> {
-    if !authorize_client(&state.config, &headers) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let owner_hash = authorize_client(&state.config, &headers)?;
+    let bytes = read_body_limited(body, MAX_CONTROL_BODY_BYTES).await?;
+    let req: CreateChannelRequest = if trim_ascii_whitespace(&bytes).is_empty() {
+        CreateChannelRequest::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
     let ttl = clamp_ttl(req.ttl_seconds, state.config.default_channel_ttl);
     let expires_at = Utc::now() + chrono::Duration::seconds(ttl.as_secs() as i64);
 
@@ -307,11 +356,7 @@ async fn create_channel(
     let stream_token = URL_SAFE_NO_PAD.encode(stream_secret);
     let stream_token_hash = hash_token(&stream_token);
 
-    state.broker.register(channel_id, stream_token_hash, expires_at).map_err(|e| match e {
-        BrokerError::CapacityReached => StatusCode::SERVICE_UNAVAILABLE,
-        BrokerError::NotFound => StatusCode::NOT_FOUND,
-        BrokerError::Unauthorized => StatusCode::UNAUTHORIZED,
-    })?;
+    state.broker.register(channel_id, owner_hash, stream_token_hash, expires_at).map_err(map_broker_err)?;
 
     let hook_token = state.config.key_ring.sign(channel_id, expires_at);
     let hook_url = format!("{}/hook/{hook_token}", state.config.public_url);
@@ -337,10 +382,13 @@ async fn watch_channel(
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<WatchConversationsRequest>,
+    body: Body,
 ) -> Result<StatusCode, StatusCode> {
     let channel_id: ChannelId = id_str.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let token_hash = bearer_hash(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    state.broker.authorize(channel_id, &token_hash).map_err(map_broker_err)?;
+    let bytes = read_body_limited(body, MAX_WATCH_BODY_BYTES).await?;
+    let req: WatchConversationsRequest = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     state.broker.set_watched(channel_id, &token_hash, req.conversations).map_err(map_broker_err)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -349,11 +397,17 @@ async fn renew_channel(
     State(state): State<Arc<AppState>>,
     Path(id_str): Path<String>,
     headers: HeaderMap,
-    body: Option<Json<CreateChannelRequest>>,
+    body: Body,
 ) -> Result<Json<RenewChannelResponse>, StatusCode> {
     let channel_id: ChannelId = id_str.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let token_hash = bearer_hash(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    let req = body.map(|Json(r)| r).unwrap_or_default();
+    state.broker.authorize(channel_id, &token_hash).map_err(map_broker_err)?;
+    let bytes = read_body_limited(body, MAX_CONTROL_BODY_BYTES).await?;
+    let req: CreateChannelRequest = if trim_ascii_whitespace(&bytes).is_empty() {
+        CreateChannelRequest::default()
+    } else {
+        serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
     let ttl = clamp_ttl(req.ttl_seconds, state.config.default_channel_ttl);
     let expires_at = Utc::now() + chrono::Duration::seconds(ttl.as_secs() as i64);
 
@@ -389,62 +443,95 @@ async fn stream_channel(State(state): State<Arc<AppState>>, Path(id_str): Path<S
 }
 
 fn build_sse_stream(sub: crate::broker::Subscription, metrics: Arc<Metrics>) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
-    let mut initial: Vec<Event> = Vec::new();
-    let mut high_water: u64 = 0;
+    let mut pending: VecDeque<Event> = VecDeque::new();
+    let mut high_water: u64 = sub.high_water;
 
     match sub.replay {
         ReplayPlan::Events(events) => {
             for (id, kind, payload) in events {
                 high_water = high_water.max(id);
                 if let Ok(text) = std::str::from_utf8(&payload) {
-                    initial.push(Event::default().id(id.to_string()).event(kind.sse_name()).data(text));
+                    pending.push_back(Event::default().id(id.to_string()).event(kind.sse_name()).data(text));
                 }
             }
         }
         ReplayPlan::Resync { reason } => {
             metrics.resyncs_sent.fetch_add(1, Ordering::Relaxed);
             let data = serde_json::to_string(&ResyncPayload { reason: reason.to_string() }).unwrap_or_else(|_| "{}".to_string());
-            initial.push(Event::default().event("resync").data(data));
+            pending.push_back(Event::default().event("resync").data(data));
         }
     }
 
     let guard = sub.guard;
     let rx = sub.receiver;
-    stream::unfold((initial.into_iter(), rx, high_water, guard, metrics, false), |(mut init, mut rx, mut hw, guard, metrics, done)| async move {
+    stream::unfold((pending, rx, high_water, guard, metrics, false), |(mut pending, mut rx, mut hw, guard, metrics, done)| async move {
         if done {
             return None;
         }
-        if let Some(ev) = init.next() {
-            return Some((Ok(ev), (init, rx, hw, guard, metrics, false)));
+        if let Some(ev) = pending.pop_front() {
+            return Some((Ok(ev), (pending, rx, hw, guard, metrics, false)));
         }
         loop {
             match rx.recv().await {
-                Ok(BrokerEvent::Event { id, kind, payload }) => {
+                Ok(BrokerEvent::Notify { id }) => {
                     if id <= hw {
                         continue;
                     }
-                    hw = id;
-                    if let Ok(text) = std::str::from_utf8(&payload) {
-                        let ev = Event::default().id(id.to_string()).event(kind.sse_name()).data(text);
-                        return Some((Ok(ev), (init, rx, hw, guard, metrics, false)));
+                    let (plan, latest) = guard.read_since(hw);
+                    match plan {
+                        ReplayPlan::Events(events) => {
+                            for (ev_id, kind, payload) in events {
+                                hw = hw.max(ev_id);
+                                if let Ok(text) = std::str::from_utf8(&payload) {
+                                    pending.push_back(Event::default().id(ev_id.to_string()).event(kind.sse_name()).data(text));
+                                }
+                            }
+                            if let Some(ev) = pending.pop_front() {
+                                return Some((Ok(ev), (pending, rx, hw, guard, metrics, false)));
+                            }
+                        }
+                        ReplayPlan::Resync { reason } => {
+                            hw = hw.max(latest).max(id);
+                            metrics.resyncs_sent.fetch_add(1, Ordering::Relaxed);
+                            let data = serde_json::to_string(&ResyncPayload { reason: reason.to_string() }).unwrap_or_else(|_| "{}".to_string());
+                            let ev = Event::default().event("resync").data(data);
+                            return Some((Ok(ev), (pending, rx, hw, guard, metrics, false)));
+                        }
                     }
                 }
                 Ok(BrokerEvent::Resync { reason }) => {
                     metrics.resyncs_sent.fetch_add(1, Ordering::Relaxed);
                     let data = serde_json::to_string(&ResyncPayload { reason }).unwrap_or_else(|_| "{}".to_string());
                     let ev = Event::default().event("resync").data(data);
-                    return Some((Ok(ev), (init, rx, hw, guard, metrics, false)));
+                    return Some((Ok(ev), (pending, rx, hw, guard, metrics, false)));
                 }
                 Ok(BrokerEvent::Reconnect { reason }) => {
                     let data = serde_json::to_string(&ReconnectPayload { reason }).unwrap_or_else(|_| "{}".to_string());
                     let ev = Event::default().event("reconnect").data(data);
-                    return Some((Ok(ev), (init, rx, hw, guard, metrics, true)));
+                    return Some((Ok(ev), (pending, rx, hw, guard, metrics, true)));
                 }
                 Err(RecvError::Lagged(_)) => {
-                    metrics.resyncs_sent.fetch_add(1, Ordering::Relaxed);
-                    let data = serde_json::to_string(&ResyncPayload { reason: "lagged".to_string() }).unwrap_or_else(|_| "{}".to_string());
-                    let ev = Event::default().event("resync").data(data);
-                    return Some((Ok(ev), (init, rx, hw, guard, metrics, false)));
+                    let (plan, latest) = guard.read_since(hw);
+                    match plan {
+                        ReplayPlan::Events(events) if !events.is_empty() => {
+                            for (ev_id, kind, payload) in events {
+                                hw = hw.max(ev_id);
+                                if let Ok(text) = std::str::from_utf8(&payload) {
+                                    pending.push_back(Event::default().id(ev_id.to_string()).event(kind.sse_name()).data(text));
+                                }
+                            }
+                            if let Some(ev) = pending.pop_front() {
+                                return Some((Ok(ev), (pending, rx, hw, guard, metrics, false)));
+                            }
+                        }
+                        _ => {
+                            hw = hw.max(latest);
+                            metrics.resyncs_sent.fetch_add(1, Ordering::Relaxed);
+                            let data = serde_json::to_string(&ResyncPayload { reason: "lagged".to_string() }).unwrap_or_else(|_| "{}".to_string());
+                            let ev = Event::default().event("resync").data(data);
+                            return Some((Ok(ev), (pending, rx, hw, guard, metrics, false)));
+                        }
+                    }
                 }
                 Err(RecvError::Closed) => return None,
             }
@@ -456,7 +543,7 @@ async fn tenant_graph_webhook(
     State(state): State<Arc<AppState>>,
     Path(hook_token): Path<String>,
     Query(query): Query<ValidationQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let Some(tenant) = state.tenant.read().ok().and_then(|g| g.clone()) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -477,6 +564,13 @@ async fn tenant_graph_webhook(
         state.metrics.validations_ok.fetch_add(1, Ordering::Relaxed);
         return ([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))], val_token).into_response();
     }
+    let body = match read_body_limited(body, state.config.max_body_bytes).await {
+        Ok(b) => b,
+        Err(status) => {
+            state.metrics.tenant_webhooks_rejected.fetch_add(1, Ordering::Relaxed);
+            return status.into_response();
+        }
+    };
     match tenant.ingest_webhook(&body) {
         Some(_) => StatusCode::ACCEPTED.into_response(),
         None => {
@@ -496,7 +590,7 @@ async fn graph_webhook(
     State(state): State<Arc<AppState>>,
     Path(hook_token): Path<String>,
     Query(query): Query<ValidationQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let now = Utc::now();
     let verified = match state.config.key_ring.verify(&hook_token, now) {
@@ -511,7 +605,7 @@ async fn graph_webhook(
         }
     };
 
-    // Fast path: Microsoft Graph subscription validation handshake.
+    // Fast path: Microsoft Graph subscription validation handshake (no body read needed).
     if let Some(val_token) = query.validation_token {
         if val_token.is_empty() || val_token.len() > MAX_VALIDATION_TOKEN_BYTES {
             state.metrics.validations_rejected.fetch_add(1, Ordering::Relaxed);
@@ -520,6 +614,14 @@ async fn graph_webhook(
         state.metrics.validations_ok.fetch_add(1, Ordering::Relaxed);
         return ([(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"))], val_token).into_response();
     }
+
+    let body = match read_body_limited(body, state.config.max_body_bytes).await {
+        Ok(b) => b,
+        Err(status) => {
+            state.metrics.webhooks_rejected.fetch_add(1, Ordering::Relaxed);
+            return status.into_response();
+        }
+    };
 
     // Minimal envelope sanity check: must be UTF-8 JSON object without deserializing inner ciphertext.
     let trimmed = trim_ascii_whitespace(&body);
@@ -548,18 +650,18 @@ async fn graph_webhook(
     }
 }
 
-fn authorize_client(config: &RelayConfig, headers: &HeaderMap) -> bool {
+fn authorize_client(config: &RelayConfig, headers: &HeaderMap) -> Result<Option<[u8; 32]>, StatusCode> {
     if config.allow_unauthenticated && config.token_hashes.is_empty() {
-        return true;
+        return Ok(None);
     }
     let Some(candidate) = bearer_hash(headers) else {
-        return false;
+        return Err(StatusCode::UNAUTHORIZED);
     };
     let mut matched = subtle::Choice::from(0u8);
     for allowed in &config.token_hashes {
         matched |= candidate.ct_eq(allowed);
     }
-    bool::from(matched)
+    if bool::from(matched) { Ok(Some(candidate)) } else { Err(StatusCode::UNAUTHORIZED) }
 }
 
 fn bearer_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
@@ -571,6 +673,7 @@ fn bearer_hash(headers: &HeaderMap) -> Option<[u8; 32]> {
 fn map_broker_err(err: BrokerError) -> StatusCode {
     match err {
         BrokerError::CapacityReached => StatusCode::SERVICE_UNAVAILABLE,
+        BrokerError::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
         BrokerError::NotFound => StatusCode::NOT_FOUND,
         BrokerError::Unauthorized => StatusCode::UNAUTHORIZED,
     }

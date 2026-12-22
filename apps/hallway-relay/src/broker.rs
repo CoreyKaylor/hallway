@@ -36,9 +36,13 @@ impl EventKind {
 }
 
 /// Item broadcast from webhook ingest to connected SSE subscribers.
+///
+/// Event payloads stay exclusively inside each channel's byte-bounded [`RingState`] rather than
+/// being duplicated in the `broadcast` ring buffer, keeping per-channel memory bounded by
+/// `ring_max_bytes`.
 #[derive(Clone, Debug)]
 pub enum BrokerEvent {
-    Event { id: u64, kind: EventKind, payload: Bytes },
+    Notify { id: u64 },
     Resync { reason: String },
     Reconnect { reason: String },
 }
@@ -47,6 +51,7 @@ pub enum BrokerEvent {
 #[derive(Debug)]
 pub struct Subscription {
     pub replay: ReplayPlan,
+    pub high_water: u64,
     pub receiver: broadcast::Receiver<BrokerEvent>,
     pub guard: StreamGuard,
 }
@@ -60,6 +65,7 @@ pub enum ReplayPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrokerError {
     CapacityReached,
+    QuotaExceeded,
     NotFound,
     Unauthorized,
 }
@@ -73,7 +79,14 @@ pub enum PublishOutcome {
 
 /// Pluggable routing & fanout backend.
 pub trait Broker: Send + Sync {
-    fn register(&self, id: ChannelId, stream_token_hash: [u8; 32], expires_at: DateTime<Utc>) -> Result<(), BrokerError>;
+    fn register(
+        &self,
+        id: ChannelId,
+        owner_hash: Option<[u8; 32]>,
+        stream_token_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), BrokerError>;
+    fn authorize(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError>;
     fn renew(&self, id: ChannelId, stream_token_hash: &[u8; 32], new_expiry: DateTime<Utc>) -> Result<(), BrokerError>;
     fn remove(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError>;
     fn set_watched(&self, id: ChannelId, stream_token_hash: &[u8; 32], conversations: Vec<String>) -> Result<usize, BrokerError>;
@@ -89,6 +102,7 @@ pub trait Broker: Send + Sync {
 #[derive(Clone, Copy, Debug)]
 pub struct InMemoryBrokerConfig {
     pub max_channels: usize,
+    pub max_channels_per_token: usize,
     pub max_watched_per_channel: usize,
     pub ring_capacity: usize,
     pub ring_max_bytes: usize,
@@ -100,12 +114,14 @@ pub struct InMemoryBrokerConfig {
 pub struct InMemoryBroker {
     shards: Vec<RwLock<HashMap<ChannelId, Arc<ChannelSlot>>>>,
     watchers: RwLock<HashMap<String, HashSet<ChannelId>>>,
+    owner_counts: Mutex<HashMap<[u8; 32], usize>>,
     total_channels: AtomicUsize,
     cfg: InMemoryBrokerConfig,
     metrics: Arc<Metrics>,
 }
 
 struct ChannelSlot {
+    owner_hash: Option<[u8; 32]>,
     stream_token_hash: [u8; 32],
     expires_at: RwLock<DateTime<Utc>>,
     ring: Mutex<RingState>,
@@ -158,6 +174,18 @@ pub struct StreamGuard {
     slot: Arc<ChannelSlot>,
 }
 
+impl StreamGuard {
+    /// Read any events newer than `last_id` from this channel's byte-bounded ring, returning
+    /// `(plan, latest_assigned_id)`.
+    pub fn read_since(&self, last_id: u64) -> (ReplayPlan, u64) {
+        let Ok(ring) = self.slot.ring.lock() else {
+            return (ReplayPlan::Events(Vec::new()), last_id);
+        };
+        let latest = ring.next_id.saturating_sub(1);
+        (compute_replay(&ring, Some(last_id)), latest)
+    }
+}
+
 impl std::fmt::Debug for StreamGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StreamGuard")
@@ -179,7 +207,26 @@ impl Drop for StreamGuard {
 impl InMemoryBroker {
     pub fn new(cfg: InMemoryBrokerConfig, metrics: Arc<Metrics>) -> Self {
         let shards = (0..SHARDS).map(|_| RwLock::new(HashMap::new())).collect();
-        Self { shards, watchers: RwLock::new(HashMap::new()), total_channels: AtomicUsize::new(0), cfg, metrics }
+        Self {
+            shards,
+            watchers: RwLock::new(HashMap::new()),
+            owner_counts: Mutex::new(HashMap::new()),
+            total_channels: AtomicUsize::new(0),
+            cfg,
+            metrics,
+        }
+    }
+
+    fn release_owner(&self, owner: Option<[u8; 32]>) {
+        let Some(owner) = owner else { return };
+        if let Ok(mut counts) = self.owner_counts.lock()
+            && let Some(c) = counts.get_mut(&owner)
+        {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                counts.remove(&owner);
+            }
+        }
     }
 
     fn shard(&self, id: &ChannelId) -> &RwLock<HashMap<ChannelId, Arc<ChannelSlot>>> {
@@ -228,20 +275,36 @@ impl InMemoryBroker {
             }
             assigned
         };
-        let subscribers = slot.tx.send(BrokerEvent::Event { id: event_id, kind, payload }).unwrap_or(0);
+        let subscribers = slot.tx.send(BrokerEvent::Notify { id: event_id }).unwrap_or(0);
         Some((event_id, subscribers))
     }
 }
 
 impl Broker for InMemoryBroker {
-    fn register(&self, id: ChannelId, stream_token_hash: [u8; 32], expires_at: DateTime<Utc>) -> Result<(), BrokerError> {
+    fn register(
+        &self,
+        id: ChannelId,
+        owner_hash: Option<[u8; 32]>,
+        stream_token_hash: [u8; 32],
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), BrokerError> {
+        if let Some(owner) = owner_hash {
+            let mut counts = self.owner_counts.lock().map_err(|_| BrokerError::CapacityReached)?;
+            let count = counts.entry(owner).or_insert(0);
+            if *count >= self.cfg.max_channels_per_token {
+                return Err(BrokerError::QuotaExceeded);
+            }
+            *count += 1;
+        }
         let prev = self.total_channels.fetch_add(1, Ordering::Relaxed);
         if prev >= self.cfg.max_channels {
             self.total_channels.fetch_sub(1, Ordering::Relaxed);
+            self.release_owner(owner_hash);
             return Err(BrokerError::CapacityReached);
         }
-        let (tx, _rx) = broadcast::channel(self.cfg.ring_capacity.max(16));
+        let (tx, _rx) = broadcast::channel(self.cfg.ring_capacity.clamp(16, 128));
         let slot = Arc::new(ChannelSlot {
+            owner_hash,
             stream_token_hash,
             expires_at: RwLock::new(expires_at),
             ring: Mutex::new(RingState {
@@ -261,16 +324,22 @@ impl Broker for InMemoryBroker {
             Ok(mut map) => map.insert(id, slot).is_none(),
             Err(_) => {
                 self.total_channels.fetch_sub(1, Ordering::Relaxed);
+                self.release_owner(owner_hash);
                 return Err(BrokerError::CapacityReached);
             }
         };
         if !inserted_new {
             self.total_channels.fetch_sub(1, Ordering::Relaxed);
+            self.release_owner(owner_hash);
         } else {
             self.metrics.active_channels.fetch_add(1, Ordering::Relaxed);
             self.metrics.channels_created.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn authorize(&self, id: ChannelId, stream_token_hash: &[u8; 32]) -> Result<(), BrokerError> {
+        self.get_authorized(&id, stream_token_hash).map(|_| ())
     }
 
     fn renew(&self, id: ChannelId, stream_token_hash: &[u8; 32], new_expiry: DateTime<Utc>) -> Result<(), BrokerError> {
@@ -294,6 +363,7 @@ impl Broker for InMemoryBroker {
         };
         if let Some(slot) = removed {
             self.detach_watched(id, &slot);
+            self.release_owner(slot.owner_hash);
             let _ = slot.tx.send(BrokerEvent::Reconnect { reason: "channel_removed".to_string() });
             self.total_channels.fetch_sub(1, Ordering::Relaxed);
             self.metrics.active_channels.fetch_sub(1, Ordering::Relaxed);
@@ -342,14 +412,15 @@ impl Broker for InMemoryBroker {
     fn subscribe(&self, id: ChannelId, stream_token_hash: &[u8; 32], last_event_id: Option<u64>) -> Result<Subscription, BrokerError> {
         let slot = self.get_authorized(&id, stream_token_hash)?;
         let receiver = slot.tx.subscribe();
-        let replay = {
+        let (replay, high_water) = {
             let mut ring = slot.ring.lock().map_err(|_| BrokerError::NotFound)?;
             ring.subscribers = ring.subscribers.saturating_add(1);
             ring.last_detached = None;
-            compute_replay(&ring, last_event_id)
+            let latest = ring.next_id.saturating_sub(1);
+            (compute_replay(&ring, last_event_id), latest)
         };
         self.metrics.active_streams.fetch_add(1, Ordering::Relaxed);
-        Ok(Subscription { replay, receiver, guard: StreamGuard { slot } })
+        Ok(Subscription { replay, high_water, receiver, guard: StreamGuard { slot } })
     }
 
     fn publish(&self, id: ChannelId, payload: Bytes) -> PublishOutcome {
@@ -417,6 +488,7 @@ impl Broker for InMemoryBroker {
         let removed = evicted.len();
         for (id, slot) in evicted {
             self.detach_watched(id, &slot);
+            self.release_owner(slot.owner_hash);
             // Tell any attached SSE stream to close so StreamGuard drops `Arc<ChannelSlot>`
             // instead of keeping a dead channel open with keepalives.
             let _ = slot.tx.send(BrokerEvent::Reconnect { reason: "channel_expired".to_string() });
@@ -482,6 +554,7 @@ mod tests {
         let broker = InMemoryBroker::new(
             InMemoryBrokerConfig {
                 max_channels: 16,
+                max_channels_per_token: 4,
                 ring_capacity: 8,
                 ring_max_bytes: 64 * 1024,
                 hook_rate_per_min: 60,
@@ -493,7 +566,7 @@ mod tests {
         let now = Utc::now();
         let tok = [0x11; 32];
         let id1 = ChannelId::from_bytes([1; 16]);
-        broker.register(id1, tok, now + ChronoDuration::seconds(10)).unwrap();
+        broker.register(id1, Some([0xaa; 32]), tok, now + ChronoDuration::seconds(10)).unwrap();
         let mut sub1 = broker.subscribe(id1, &tok, None).unwrap();
 
         // Sweeping past expiry evicts the channel AND tells the live SSE subscriber to reconnect.
@@ -503,7 +576,7 @@ mod tests {
 
         // Explicit removal also tells the live SSE subscriber to reconnect.
         let id2 = ChannelId::from_bytes([2; 16]);
-        broker.register(id2, tok, now + ChronoDuration::hours(1)).unwrap();
+        broker.register(id2, Some([0xaa; 32]), tok, now + ChronoDuration::hours(1)).unwrap();
         let mut sub2 = broker.subscribe(id2, &tok, None).unwrap();
         broker.remove(id2, &tok).unwrap();
         assert!(matches!(sub2.receiver.try_recv(), Ok(BrokerEvent::Reconnect { reason }) if reason == "channel_removed"));

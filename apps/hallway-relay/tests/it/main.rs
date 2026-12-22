@@ -59,6 +59,8 @@ fn test_config(tokens: &[&str], ring_capacity: usize, hook_burst: u32) -> RelayC
         key_ring: KeyRing::single(HookSecret::from_bytes([0x55; 32])),
         ephemeral_secret: false,
         max_channels: 1000,
+        max_channels_per_token: 100,
+        max_connections: 256,
         max_watched_per_channel: 500,
         default_channel_ttl: Duration::from_secs(3600),
         idle_evict: Duration::from_secs(60),
@@ -634,4 +636,53 @@ async fn removed_channel_sends_reconnect_and_closes_live_sse_stream() {
 
     relay.stop().await;
     check.expect("sse close check");
+}
+
+#[tokio::test]
+async fn enforces_per_token_channel_quota_and_rejects_unauthenticated_before_body_read() {
+    let mut cfg = test_config(&["tok-a", "tok-b"], 8, 50);
+    cfg.max_channels_per_token = 2;
+    let relay = RunningRelay::start(cfg).await;
+    let base_url = relay.url("");
+
+    let check = tokio::task::spawn_blocking(move || {
+        let agent = http_agent();
+        let big = "x".repeat(64 * 1024);
+
+        // Oversized unauthenticated channel request and forged webhook are rejected BEFORE body limit (401/404, not 413).
+        let unauth_big = agent.post(format!("{base_url}/v1/channels")).send(big.as_str()).expect("unauth big");
+        assert_eq!(unauth_big.status().as_u16(), 401);
+        let forged_big = agent.post(format!("{base_url}/hook/forged")).send(big.as_str()).expect("forged big");
+        assert_eq!(forged_big.status().as_u16(), 404);
+
+        // Token A can create up to its quota of 2 channels; the 3rd returns 429.
+        let mut ch_a1 = agent.post(format!("{base_url}/v1/channels")).header("Authorization", "Bearer tok-a").send("{}").expect("a1");
+        assert_eq!(ch_a1.status().as_u16(), 201);
+        let a1: CreateChannelResponse = serde_json::from_slice(&ch_a1.body_mut().read_to_vec().unwrap()).unwrap();
+
+        let ch_a2 = agent.post(format!("{base_url}/v1/channels")).header("Authorization", "Bearer tok-a").send("{}").expect("a2");
+        assert_eq!(ch_a2.status().as_u16(), 201);
+
+        let ch_a3 = agent.post(format!("{base_url}/v1/channels")).header("Authorization", "Bearer tok-a").send("{}").expect("a3");
+        assert_eq!(ch_a3.status().as_u16(), 429, "per-token channel quota must reject 3rd channel");
+
+        // Token B has its own quota and still succeeds.
+        let ch_b1 = agent.post(format!("{base_url}/v1/channels")).header("Authorization", "Bearer tok-b").send("{}").expect("b1");
+        assert_eq!(ch_b1.status().as_u16(), 201);
+
+        // Deleting one of token A's channels frees its quota slot.
+        let del = agent
+            .delete(format!("{base_url}/v1/channels/{}", a1.channel_id))
+            .header("Authorization", format!("Bearer {}", a1.stream_token))
+            .call()
+            .expect("del");
+        assert_eq!(del.status().as_u16(), 204);
+
+        let ch_a4 = agent.post(format!("{base_url}/v1/channels")).header("Authorization", "Bearer tok-a").send("{}").expect("a4");
+        assert_eq!(ch_a4.status().as_u16(), 201, "quota freed after channel deletion");
+    })
+    .await;
+
+    relay.stop().await;
+    check.expect("quota and pre-auth check");
 }
