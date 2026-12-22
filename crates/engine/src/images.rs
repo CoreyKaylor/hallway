@@ -2,14 +2,23 @@
 //! message can show (docs/images.md). Front-ends draw [`Picture`]s; the view only says what each
 //! one is and whether it is ready.
 
-use craft_image_codecs::{DecodeOptions, Limits, decode_with};
+use craft_image_codecs::{DecodeOptions, Format, Limits, decode_as_with, detect};
 
 /// Longest side a picture keeps after decoding, in pixels: wider than any message column at 2×.
 pub const MAX_SIDE: u32 = 1600;
 /// Largest file the engine will decode.
 const MAX_BYTES: usize = 32 << 20;
-/// Largest picture the decoder may produce before scaling (about 50 megapixels).
-const MAX_PIXELS: u64 = 50_000_000;
+/// Largest width or height a picture may declare before scaling.
+const MAX_DIM: u32 = 16_384;
+/// Largest picture the decoder may produce before scaling (16 megapixels).
+const MAX_PIXELS: u64 = 16_000_000;
+/// Maximum decoded pixel allocation budget (64 MiB) before downscaling to [`MAX_SIDE`].
+const MAX_ALLOC: u64 = 64 << 20;
+
+/// Web/chat image formats accepted from untrusted messages and link previews.
+const fn is_allowed_format(format: Format) -> bool {
+    matches!(format, Format::Png | Format::Jpeg | Format::WebP | Format::Gif | Format::Bmp | Format::Ico | Format::Avif)
+}
 
 /// A decoded picture: straight (not premultiplied) RGBA, 8 bits per channel, rows top to bottom.
 #[derive(Clone, PartialEq, Eq)]
@@ -25,7 +34,7 @@ impl std::fmt::Debug for Picture {
     }
 }
 
-/// Decode `bytes` (any format `craft-image-codecs` reads) and scale it to fit [`MAX_SIDE`].
+/// Decode `bytes` (standard web/chat raster formats) and scale it to fit [`MAX_SIDE`].
 ///
 /// # Errors
 /// Why the picture can't be shown, in words for the person.
@@ -36,8 +45,13 @@ pub fn decode(bytes: &[u8]) -> Result<Picture, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!("the picture is larger than {} MB", MAX_BYTES >> 20));
     }
-    let limits = Limits { max_width: 1 << 15, max_height: 1 << 15, max_pixels: MAX_PIXELS, max_alloc: MAX_PIXELS * 16 };
-    let image = decode_with(bytes, &DecodeOptions { limits, ..DecodeOptions::default() }).map_err(|e| format!("can't read the picture: {e}"))?;
+    let format = detect(bytes).ok_or_else(|| "can't read the picture: unrecognised format".to_string())?;
+    if !is_allowed_format(format) {
+        return Err(format!("can't read the picture: {} images are not supported", format.name()));
+    }
+    let limits = Limits { max_width: MAX_DIM, max_height: MAX_DIM, max_pixels: MAX_PIXELS, max_alloc: MAX_ALLOC };
+    let image =
+        decode_as_with(format, bytes, &DecodeOptions { limits, ..DecodeOptions::default() }).map_err(|e| format!("can't read the picture: {e}"))?;
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
         return Err("the picture has no pixels".into());
@@ -123,5 +137,41 @@ mod tests {
             let e = decode(bytes).expect_err("refused");
             assert!(!e.is_empty());
         }
+    }
+
+    #[test]
+    fn non_web_formats_are_rejected_before_decoding() {
+        let tiff_le = b"II*\0\x08\0\0\0\0\0\0\0";
+        let exr = b"\x76\x2f\x31\x01\x02\0\0\0\0\0\0\0";
+        for bytes in [&tiff_le[..], &exr[..]] {
+            let err = decode(bytes).expect_err("exotic format must be rejected");
+            assert!(err.contains("not supported"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn oversized_png_dimensions_are_rejected_by_pixel_limit() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        // Valid 5000x5000 (25 MP > MAX_PIXELS) PNG IHDR with valid CRC.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&5000u32.to_be_bytes());
+        ihdr.extend_from_slice(&5000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        let err = decode(&png).expect_err("25 MP PNG must be rejected before allocating pixels");
+        assert!(err.contains("can't read the picture"), "unexpected error: {err}");
     }
 }

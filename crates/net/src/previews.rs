@@ -165,12 +165,19 @@ fn fetch_preview(agent: &ureq::Agent, url: &str) -> Option<LinkPreview> {
 
 fn fetch_image(agent: &ureq::Agent, url: &str) -> Result<(Option<String>, Vec<u8>), String> {
     let (_, content_type, bytes) = fetch_public(agent, url, "image/*,*/*;q=0.1", MAX_IMAGE_BYTES)?;
-    if let Some(ct) = content_type.as_deref()
-        && !ct.to_ascii_lowercase().starts_with("image/")
-    {
+    check_image_content_type(content_type.as_deref())?;
+    Ok((content_type, bytes))
+}
+
+fn check_image_content_type(content_type: Option<&str>) -> Result<(), String> {
+    let Some(ct) = content_type else {
+        return Err("preview thumbnail was missing a Content-Type".into());
+    };
+    let mime = ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if !mime.starts_with("image/") || mime.starts_with("image/svg") {
         return Err("preview thumbnail was not an image".into());
     }
-    Ok((content_type, bytes))
+    Ok(())
 }
 
 /// Fetch `url` with SSRF checks on every redirect hop, HTTPS only, no credentials, bounded bytes.
@@ -396,7 +403,7 @@ fn display_host(url: &str) -> Option<String> {
 mod tests {
     use std::net::IpAddr;
 
-    use super::{WEB_IMAGE_PREFIX, check_public_url, is_public_ip, parse_html, resolve_url};
+    use super::{WEB_IMAGE_PREFIX, check_image_content_type, check_public_url, is_public_ip, parse_html, resolve_url};
 
     #[test]
     fn opengraph_and_title_fallback_extract_clean_previews() {
@@ -488,5 +495,15 @@ mod tests {
             "image alt had controls: {:?}",
             p.image
         );
+    }
+
+    #[test]
+    fn image_content_type_requires_raster_image_header() {
+        for bad in [None, Some(""), Some("text/html"), Some("application/octet-stream"), Some("image/svg+xml")] {
+            assert!(check_image_content_type(bad).is_err(), "{bad:?} must be refused");
+        }
+        for good in [Some("image/png"), Some("IMAGE/JPEG; charset=binary"), Some(" image/webp ")] {
+            assert!(check_image_content_type(good).is_ok(), "{good:?} should be allowed");
+        }
     }
 }
