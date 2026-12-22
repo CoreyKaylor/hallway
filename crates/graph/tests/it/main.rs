@@ -2431,3 +2431,72 @@ fn retry_after_supports_http_date_longer_caps_and_photo_batch_throttle() {
     r.settle();
     assert!(!r.requests_to("/photos/48x48/$value").is_empty(), "photo retried once per-item Retry-After elapsed");
 }
+
+#[test]
+fn paging_loops_stop_older_chats_recovers_after_failure_and_calendar_500_is_not_permanent_denial() {
+    use hallway_provider::Provider as _;
+
+    // 1. Repeating @odata.nextLink on /me/joinedTeams stops cleanly instead of looping forever.
+    let loop_url = "https://graph.microsoft.com/v1.0/me/joinedTeams?$skiptoken=loop";
+    let teams_loop = json!({
+        "value": [{"id": "t-1", "displayName": "Pottery", "internalId": "ch-gen"}],
+        "@odata.nextLink": loop_url
+    });
+    let transport = tenant()
+        .instead(Method::Get, "/me/joinedTeams", 200, &teams_loop.to_string())
+        // Transient 500 on first /me/calendarView must NOT permanently disable periodic calendar refresh.
+        .instead(Method::Get, "/me/calendarView?", 200, r#"{"value":[]}"#)
+        .once(Method::Get, "/me/calendarView?", Ok(Response::new(500, r#"{"error":{"code":"InternalServerError","message":"boom"}}"#)));
+    let mut r = Run::new(transport, Some(tokens(3600)));
+    assert_eq!(r.requests_to("$skiptoken=loop").len(), 1, "repeating nextLink followed at most once");
+    let cal_before = r.requests_to("/me/calendarView?").len();
+    assert_eq!(cal_before, 1);
+    // Advance past CALENDAR_EVERY_SECONDS (900s) -> calendarView retries because 500 did not set calendar_denied.
+    r.clock.advance(Duration::seconds(910));
+    r.settle();
+    assert!(r.requests_to("/me/calendarView?").len() > cal_before, "transient calendar 500 must not permanently set calendar_denied");
+
+    // 2. OlderChats failure preserves the nextLink so retrying `moreChats` loads the page.
+    let page2_url = "https://graph.microsoft.com/v1.0/me/chats?$skiptoken=page-2";
+    let older_url = "https://graph.microsoft.com/v1.0/me/chats?$skiptoken=older-p2";
+    let first_chats = json!({
+        "value": [
+            {"id": "c-dm", "chatType": "oneOnOne", "members": [
+                {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+             "lastMessagePreview": {"createdDateTime": "2026-11-24T09:00:00Z"},
+             "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T09:05:00Z"}}
+        ],
+        "@odata.nextLink": page2_url
+    });
+    let page2_chats = json!({
+        "value": [
+            {"id": "c-mid", "chatType": "group", "topic": "Last month", "members": [
+                {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+             "lastMessagePreview": {"createdDateTime": "2026-10-01T09:00:00Z"},
+             "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-10-01T09:05:00Z"}}
+        ],
+        "@odata.nextLink": older_url
+    });
+    let older_page = json!({
+        "value": [
+            {"id": "c-old", "chatType": "group", "topic": "Archive", "members": [
+                {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+             "lastMessagePreview": {"createdDateTime": "2026-09-01T09:00:00Z"},
+             "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-09-01T09:05:00Z"}}
+        ]
+    });
+    let transport = tenant()
+        .instead(Method::Get, "/me/chats?$expand=members,lastMessagePreview", 200, &first_chats.to_string())
+        .instead(Method::Get, "$skiptoken=page-2", 200, &page2_chats.to_string())
+        .instead(Method::Get, "$skiptoken=older-p2", 200, &older_page.to_string())
+        .once(Method::Get, "$skiptoken=older-p2", Ok(Response::new(500, r#"{"error":{"code":"InternalServerError","message":"transient"}}"#)));
+    let mut r = Run::new(transport, Some(tokens(600)));
+    // First MoreChats hits 500 -> link must be preserved in self.listing.older.
+    let _ = r.provider.handle(&hallway_provider::ProviderRequest::MoreChats);
+    r.settle();
+    assert_eq!(r.requests_to("$skiptoken=older-p2").len(), 1);
+    // Retry MoreChats -> preserved link succeeds and fetches older-p2 a second time.
+    let _ = r.provider.handle(&hallway_provider::ProviderRequest::MoreChats);
+    r.settle();
+    assert_eq!(r.requests_to("$skiptoken=older-p2").len(), 2, "failed OlderChats link preserved for retry");
+}

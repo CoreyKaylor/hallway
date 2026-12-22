@@ -29,6 +29,8 @@ const SETTINGS_PATH: &str = "/me/drive/special/approot:/settings.json:/content";
 
 /// Most messages Graph returns per page (chat and channel message lists).
 const MAX_PAGE: u32 = 50;
+/// Most pages followed for teams, channels, or chat-list pagination (bounds runaway nextLinks).
+const MAX_LIST_PAGES: usize = 50;
 /// Most ids per presence request.
 const PRESENCE_BATCH: usize = 650;
 /// Tries per request when Graph asks to wait or the network fails.
@@ -119,9 +121,15 @@ enum Job {
     Refresh,
     Me,
     Org,
-    Teams,
+    Teams {
+        pages: usize,
+        last_next: Option<String>,
+    },
     /// Teams the person is associated with via shared channels (best-effort alongside `Teams`).
-    AssociatedTeams,
+    AssociatedTeams {
+        pages: usize,
+        last_next: Option<String>,
+    },
     /// Profile photos, together in one `$batch` call.
     Photos {
         ids: Vec<ImageId>,
@@ -149,19 +157,24 @@ enum Job {
         team: TeamId,
         round: u64,
         all: bool,
+        pages: usize,
+        last_next: Option<String>,
     },
     MoreChats {
         list: ChatList,
         round: u64,
+        pages: usize,
+        last_next: Option<String>,
     },
     /// Calendar events from `/me/calendarView` (best-effort during listing) so Teams meetings
     /// whose chat hasn't been listed or never had a message still appear under Meetings.
     CalendarView {
         round: u64,
     },
-    /// A page of older chats (`moreChats`).
+    /// A page of older chats (`moreChats`); keeps `url` so a failed fetch can be retried.
     OlderChats {
         list: ChatList,
+        url: String,
     },
     Presence,
     Messages {
@@ -369,7 +382,7 @@ impl Job {
     }
 
     fn snapshot_part(&self) -> bool {
-        matches!(self, Job::Me | Job::Org | Job::Teams | Job::AssociatedTeams | Job::Chats { .. })
+        matches!(self, Job::Me | Job::Org | Job::Teams { .. } | Job::AssociatedTeams { .. } | Job::Chats { .. })
     }
 }
 
@@ -689,21 +702,25 @@ impl GraphProvider {
         }
     }
 
+    fn on_transport_error(&mut self, mut call: Call, e: String) {
+        // Non-idempotent creates that got no answer may have succeeded: retrying can duplicate them.
+        if matches!(call.job, Job::Send { .. }) {
+            self.fail(call, format!("no answer from Microsoft, so it may have arrived after all; refresh before sending it again ({e})"));
+        } else if call.attempts + 1 < MAX_ATTEMPTS && call.job.retriable_on_ambiguous_failure() {
+            call.attempts += 1;
+            let wait = Duration::seconds(1 << call.attempts);
+            self.delayed.push((self.clock.now() + wait, call));
+        } else {
+            self.fail_transport(call, format!("can't reach Microsoft: {e}"));
+        }
+    }
+
     fn on_answer(&mut self, ticket: Ticket, answer: Result<Response, String>) {
         let Some(mut call) = self.inflight.remove(&ticket) else { return };
         let response = match answer {
             Ok(r) => r,
             Err(e) => {
-                // Non-idempotent creates that got no answer may have succeeded: retrying can duplicate them.
-                if matches!(call.job, Job::Send { .. }) {
-                    self.fail(call, format!("no answer from Microsoft, so it may have arrived after all; refresh before sending it again ({e})"));
-                } else if call.attempts + 1 < MAX_ATTEMPTS && call.job.retriable_on_ambiguous_failure() {
-                    call.attempts += 1;
-                    let wait = Duration::seconds(1 << call.attempts);
-                    self.delayed.push((self.clock.now() + wait, call));
-                } else {
-                    self.fail_transport(call, format!("can't reach Microsoft: {e}"));
-                }
+                self.on_transport_error(call, e);
                 return;
             }
         };
@@ -770,7 +787,7 @@ impl GraphProvider {
                     && round == self.listing.round
                 {
                     let url = self.url(&format!("/teams/{}/channels?$select=id,displayName,webUrl", seg(team.as_str())));
-                    self.start(Job::Channels { team, round, all: false }, Request::get(url));
+                    self.start(Job::Channels { team, round, all: false, pages: 0, last_next: None }, Request::get(url));
                 }
             }
             // No settings kept yet: start from this device's.
@@ -785,7 +802,10 @@ impl GraphProvider {
                 self.start(Job::LoadSettings, request);
             }
             s if (200..300).contains(&s) => self.complete(call.job, &response),
-            _ => {
+            s => {
+                if matches!(call.job, Job::CalendarView { .. }) && matches!(s, 401 | 403) {
+                    self.calendar_denied = true;
+                }
                 let error = graph_error(&response);
                 self.fail(call, error);
             }
@@ -837,7 +857,8 @@ impl GraphProvider {
                     self.pump_listing();
                 }
             }
-            Job::OlderChats { .. } => {
+            Job::OlderChats { list, url } => {
+                self.listing.older.push((list, url));
                 self.listing.older_calls = self.listing.older_calls.saturating_sub(1);
                 self.out.push(ProviderEvent::Failed { request: "moreChats".into(), client_ref: None, error });
             }
@@ -849,14 +870,14 @@ impl GraphProvider {
                 }
             }
             // Calendar enrichment is best-effort: tenants or existing tokens without
-            // `Calendars.Read` silently keep chat-listed meetings without failing the listing.
+            // `Calendars.Read` set `calendar_denied` on 401/403 (in `on_answer`), while transient
+            // errors leave `calendar_denied` false so later refreshes can recover.
             Job::CalendarView { round } => {
-                self.calendar_denied = true;
                 self.finish_calendar(round);
             }
             // Associated teams (via shared channels) are best-effort: never fail the snapshot if
             // a tenant restricts or lacks the endpoint.
-            Job::AssociatedTeams => {
+            Job::AssociatedTeams { .. } => {
                 self.part_done();
             }
             _ if part => {
@@ -952,7 +973,7 @@ impl GraphProvider {
             _ => None,
         };
         let reread = matches!(job, Job::Reread { .. });
-        let associated_teams = matches!(job, Job::AssociatedTeams);
+        let associated_teams = matches!(job, Job::AssociatedTeams { .. });
         let signing_keys = matches!(job, Job::SigningKeys);
         let calendar_round = match job {
             Job::CalendarView { round } => Some(round),
@@ -962,13 +983,19 @@ impl GraphProvider {
             Job::Refresh => Ok(()),
             Job::Me => parse::<wire::User>(text).map(|u| self.with_build(|b| b.me = Some(u))),
             Job::Org => parse::<wire::Page<wire::Organization>>(text).map(|p| self.tenant = p.value.into_iter().next().map(|o| o.id)),
-            Job::Teams => parse::<wire::Page<wire::Team>>(text).map(|p| self.on_teams(p)),
-            Job::AssociatedTeams => parse::<wire::Page<wire::Team>>(text).map(|p| self.on_associated_teams(p)),
-            Job::Channels { team, round, all } => parse::<wire::Page<wire::Channel>>(text).map(|p| self.on_channels(&team, round, all, p)),
-            Job::Chats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, None)),
-            Job::MoreChats { list, round } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, Some(round))),
+            Job::Teams { pages, last_next } => parse::<wire::Page<wire::Team>>(text).map(|p| self.on_teams(p, pages, last_next.as_deref())),
+            Job::AssociatedTeams { pages, last_next } => {
+                parse::<wire::Page<wire::Team>>(text).map(|p| self.on_associated_teams(p, pages, last_next.as_deref()))
+            }
+            Job::Channels { team, round, all, pages, last_next } => {
+                parse::<wire::Page<wire::Channel>>(text).map(|p| self.on_channels(&team, round, all, pages, last_next.as_deref(), p))
+            }
+            Job::Chats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, None, 0, None)),
+            Job::MoreChats { list, round, pages, last_next } => {
+                parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, Some(round), pages, last_next.as_deref()))
+            }
             Job::CalendarView { round } => parse::<wire::Page<wire::CalendarEvent>>(text).map(|p| self.on_calendar_view(p, round)),
-            Job::OlderChats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_older_chats(p, list)),
+            Job::OlderChats { list, .. } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_older_chats(p, list)),
             Job::Presence => parse::<wire::Page<wire::Presence>>(text).map(|p| self.on_presence(p)),
             Job::Messages { conversation, before } => {
                 parse::<wire::Page<wire::ChatMessage>>(text).map(|p| self.on_messages(&conversation, before.is_some(), p))
@@ -1188,7 +1215,7 @@ impl GraphProvider {
         }
     }
 
-    fn on_teams(&mut self, page: wire::Page<wire::Team>) {
+    fn on_teams(&mut self, page: wire::Page<wire::Team>, pages: usize, last_next: Option<&str>) {
         self.with_build(|b| {
             for t in page.value {
                 if let Some(thread) = t.internal_id {
@@ -1205,12 +1232,15 @@ impl GraphProvider {
                 }
             }
         });
-        if let Some(next) = page.next_link {
-            self.more_parts(vec![(Job::Teams, Request::get(next))]);
+        if let Some(next) = page.next_link
+            && pages + 1 < MAX_LIST_PAGES
+            && last_next != Some(next.as_str())
+        {
+            self.more_parts(vec![(Job::Teams { pages: pages + 1, last_next: Some(next.clone()) }, Request::get(next))]);
         }
     }
 
-    fn on_associated_teams(&mut self, page: wire::Page<wire::Team>) {
+    fn on_associated_teams(&mut self, page: wire::Page<wire::Team>, pages: usize, last_next: Option<&str>) {
         self.with_build(|b| {
             for t in page.value {
                 let id = TeamId::new(t.id);
@@ -1220,12 +1250,15 @@ impl GraphProvider {
                 }
             }
         });
-        if let Some(next) = page.next_link {
-            self.more_parts(vec![(Job::AssociatedTeams, Request::get(next))]);
+        if let Some(next) = page.next_link
+            && pages + 1 < MAX_LIST_PAGES
+            && last_next != Some(next.as_str())
+        {
+            self.more_parts(vec![(Job::AssociatedTeams { pages: pages + 1, last_next: Some(next.clone()) }, Request::get(next))]);
         }
     }
 
-    fn on_channels(&mut self, team: &TeamId, round: u64, all: bool, page: wire::Page<wire::Channel>) {
+    fn on_channels(&mut self, team: &TeamId, round: u64, all: bool, pages: usize, last_next: Option<&str>, page: wire::Page<wire::Channel>) {
         if round != self.listing.round {
             return;
         }
@@ -1265,8 +1298,10 @@ impl GraphProvider {
             self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
         }
         match page.next_link {
-            Some(next) => self.start(Job::Channels { team: team.clone(), round, all }, Request::get(next)),
-            None => {
+            Some(next) if pages + 1 < MAX_LIST_PAGES && last_next != Some(next.as_str()) => {
+                self.start(Job::Channels { team: team.clone(), round, all, pages: pages + 1, last_next: Some(next.clone()) }, Request::get(next));
+            }
+            _ => {
                 self.listing.channel_calls = self.listing.channel_calls.saturating_sub(1);
                 self.pump_listing();
             }
@@ -1274,7 +1309,7 @@ impl GraphProvider {
     }
 
     /// A page of a chat list: for the snapshot (`round` none), or the listing after it.
-    fn on_chats(&mut self, page: wire::Page<wire::Chat>, list: ChatList, round: Option<u64>) {
+    fn on_chats(&mut self, page: wire::Page<wire::Chat>, list: ChatList, round: Option<u64>, pages: usize, last_next: Option<&str>) {
         if round.is_some_and(|r| r != self.listing.round) {
             return;
         }
@@ -1309,10 +1344,14 @@ impl GraphProvider {
             self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
         }
         match page.next_link {
-            Some(next) if self.further(list, oldest) => self.start(Job::MoreChats { list, round }, Request::get(next)),
+            Some(next) if self.further(list, oldest) && pages + 1 < MAX_LIST_PAGES && last_next != Some(next.as_str()) => {
+                self.start(Job::MoreChats { list, round, pages: pages + 1, last_next: Some(next.clone()) }, Request::get(next));
+            }
             next => {
                 // Older chats wait until the person goes looking (`moreChats`).
-                self.listing.older.extend(next.map(|n| (list, n)));
+                if next.as_deref() != last_next {
+                    self.listing.older.extend(next.map(|n| (list, n)));
+                }
                 self.listing.chat_calls = self.listing.chat_calls.saturating_sub(1);
                 self.pump_listing();
             }
@@ -1341,7 +1380,7 @@ impl GraphProvider {
         }
         self.listing.older_calls = pages.len();
         for (list, url) in pages {
-            self.start(Job::OlderChats { list }, Request::get(url));
+            self.start(Job::OlderChats { list, url: url.clone() }, Request::get(url));
         }
     }
 
@@ -1695,7 +1734,7 @@ impl GraphProvider {
         let next = std::mem::take(&mut self.listing.next);
         self.listing.chat_calls = next.len();
         for (list, url) in next {
-            self.start(Job::MoreChats { list, round }, Request::get(url));
+            self.start(Job::MoreChats { list, round, pages: 0, last_next: Some(url.clone()) }, Request::get(url));
         }
         self.calendar_denied = false;
         self.start_calendar(round);
@@ -1849,7 +1888,7 @@ impl GraphProvider {
             self.listing.channel_calls += 1;
             let url = self.url(&format!("/teams/{}/allChannels?$select=id,displayName,webUrl", seg(team.as_str())));
             let round = self.listing.round;
-            self.start(Job::Channels { team, round, all: true }, Request::get(url));
+            self.start(Job::Channels { team, round, all: true, pages: 0, last_next: None }, Request::get(url));
         }
         if self.listing.channel_calls == 0 && self.listing.chat_calls == 0 && self.listing.calendar_calls == 0 && self.listing.teams.is_empty() {
             self.listing.running = false;
@@ -2739,8 +2778,8 @@ impl Provider for GraphProvider {
                     let parts = [
                         (Job::Me, "/me?$select=id,displayName,mail,userPrincipalName"),
                         (Job::Org, "/organization?$select=id"),
-                        (Job::Teams, "/me/joinedTeams?$select=id,displayName,internalId"),
-                        (Job::AssociatedTeams, "/me/teamwork/associatedTeams?$select=id,displayName"),
+                        (Job::Teams { pages: 0, last_next: None }, "/me/joinedTeams?$select=id,displayName,internalId"),
+                        (Job::AssociatedTeams { pages: 0, last_next: None }, "/me/teamwork/associatedTeams?$select=id,displayName"),
                     ];
                     for (job, path) in parts {
                         let url = self.url(path);
