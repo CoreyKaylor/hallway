@@ -15,6 +15,8 @@ use std::time::Duration;
 use craft_html::{Lexer, Options, Token, unescape};
 use hallway_model::{ImageId, ImageRef, LinkPreview};
 use hallway_provider::{Provider, ProviderEvent, ProviderInfo, ProviderRequest};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// Prefix for external `og:image` ids so `GraphProvider` can never be asked for them.
 pub const WEB_IMAGE_PREFIX: &str = "web-preview:";
@@ -129,15 +131,41 @@ fn is_microsoft_url(url: &str) -> bool {
     (host == "teams.microsoft.com" || host == "teams.cloud.microsoft") && rest[host.len()..].starts_with("/l/message/")
 }
 
+/// Custom `ureq` DNS resolver that enforces public-IP-only checks on the exact socket addresses
+/// handed to the TCP connector, eliminating DNS rebinding TOCTOU between validation and connect.
+#[derive(Debug, Default)]
+struct PublicOnlyResolver {
+    inner: DefaultResolver,
+}
+
+impl Resolver for PublicOnlyResolver {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().ok_or(ureq::Error::HostNotFound)?;
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        if !is_allowed_preview_host(&normalized) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refused local or non-public host {host}"),
+            )));
+        }
+        let resolved = self.inner.resolve(uri, config, timeout)?;
+        if resolved.is_empty() || !resolved.iter().all(|addr| is_public_ip(addr.ip())) {
+            return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("refused non-public address for {host}"))));
+        }
+        Ok(resolved)
+    }
+}
+
 fn external_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .http_status_as_error(false)
         .https_only(true)
         .max_redirects(0)
+        .proxy(None)
         .user_agent(concat!("hallway/", env!("CARGO_PKG_VERSION"), " (link preview)"))
-        .build()
-        .into()
+        .build();
+    ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnlyResolver::default())
 }
 
 fn run_task(agent: &ureq::Agent, task: Task) -> ProviderEvent {
@@ -184,7 +212,9 @@ fn check_image_content_type(content_type: Option<&str>) -> Result<(), String> {
 fn fetch_public(agent: &ureq::Agent, url: &str, accept: &str, limit: u64) -> Result<(String, Option<String>, Vec<u8>), String> {
     let mut current = url.to_string();
     for hop in 0..=MAX_REDIRECTS {
-        check_public_url(&current)?;
+        // Syntax and local-host check before sending; `PublicOnlyResolver` performs the single
+        // authoritative DNS resolution and pins the validated public IPs for the TCP connection.
+        check_public_url_syntax(&current)?;
         let mut resp = agent.get(&current).header("Accept", accept).call().map_err(|e| e.to_string())?;
         let status = resp.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -213,21 +243,38 @@ fn read_capped(mut reader: impl std::io::Read, limit: u64) -> Result<Vec<u8>, St
     Ok(out)
 }
 
-/// Validate `url` is `https://`, syntactically safe, not a local/internal name, and resolves only
-/// to public IP addresses (blocking loopback, RFC1918, link-local/metadata, CGNAT, and ULA).
-pub fn check_public_url(url: &str) -> Result<(), String> {
+/// Validate `url` is `https://`, syntactically safe, not a local/internal name, and (when an IP
+/// literal) globally routable — without performing DNS resolution.
+fn check_public_url_syntax(url: &str) -> Result<(String, u16), String> {
     let (host, port) = parse_https_authority(url)?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return is_public_ip(ip).then_some((host, port)).ok_or_else(|| format!("refused non-public IP {ip}"));
+    }
     if is_local_hostname(&host) {
         return Err(format!("refused local host {host}"));
     }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        return is_public_ip(ip).then_some(()).ok_or_else(|| format!("refused non-public IP {ip}"));
+    Ok((host, port))
+}
+
+/// Validate `url` is `https://`, syntactically safe, not a local/internal name, and resolves only
+/// to public IP addresses (blocking loopback, RFC1918, link-local/metadata, CGNAT, and ULA).
+pub fn check_public_url(url: &str) -> Result<(), String> {
+    let (host, port) = check_public_url_syntax(url)?;
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        return Ok(());
     }
     let addrs: Vec<_> = (host.as_str(), port).to_socket_addrs().map_err(|e| format!("dns failed: {e}"))?.collect();
     if addrs.is_empty() {
         return Err("host did not resolve".into());
     }
     if addrs.iter().all(|a| is_public_ip(a.ip())) { Ok(()) } else { Err(format!("refused non-public address for {host}")) }
+}
+
+fn is_allowed_preview_host(host: &str) -> bool {
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return is_public_ip(ip);
+    }
+    !is_local_hostname(host)
 }
 
 fn parse_https_authority(url: &str) -> Result<(String, u16), String> {
@@ -241,11 +288,12 @@ fn parse_https_authority(url: &str) -> Result<(String, u16), String> {
     }
     if let Some(after_open) = authority.strip_prefix('[') {
         let (ip, tail) = after_open.split_once(']').ok_or("invalid IPv6 host")?;
+        let parsed: Ipv6Addr = ip.parse().map_err(|_| "invalid IPv6 host")?;
         let port = match tail {
             "" => 443,
             t => t.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).ok_or("invalid port")?,
         };
-        return Ok((format!("[{ip}]"), port));
+        return Ok((format!("[{parsed}]"), port));
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "invalid port")?),
@@ -258,6 +306,16 @@ fn parse_https_authority(url: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
+fn is_numeric_ip_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_local_hostname(host: &str) -> bool {
     host == "localhost"
         || host.ends_with(".localhost")
@@ -265,10 +323,11 @@ fn is_local_hostname(host: &str) -> bool {
         || host.ends_with(".internal")
         || host.ends_with(".localdomain")
         || !host.contains('.')
+        || host.split('.').all(is_numeric_ip_label)
 }
 
 /// Whether `ip` is globally routable (blocking loopback, RFC1918, link-local/cloud metadata,
-/// CGNAT, multicast, broadcast, unspecified, and IPv6 ULA/mapped private addresses).
+/// CGNAT, multicast, broadcast, unspecified, NAT64/6to4/Teredo, and IPv6 ULA/mapped private addresses).
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
@@ -280,20 +339,44 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
     let private_172 = a == 172 && (16..=31).contains(&b);
     let cgnat = a == 100 && (64..=127).contains(&b);
+    let ietf = a == 192 && b == 0 && c == 0;
+    let relay_6to4 = a == 192 && b == 88 && c == 99;
     let bench = a == 198 && (b == 18 || b == 19);
     let doc = (a == 192 && b == 0 && c == 2) || (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113);
-    !(a == 0 || a == 10 || a == 127 || (a == 169 && b == 254) || private_172 || (a == 192 && b == 168) || cgnat || bench || doc || a >= 224)
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 169 && b == 254)
+        || private_172
+        || ietf
+        || relay_6to4
+        || (a == 192 && b == 168)
+        || cgnat
+        || bench
+        || doc
+        || a >= 224)
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
+    // Handle dual-stack IPv4-mapped addresses (`::ffff:a.b.c.d`) via IPv4 rules.
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_v4(v4);
     }
     let segs = ip.segments();
-    let ula = (segs[0] & 0xfe00) == 0xfc00;
-    let link_local = (segs[0] & 0xffc0) == 0xfe80;
-    let doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
-    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ula || link_local || doc)
+    // Only allow Global Unicast `2000::/3`, automatically blocking loopback (`::1`), unspecified
+    // (`::`), deprecated IPv4-compatible (`::a.b.c.d`), SIIT (`::ffff:0:0/96`), NAT64
+    // (`64:ff9b::/96`, `64:ff9b:1::/48`), discard (`100::/64`), ULA (`fc00::/7`), link-local
+    // (`fe80::/10`), site-local (`fec0::/10`), and multicast (`ff00::/8`).
+    if (segs[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Block IETF protocol assignments / Teredo / Benchmarking / ORCHID (`2001::/23`),
+    // documentation (`2001:db8::/32`, `3fff::/20`), and deprecated 6to4 (`2002::/16`).
+    let ietf_2001 = segs[0] == 0x2001 && (segs[1] & 0xfe00) == 0x0000;
+    let doc_2001 = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let doc_3fff = segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000;
+    let six_to_four = segs[0] == 0x2002;
+    !(ietf_2001 || doc_2001 || doc_3fff || six_to_four)
 }
 
 /// Resolve `target` (absolute `https://`, protocol-relative `//`, or root-relative `/`) against
@@ -369,11 +452,8 @@ pub fn parse_html(original_url: &str, final_url: &str, html: &str) -> Option<Lin
     let title = clip(&title, 160);
     let subtitle = og_desc.or(tw_desc).or(meta_desc).map(|d| clip(&d, 220)).filter(|d| d != &title);
     let site = og_site.map(|s| clip(&s, 60)).or_else(|| display_host(original_url));
-    let image = og_image
-        .or(tw_image)
-        .and_then(|raw| resolve_url(final_url, &raw))
-        .filter(|u| parse_https_authority(u).is_ok_and(|(h, _)| !is_local_hostname(&h)))
-        .map(|img_url| ImageRef {
+    let image =
+        og_image.or(tw_image).and_then(|raw| resolve_url(final_url, &raw)).filter(|u| check_public_url_syntax(u).is_ok()).map(|img_url| ImageRef {
             id: ImageId::new(format!("{WEB_IMAGE_PREFIX}{img_url}")),
             alt: Some(title.clone()),
             width: None,
@@ -448,11 +528,22 @@ mod tests {
             "fd12:3456::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "2002:7f00:1::1",
+            "2001::1",
+            "fec0::1",
+            "100::1",
+            "2001:db8::1",
+            "3fff::1",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
             assert!(!is_public_ip(ip), "{bad} must be blocked");
         }
-        for good in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+        for good in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:1.1.1.1"] {
             let ip: IpAddr = good.parse().unwrap();
             assert!(is_public_ip(ip), "{good} should be allowed");
         }
@@ -460,11 +551,38 @@ mod tests {
             "http://example.com/a",
             "https://localhost/admin",
             "https://127.0.0.1/secret",
+            "https://0177.0.0.1/secret",
+            "https://0x7f.0.0.1/secret",
+            "https://127.1/secret",
+            "https://2130706433/secret",
+            "https://[::127.0.0.1]/secret",
+            "https://[64:ff9b::127.0.0.1]/secret",
+            "https://[2002:7f00:1::1]/secret",
             "https://169.254.169.254/latest/meta-data",
             "https://printer.local/",
             "https://user:pass@example.com/",
         ] {
             assert!(check_public_url(url).is_err(), "{url} must be refused");
+        }
+        assert!(check_public_url("https://[2606:4700:4700::1111]/").is_ok(), "public IPv6 literal should be allowed");
+
+        // Verify the pinned ureq Resolver rejects private/local/octal targets and resolves public literals.
+        let resolver = super::PublicOnlyResolver::default();
+        let cfg = ureq::Agent::config_builder().build();
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::Exact(std::time::Duration::from_secs(1)),
+            reason: ureq::Timeout::Global,
+            per_read: None,
+            per_write: None,
+        };
+        for bad_uri in ["https://127.0.0.1/", "https://[::1]/", "https://[64:ff9b::127.0.0.1]/", "https://0177.0.0.1/", "https://localhost/"] {
+            let uri: ureq::http::Uri = bad_uri.parse().unwrap();
+            assert!(super::Resolver::resolve(&resolver, &uri, &cfg, timeout).is_err(), "resolver must refuse {bad_uri}");
+        }
+        for good_uri in ["https://1.1.1.1/", "https://[2606:4700:4700::1111]/"] {
+            let uri: ureq::http::Uri = good_uri.parse().unwrap();
+            let addrs = super::Resolver::resolve(&resolver, &uri, &cfg, timeout).expect("public IP literal resolves");
+            assert!(!addrs.is_empty() && addrs.iter().all(|a| is_public_ip(a.ip())));
         }
     }
 
