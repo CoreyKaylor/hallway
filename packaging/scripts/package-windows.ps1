@@ -30,6 +30,9 @@ try {
     Copy-Item (Join-Path $RootDir "LICENSE-MIT") $StageDir
     Copy-Item (Join-Path $RootDir "LICENSE-APACHE") $StageDir
     Copy-Item (Join-Path $RootDir "NOTICE") $StageDir
+    Copy-Item (Join-Path $RootDir "ATTRIBUTION.md") $StageDir
+    Copy-Item (Join-Path $RootDir "THIRD_PARTY_LICENSES.txt") $StageDir
+    Copy-Item (Join-Path $RootDir "PRIVACY.md") $StageDir
 
     $ZipPath = Join-Path (Resolve-Path $OutDir).Path "$ArchiveName.zip"
     if (Test-Path $ZipPath) {

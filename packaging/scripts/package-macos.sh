@@ -56,6 +56,13 @@ mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
 install -m 0755 "$BIN_DIR/hallway" "${APP_DIR}/Contents/MacOS/hallway"
 install -m 0644 "${WORK_DIR}/Hallway.icns" "${APP_DIR}/Contents/Resources/Hallway.icns"
+mkdir -p "${APP_DIR}/Contents/Resources/licenses"
+install -m 0644 "$ROOT_DIR/LICENSE-MIT" "${APP_DIR}/Contents/Resources/licenses/LICENSE-MIT"
+install -m 0644 "$ROOT_DIR/LICENSE-APACHE" "${APP_DIR}/Contents/Resources/licenses/LICENSE-APACHE"
+install -m 0644 "$ROOT_DIR/NOTICE" "${APP_DIR}/Contents/Resources/licenses/NOTICE"
+install -m 0644 "$ROOT_DIR/ATTRIBUTION.md" "${APP_DIR}/Contents/Resources/licenses/ATTRIBUTION.md"
+install -m 0644 "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "${APP_DIR}/Contents/Resources/licenses/THIRD_PARTY_LICENSES.txt"
+install -m 0644 "$ROOT_DIR/PRIVACY.md" "${APP_DIR}/Contents/Resources/licenses/PRIVACY.md"
 
 sed \
   -e "s/@VERSION@/${VERSION}/g" \
@@ -86,5 +93,8 @@ install -m 0644 "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
 install -m 0644 "$ROOT_DIR/LICENSE-MIT" "$STAGE_DIR/LICENSE-MIT"
 install -m 0644 "$ROOT_DIR/LICENSE-APACHE" "$STAGE_DIR/LICENSE-APACHE"
 install -m 0644 "$ROOT_DIR/NOTICE" "$STAGE_DIR/NOTICE"
+install -m 0644 "$ROOT_DIR/ATTRIBUTION.md" "$STAGE_DIR/ATTRIBUTION.md"
+install -m 0644 "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$STAGE_DIR/THIRD_PARTY_LICENSES.txt"
+install -m 0644 "$ROOT_DIR/PRIVACY.md" "$STAGE_DIR/PRIVACY.md"
 
 tar -C "$WORK_DIR" -czf "${OUT_DIR}/${ARCHIVE_NAME}.tar.gz" "$ARCHIVE_NAME"

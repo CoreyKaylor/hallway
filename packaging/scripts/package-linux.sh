@@ -40,6 +40,9 @@ install -m 0644 "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
 install -m 0644 "$ROOT_DIR/LICENSE-MIT" "$STAGE_DIR/LICENSE-MIT"
 install -m 0644 "$ROOT_DIR/LICENSE-APACHE" "$STAGE_DIR/LICENSE-APACHE"
 install -m 0644 "$ROOT_DIR/NOTICE" "$STAGE_DIR/NOTICE"
+install -m 0644 "$ROOT_DIR/ATTRIBUTION.md" "$STAGE_DIR/ATTRIBUTION.md"
+install -m 0644 "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$STAGE_DIR/THIRD_PARTY_LICENSES.txt"
+install -m 0644 "$ROOT_DIR/PRIVACY.md" "$STAGE_DIR/PRIVACY.md"
 
 tar -C "$WORK_DIR" -czf "${OUT_DIR}/${ARCHIVE_NAME}.tar.gz" "$ARCHIVE_NAME"
 
@@ -62,6 +65,9 @@ install -m 0644 "$ROOT_DIR/README.md" "$DEB_DIR/usr/share/doc/hallway/README.md"
 install -m 0644 "$ROOT_DIR/LICENSE-MIT" "$DEB_DIR/usr/share/doc/hallway/LICENSE-MIT"
 install -m 0644 "$ROOT_DIR/LICENSE-APACHE" "$DEB_DIR/usr/share/doc/hallway/LICENSE-APACHE"
 install -m 0644 "$ROOT_DIR/NOTICE" "$DEB_DIR/usr/share/doc/hallway/NOTICE"
+install -m 0644 "$ROOT_DIR/ATTRIBUTION.md" "$DEB_DIR/usr/share/doc/hallway/ATTRIBUTION.md"
+install -m 0644 "$ROOT_DIR/THIRD_PARTY_LICENSES.txt" "$DEB_DIR/usr/share/doc/hallway/THIRD_PARTY_LICENSES.txt"
+install -m 0644 "$ROOT_DIR/PRIVACY.md" "$DEB_DIR/usr/share/doc/hallway/PRIVACY.md"
 
 INSTALLED_SIZE="$(du -sk "$DEB_DIR/usr" | awk '{print $1}')"
 

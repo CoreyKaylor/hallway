@@ -1,8 +1,9 @@
-//! Workspace tooling: `cargo xtask ci | layers | wasm | web | emoji`.
+//! Workspace tooling: `cargo xtask ci | layers | wasm | web | emoji | licenses`.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use serde_json::Value;
@@ -68,7 +69,8 @@ fn main() -> ExitCode {
         "ci" => ci(),
         "web" => web(),
         "emoji" => emoji(std::env::args().nth(2), std::env::args().nth(3)),
-        _ => Err("usage: cargo xtask ci | layers | wasm | web | emoji <emoji.json> <commit>".to_string()),
+        "licenses" => licenses(std::env::args().nth(2).as_deref() == Some("--check")),
+        _ => Err("usage: cargo xtask ci | layers | wasm | web | emoji <emoji.json> <commit> | licenses [--check]".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -210,9 +212,200 @@ fn emoji(path: Option<String>, commit: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the generated third-party license bundle goes.
+const THIRD_PARTY_LICENSES: &str = "THIRD_PARTY_LICENSES.txt";
+
+fn full_metadata() -> Result<Value, String> {
+    let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+        .args(["metadata", "--locked", "--format-version", "1"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
+}
+
+fn normalize_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+}
+
+fn is_license_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("license")
+        || lower.starts_with("licence")
+        || lower.starts_with("copying")
+        || lower.starts_with("notice")
+        || lower.starts_with("unlicense")
+}
+
+fn collect_crate_license_files(dir: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_license_filename(n))
+        .collect();
+    names.sort();
+    let mut out = Vec::new();
+    for name in names {
+        if let Ok(text) = std::fs::read_to_string(dir.join(&name)) {
+            let norm = normalize_text(&text);
+            if !norm.is_empty() {
+                out.push((name, norm));
+            }
+        }
+    }
+    out
+}
+
+fn append_asset_license(out: &mut String, title: &str, path: &Path) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    out.push_str(&format!("--- {title} ---\n\n{}\n\n", normalize_text(&raw)));
+    Ok(())
+}
+
+fn append_bundled_assets(out: &mut String, epaint_fonts_dir: Option<&Path>) -> Result<(), String> {
+    out.push_str("================================================================================\n");
+    out.push_str("SECTION 1: EMBEDDED FONTS, EMOJI DATA, AND COLOUR THEMES\n");
+    out.push_str("================================================================================\n\n");
+    append_asset_license(out, "Inter Variable (v4.1) — SIL Open Font License 1.1", Path::new("crates/ui-egui/fonts/Inter-OFL.txt"))?;
+    append_asset_license(out, "Noto Color Emoji (v2.051) — SIL Open Font License 1.1", Path::new("crates/ui-egui/fonts/Noto-COLRv1-OFL.txt"))?;
+
+    let fonts_dir = epaint_fonts_dir.ok_or("epaint_default_fonts crate not found in cargo metadata")?;
+    for (title, file) in [
+        ("Ubuntu Light (epaint_default_fonts) — Ubuntu Font Licence 1.0", "UFL.txt"),
+        ("Hack (epaint_default_fonts) — MIT / Bitstream Vera", "Hack-Regular.txt"),
+        ("Noto Emoji (epaint_default_fonts) — SIL Open Font License 1.1", "OFL.txt"),
+        ("emoji-icon-font (epaint_default_fonts) — MIT", "emoji-icon-font-mit-license.txt"),
+        ("egui-icons (epaint_default_fonts)", "egui-icons.txt"),
+    ] {
+        append_asset_license(out, title, &fonts_dir.join(file))?;
+    }
+
+    out.push_str("--- Emoji data & Colour themes (MIT) ---\n\n");
+    out.push_str("The following third-party data and colour palettes are used under the MIT License:\n");
+    out.push_str("- github/gemoji db/emoji.json — Copyright (c) 2019 GitHub, Inc.\n");
+    out.push_str("- Solarized — Copyright (c) 2011 Ethan Schoonover\n");
+    out.push_str("- Catppuccin — Copyright (c) 2021 Catppuccin\n");
+    out.push_str("- Gruvbox — Copyright (c) 2012 Pavel Pertsev\n");
+    out.push_str("- Nord — Copyright (c) 2016 Arctic Ice Studio and Sven Greb\n");
+    out.push_str("- Dracula — Copyright (c) 2016 Dracula Theme\n");
+    out.push_str("- Tokyo Night — Copyright (c) 2018 enkia\n");
+    out.push_str("- Rosé Pine — Copyright (c) 2023 Rosé Pine\n\n");
+    out.push_str("Permission is hereby granted, free of charge, to any person obtaining a copy\n");
+    out.push_str("of this software and associated documentation files (the \"Software\"), to deal\n");
+    out.push_str("in the Software without restriction, including without limitation the rights\n");
+    out.push_str("to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n");
+    out.push_str("copies of the Software, and to permit persons to whom the Software is\n");
+    out.push_str("furnished to do so, subject to the following conditions:\n\n");
+    out.push_str("The above copyright notice and this permission notice shall be included in all\n");
+    out.push_str("copies or substantial portions of the Software.\n\n");
+    out.push_str("THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n");
+    out.push_str("IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n");
+    out.push_str("FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n");
+    out.push_str("AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n");
+    out.push_str("LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n");
+    out.push_str("OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n");
+    out.push_str("SOFTWARE.\n\n");
+    Ok(())
+}
+
+fn generate_licenses() -> Result<String, String> {
+    let meta = full_metadata()?;
+    let mut pkgs: Vec<(&str, &str, &str, &str, &Path)> = Vec::new();
+    let mut epaint_fonts_dir = None;
+
+    for pkg in meta["packages"].as_array().into_iter().flatten() {
+        if pkg["source"].is_null() {
+            continue;
+        }
+        let name = pkg["name"].as_str().unwrap_or("");
+        let version = pkg["version"].as_str().unwrap_or("");
+        let license = pkg["license"].as_str().or_else(|| pkg["license_file"].as_str()).unwrap_or("UNSPECIFIED");
+        let url = pkg["repository"].as_str().or_else(|| pkg["homepage"].as_str()).unwrap_or("");
+        let manifest = pkg["manifest_path"].as_str().unwrap_or("");
+        let dir = Path::new(manifest).parent().unwrap_or_else(|| Path::new(""));
+        if name == "epaint_default_fonts" {
+            epaint_fonts_dir = Some(dir.join("fonts"));
+        }
+        pkgs.push((name, version, license, url, dir));
+    }
+    pkgs.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+
+    let mut out = String::with_capacity(256 * 1024);
+    out.push_str("Hallway — Third-Party Licenses and Notices\n");
+    out.push_str("Generated by `cargo xtask licenses` from Cargo.lock and bundled assets.\n");
+    out.push_str("See also LICENSE-MIT, LICENSE-APACHE, NOTICE, and ATTRIBUTION.md.\n\n");
+
+    append_bundled_assets(&mut out, epaint_fonts_dir.as_deref())?;
+
+    out.push_str("================================================================================\n");
+    out.push_str("SECTION 2: THIRD-PARTY RUST CRATE INVENTORY\n");
+    out.push_str("================================================================================\n\n");
+    let mut by_text: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, version, license, url, dir) in &pkgs {
+        if url.is_empty() {
+            out.push_str(&format!("- {name} {version} | {license}\n"));
+        } else {
+            out.push_str(&format!("- {name} {version} | {license} | {url}\n"));
+        }
+        for (fname, text) in collect_crate_license_files(dir) {
+            by_text.entry(text).or_default().push(format!("{name} {version} ({fname})"));
+        }
+    }
+    out.push('\n');
+
+    out.push_str("================================================================================\n");
+    out.push_str("SECTION 3: THIRD-PARTY CRATE LICENSE AND NOTICE TEXTS\n");
+    out.push_str("================================================================================\n\n");
+    let mut groups: Vec<(Vec<String>, String)> = by_text
+        .into_iter()
+        .map(|(text, mut crates)| {
+            crates.sort();
+            crates.dedup();
+            (crates, text)
+        })
+        .collect();
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (crates, text) in groups {
+        out.push_str("--- Applies to: ");
+        out.push_str(&crates.join(", "));
+        out.push_str(" ---\n\n");
+        out.push_str(&text);
+        out.push_str("\n\n");
+    }
+
+    for marker in ["SIL OPEN FONT LICENSE", "UBUNTU FONT LICENCE", "BoringSSL", "Community Data License Agreement", "UNICODE LICENSE V3"] {
+        if !out.contains(marker) {
+            return Err(format!("generated license bundle is missing expected section: {marker}"));
+        }
+    }
+    Ok(out)
+}
+
+fn licenses(check: bool) -> Result<(), String> {
+    let generated = generate_licenses()?;
+    if check {
+        let existing = std::fs::read_to_string(THIRD_PARTY_LICENSES)
+            .map_err(|e| format!("{THIRD_PARTY_LICENSES}: {e} (run `cargo xtask licenses` to generate)"))?;
+        if normalize_text(&existing) != normalize_text(&generated) {
+            return Err(format!("{THIRD_PARTY_LICENSES} is out of date; run `cargo xtask licenses`"));
+        }
+        eprintln!("licenses: ok");
+        return Ok(());
+    }
+    std::fs::write(THIRD_PARTY_LICENSES, &generated).map_err(|e| format!("{THIRD_PARTY_LICENSES}: {e}"))?;
+    eprintln!("licenses: wrote {} bytes to {THIRD_PARTY_LICENSES}", generated.len());
+    Ok(())
+}
+
 fn ci() -> Result<(), String> {
     cargo(&["fmt", "--all", "--check"])?;
     layers()?;
+    licenses(true)?;
     cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
     cargo(&["test", "--workspace"])?;
     match wasm() {

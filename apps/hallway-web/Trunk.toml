@@ -1,0 +1,11 @@
+# Trunk configuration for `apps/hallway-web`.
+# Copies Hallway's license, notice, third-party license bundle, and privacy statement into every
+# built web bundle (release archives and GitHub Pages).
+
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = [
+  "-c",
+  "cp ../../LICENSE-MIT ../../LICENSE-APACHE ../../NOTICE ../../ATTRIBUTION.md ../../THIRD_PARTY_LICENSES.txt ../../PRIVACY.md \"$TRUNK_STAGING_DIR/\"",
+]
