@@ -8,10 +8,11 @@ request.
 
 Each launch makes a 256-bit token and writes it to a file only you can read:
 `$XDG_DATA_HOME/hallway/control/` (else `~/.local/share/hallway/control/`). The path
-is printed on stderr. You can choose the token yourself with `HALLWAY_CONTROL_TOKEN` or
-`--control-token`. The first request on a connection must carry the token.
-`hallway-cli send` and `mcp --connect` find it for you. There is no way to turn
-authentication off.
+is printed on stderr. You can choose the token yourself with the `HALLWAY_CONTROL_TOKEN`
+environment variable (at least 32 non-whitespace characters; CLI argv flags are intentionally
+not accepted so secrets do not appear in process listings). The first request on a connection
+must carry the token. `hallway-cli send` and `mcp --connect` find it for you. There is no way
+to turn authentication off.
 
 ## Requests
 

@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 
 /// The port the app tries first.
 pub const DEFAULT_PORT: u16 = 7990;
+/// Minimum length for a caller-supplied `HALLWAY_CONTROL_TOKEN` (at least 128 bits of hex entropy).
+pub const MIN_TOKEN_LEN: usize = 32;
 /// Longest request line accepted.
 pub const MAX_LINE: usize = 16 << 20;
 /// Methods only the running app answers (they need its screen).
@@ -101,20 +103,36 @@ pub struct Server {
     _stop: Stop,
 }
 
+fn validate_token(token: &str) -> std::io::Result<()> {
+    if token.len() < MIN_TOKEN_LEN {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("control token must be at least {MIN_TOKEN_LEN} characters long")));
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "control token must not contain whitespace or control characters"));
+    }
+    Ok(())
+}
+
 /// Listen on `port` (or the default port, or the next free one), with `token` if the person
 /// chose one, else a new one written to the token file. `wake` is called when a request
 /// arrives, so the app can look at it then instead of looking again and again.
 ///
 /// # Errors
-/// When nothing can listen, or the token cannot be made or written.
+/// When nothing can listen, the token is too short/invalid, or the token cannot be made or written.
 pub fn start(port: Option<u16>, token: Option<String>, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<Server> {
     let app = app();
-    let listener = match port {
-        Some(p) => TcpListener::bind(("127.0.0.1", p))?,
-        None => bind_with_fallback(DEFAULT_PORT, PORT_TRIES)?,
+    let chosen = token.or_else(|| app.env_token());
+    if let Some(t) = chosen.as_deref() {
+        validate_token(t)?;
+    }
+    let listener = match (port, chosen.is_some()) {
+        (Some(p), _) => TcpListener::bind(("127.0.0.1", p))?,
+        // With an explicit static token, fail closed on DEFAULT_PORT instead of silently
+        // shifting to another port while clients still target DEFAULT_PORT with that token.
+        (None, true) => TcpListener::bind(("127.0.0.1", DEFAULT_PORT))?,
+        (None, false) => bind_with_fallback(DEFAULT_PORT, PORT_TRIES)?,
     };
     let port = listener.local_addr()?.port();
-    let chosen = token.or_else(|| app.env_token());
     let (token, token_file) = match chosen {
         Some(t) => (t, None),
         None => {
@@ -161,5 +179,20 @@ impl Remote {
 
     pub fn addr(&self) -> &str {
         self.conn.addr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MIN_TOKEN_LEN, validate_token};
+
+    #[test]
+    fn control_token_validation_enforces_minimum_length_and_no_whitespace() {
+        for bad in
+            ["", "short", &"a".repeat(MIN_TOKEN_LEN - 1), &format!("{} ", "a".repeat(MIN_TOKEN_LEN)), &format!("{}\n", "a".repeat(MIN_TOKEN_LEN))]
+        {
+            assert!(validate_token(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(validate_token(&"a".repeat(MIN_TOKEN_LEN)).is_ok());
     }
 }

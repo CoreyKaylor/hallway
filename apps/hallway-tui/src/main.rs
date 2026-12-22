@@ -121,11 +121,9 @@ struct Args {
     #[arg(long, env = "HALLWAY_TENANT")]
     tenant: Option<String>,
     /// Open the control channel, on this port or the default one (7990, or the next free one).
+    /// Set `HALLWAY_CONTROL_TOKEN` (32+ chars) to supply a token instead of generating a token file.
     #[arg(long, num_args = 0..=1, default_missing_value = "0")]
     control: Option<u16>,
-    /// Use this control token instead of making one (or set HALLWAY_CONTROL_TOKEN).
-    #[arg(long)]
-    control_token: Option<String>,
     /// Colour theme: terminal (the terminal's own colours), or a theme id such as solarized-dark,
     /// catppuccin-mocha, nord. Kept in the settings file, like `appearance.set`.
     #[arg(long)]
@@ -159,7 +157,7 @@ fn run(args: Args) -> Result<(), String> {
     })?;
     let server = match args.control {
         Some(port) => {
-            let s = hallway_control::start((port != 0).then_some(port), args.control_token, || {}).map_err(|e| format!("control channel: {e}"))?;
+            let s = hallway_control::start((port != 0).then_some(port), None, || {}).map_err(|e| format!("control channel: {e}"))?;
             match &s.token_path {
                 Some(p) => eprintln!("hallway: control channel on 127.0.0.1:{}; token in {}", s.port, p.display()),
                 None => eprintln!("hallway: control channel on 127.0.0.1:{} (token you chose)", s.port),
