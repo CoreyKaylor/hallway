@@ -706,11 +706,22 @@ impl GraphProvider {
         self.trigger_resync_check();
     }
 
+    fn matches_active_sub(&self, item: &GraphNotification) -> bool {
+        let Some(sub) = self.relay.active.get(&item.subscription_id) else {
+            return false;
+        };
+        let Some(given_state) = item.client_state.as_deref() else {
+            return false;
+        };
+        bool::from(given_state.as_bytes().ct_eq(sub.client_state.as_bytes()))
+    }
+
     fn on_relay_notification(&mut self, payload: &str) {
         let Ok(envelope) = serde_json::from_str::<GraphNotificationEnvelope>(payload) else {
             return;
         };
-        let verified = envelope.value.iter().any(|i| i.encrypted_content.is_some()) && self.sent_by_graph(&envelope.validation_tokens);
+        let needs_token = envelope.value.iter().any(|i| i.lifecycle_event.is_none() && i.encrypted_content.is_some() && self.matches_active_sub(i));
+        let verified = needs_token && self.sent_by_graph(&envelope.validation_tokens);
         for item in envelope.value {
             self.process_notification(item, verified);
         }

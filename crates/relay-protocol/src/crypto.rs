@@ -79,7 +79,8 @@ impl EphemeralKey {
     /// # Errors
     /// Returns [`CryptoError`] if RSA key generation or certificate signing fails.
     pub fn generate_from_seed(seed: [u8; 32], now: DateTime<Utc>) -> Result<Self, CryptoError> {
-        let mut rng = ChaCha20Rng::from_seed(seed);
+        let rsa_seed = derive_subkey(&seed, b"hallway/graph-rsa-key/v1", &[]);
+        let mut rng = ChaCha20Rng::from_seed(rsa_seed);
         let private = RsaPrivateKey::new(&mut rng, 2048).map_err(|e| CryptoError::KeyGen(e.to_string()))?;
         Self::from_private_key(private, now)
     }
@@ -141,15 +142,20 @@ impl EphemeralKey {
 /// The `clientState` of the `seq`th Graph subscription made with `seed`.
 ///
 /// Graph echoes it in plain text through the relay, and `seed` also makes the private key, so it
-/// is a one-way HMAC-SHA256: seeing any number of states says nothing about the seed.
+/// is a domain-separated one-way HMAC-SHA256: seeing any number of states says nothing about the
+/// seed or the RSA key.
 pub fn client_state(seed: &[u8; 32], seq: u64) -> String {
+    encode_hex(&derive_subkey(seed, b"hallway/graph-client-state/v1", &seq.to_be_bytes()))
+}
+
+fn derive_subkey(seed: &[u8; 32], domain: &[u8], extra: &[u8]) -> [u8; 32] {
     // A key padded with zeros to the hash's block size is the same HMAC key.
     let mut key = [0u8; 64];
     key[..32].copy_from_slice(seed);
     let mut mac = HmacSha256::new(&key.into());
-    mac.update(b"hallway/graph-client-state/v1");
-    mac.update(&seq.to_be_bytes());
-    encode_hex(&mac.finalize().into_bytes())
+    mac.update(domain);
+    mac.update(extra);
+    mac.finalize().into_bytes().into()
 }
 
 /// Produce a Microsoft Graph–compatible [`GraphEncryptedContent`] for tests.

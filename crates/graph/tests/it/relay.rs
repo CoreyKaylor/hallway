@@ -538,14 +538,62 @@ fn relayed_content_without_a_genuine_validation_token_is_fetched_from_graph_inst
     // Microsoft rotates its keys: the unknown key is looked up, at most once every five minutes.
     let after_rotation = rotated.sign(&claims).unwrap();
     let keys_before = count("/discovery/");
+
+    // A bogus notification whose clientState doesn't match must not trigger a signing-key refresh.
+    let spoofed_enc = encrypt_for_test(&key.public_key(), key.certificate_id(), [0x19; 32], [0x29; 32], b"{}").expect("encrypt");
+    let spoofed = json!({"validationTokens": [after_rotation], "value": [{
+        "subscriptionId": "sub-chats", "clientState": "wrong-state", "changeType": "created",
+        "resource": "chats('c-group')/messages('spoofed')", "encryptedContent": spoofed_enc
+    }]});
+    feed.push(RelayInput::Notification { payload: spoofed.to_string() });
+    session.settle(&mut provider);
+    clock.advance(Duration::minutes(6));
+    session.settle(&mut provider);
+    assert_eq!(count("/discovery/"), keys_before, "unmatched clientState must not mark signing keys unknown");
+
     push("rotated-1", json!([after_rotation]));
     session.settle(&mut provider);
     assert!(!shows(&session, "rotated-1"));
-    assert_eq!(count("/discovery/"), keys_before, "keys were read moments ago");
-    clock.advance(Duration::minutes(6));
-    session.settle(&mut provider);
-    assert_eq!(count("/discovery/"), keys_before + 1);
+    assert_eq!(count("/discovery/"), keys_before + 1, "genuine subscription with unknown key triggers refresh once retry window passed");
     push("rotated-2", json!([after_rotation]));
     session.settle(&mut provider);
     assert!(shows(&session, "rotated-2"), "tokens under the new key are accepted");
+}
+
+#[test]
+fn signing_keys_401_and_malformed_body_do_not_refresh_tokens_or_surface_error() {
+    let seed = [0x44; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+    let sub = json!({"id": "sub-any", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string();
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Post, "/v1.0/subscriptions", 201, &sub)
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        // 1st JWKS fetch returns 401; 2nd (after 5m retry window) returns malformed 200 HTML.
+        .once(Method::Get, "/discovery/v2.0/keys", Ok(Response::new(200, "<html>not json</html>")))
+        .once(Method::Get, "/discovery/v2.0/keys", Ok(Response::new(401, "unauthorized")));
+    let seen = transport.seen.clone();
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: false });
+    session.settle(&mut provider);
+
+    assert!(!seen.lock().unwrap().iter().any(|r| r.url.contains("/oauth2/")), "401 on public signing keys must not expire or refresh OAuth tokens");
+    assert!(session.view().notice.is_none(), "401 on signing keys stays quiet");
+
+    clock.advance(Duration::minutes(6));
+    session.settle(&mut provider);
+    assert_eq!(seen.lock().unwrap().iter().filter(|r| r.url.contains("/discovery/")).count(), 2, "retries signing keys after retry window");
+    assert!(session.view().notice.is_none(), "malformed signing-keys response stays quiet");
 }

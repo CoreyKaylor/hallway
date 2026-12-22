@@ -21,6 +21,8 @@ pub const SIGNING_KEYS_URL: &str = "https://login.microsoftonline.com/common/dis
 pub const GRAPH_PUBLISHER_APP_ID: &str = "0bf30f3b-4a52-48df-9a82-234910c4a086";
 /// How far this device's clock may be from Microsoft's.
 const CLOCK_SKEW_SECONDS: i64 = 300;
+/// Upper bound on validation tokens verified in one notification envelope.
+const MAX_VALIDATION_TOKENS: usize = 16;
 
 /// Why a validation token was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +77,8 @@ struct Jwks {
 #[derive(Deserialize)]
 struct Jwk {
     kty: String,
+    #[serde(rename = "use")]
+    key_use: Option<String>,
     kid: Option<String>,
     n: Option<String>,
     e: Option<String>,
@@ -124,12 +128,18 @@ impl SigningKeys {
         if tokens.is_empty() {
             return Err(ValidationError::Missing);
         }
+        if tokens.len() > MAX_VALIDATION_TOKENS {
+            return Err(ValidationError::Malformed);
+        }
         tokens.iter().try_for_each(|t| self.verify(t, app_id, tenant, now))
     }
 
     fn verify(&self, token: &str, app_id: &str, tenant: &str, now: DateTime<Utc>) -> Result<(), ValidationError> {
         let (signed, signature) = token.rsplit_once('.').ok_or(ValidationError::Malformed)?;
         let (header, claims) = signed.split_once('.').ok_or(ValidationError::Malformed)?;
+        if claims.contains('.') {
+            return Err(ValidationError::Malformed);
+        }
         let header: Header = part(header)?;
         // Only the algorithm Microsoft signs with: the token doesn't get to choose.
         if header.alg != "RS256" {
@@ -154,14 +164,18 @@ fn check_claims(c: &Claims, key: &SigningKey, app_id: &str, tenant: &str, now: D
     if tenant.is_empty() || !c.tid.eq_ignore_ascii_case(tenant) {
         return Err(ValidationError::WrongTenant);
     }
+    let tid_lower = c.tid.to_ascii_lowercase();
     let (issuer, caller) = match c.ver.as_str() {
-        "1.0" => (format!("https://sts.windows.net/{}/", c.tid), &c.appid),
-        "2.0" => (format!("https://login.microsoftonline.com/{}/v2.0", c.tid), &c.azp),
+        "1.0" => (format!("https://sts.windows.net/{tid_lower}/"), &c.appid),
+        "2.0" => (format!("https://login.microsoftonline.com/{tid_lower}/v2.0"), &c.azp),
         _ => return Err(ValidationError::Malformed),
     };
     // A key published for one tenant can't sign for another.
-    let key_serves_tenant = key.issuer.as_ref().is_none_or(|i| i.contains("{tenantid}") || i.contains(&c.tid));
-    if c.iss != issuer || !key_serves_tenant {
+    let key_serves_tenant = key.issuer.as_ref().is_none_or(|i| {
+        let lower = i.to_ascii_lowercase();
+        lower.contains("{tenantid}") || lower.contains(&tid_lower)
+    });
+    if !c.iss.eq_ignore_ascii_case(&issuer) || !key_serves_tenant {
         return Err(ValidationError::WrongIssuer);
     }
     if !caller.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(GRAPH_PUBLISHER_APP_ID)) {
@@ -171,7 +185,7 @@ fn check_claims(c: &Claims, key: &SigningKey, app_id: &str, tenant: &str, now: D
 }
 
 fn signing_key(k: Jwk) -> Option<(String, SigningKey)> {
-    if k.kty != "RSA" {
+    if k.kty != "RSA" || k.key_use.as_deref().is_some_and(|u| u != "sig") {
         return None;
     }
     let number = |s: Option<String>| URL_SAFE_NO_PAD.decode(s?).ok().map(|b| BigUint::from_bytes_be(&b));
@@ -342,5 +356,34 @@ mod tests {
         let keys = SigningKeys::parse(&jwks).expect("jwks");
         let token = ms.sign(&TestIssuer::claims(APP, TENANT, now())).expect("sign");
         assert_eq!(check(&keys, token, now()), Err(ValidationError::WrongIssuer));
+    }
+
+    #[test]
+    fn ignores_non_signing_jwks_and_rejects_oversized_or_extra_segment_tokens() {
+        let ms = issuer();
+        let enc_jwks = ms.jwks().replace(r#""use":"sig""#, r#""use":"enc""#);
+        let enc_keys = SigningKeys::parse(&enc_jwks).expect("jwks");
+        assert!(enc_keys.is_empty(), "encryption-only JWK must not be accepted for signature verification");
+
+        let keys = SigningKeys::parse(&ms.jwks()).expect("jwks");
+        let claims = TestIssuer::claims(APP, TENANT, now());
+        let genuine = ms.sign(&claims).expect("sign");
+
+        // Four-segment JWT is rejected as malformed before signature verification.
+        let four_part = format!("{genuine}.extra");
+        assert_eq!(check(&keys, four_part, now()), Err(ValidationError::Malformed));
+
+        // Excessively many tokens in one envelope are rejected without unbounded RSA work.
+        let too_many = vec![genuine; super::MAX_VALIDATION_TOKENS + 1];
+        assert_eq!(keys.verify_all(&too_many, APP, TENANT, now()), Err(ValidationError::Malformed));
+
+        // Mixed-case tenant id in claims and key issuer still validates.
+        let upper_tenant = TENANT.to_ascii_uppercase();
+        let jwks_tenant = ms.jwks().replace("{tenantid}", TENANT);
+        let keys_tenant = SigningKeys::parse(&jwks_tenant).expect("jwks");
+        let mut mixed = claims;
+        mixed["tid"] = json!(upper_tenant);
+        mixed["iss"] = json!(format!("https://login.microsoftonline.com/{upper_tenant}/v2.0"));
+        assert_eq!(check(&keys_tenant, ms.sign(&mixed).expect("sign"), now()), Ok(()));
     }
 }

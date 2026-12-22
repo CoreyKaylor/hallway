@@ -665,7 +665,7 @@ impl GraphProvider {
             return;
         }
         match response.status {
-            401 if !call.reauthed => {
+            401 if !call.reauthed && !matches!(call.job, Job::SigningKeys) => {
                 call.reauthed = true;
                 if let Some(t) = &mut self.tokens {
                     t.expires_at = self.clock.now();
@@ -892,6 +892,7 @@ impl GraphProvider {
         };
         let reread = matches!(job, Job::Reread { .. });
         let associated_teams = matches!(job, Job::AssociatedTeams);
+        let signing_keys = matches!(job, Job::SigningKeys);
         let calendar_round = match job {
             Job::CalendarView { round } => Some(round),
             _ => None,
@@ -1076,6 +1077,8 @@ impl GraphProvider {
                 self.finish_calendar(round);
             } else if associated_teams {
                 // Best-effort snapshot enrichment.
+            } else if signing_keys {
+                // Best-effort public key fetch; pushed content falls back to Graph GETs.
             } else if part {
                 self.with_build(|b| {
                     b.failed.get_or_insert(error);
