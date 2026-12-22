@@ -11,7 +11,10 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hallway_http::Request;
 use hallway_model::ConversationId;
 use hallway_provider::{Activity, ProviderEvent};
-use hallway_relay_protocol::{EphemeralKey, GraphNotification, GraphNotificationEnvelope, parse_graph_conversation_id};
+use hallway_relay_protocol::{
+    EphemeralKey, GraphNotification, GraphNotificationEnvelope, SIGNING_KEYS_URL, SigningKeys, ValidationError, client_state,
+    parse_graph_conversation_id,
+};
 use serde_json::json;
 use subtle::ConstantTimeEq;
 
@@ -31,6 +34,11 @@ const MAX_CHANNEL_SUBS: usize = 12;
 const PRESENCE_RESUB_DEBOUNCE_SECONDS: i64 = 5;
 /// Coalesce window for bursts of `Poke` events on the same conversation.
 const POKE_COALESCE_MILLIS: i64 = 250;
+
+/// Microsoft rotates its signing keys: read them again this often.
+const SIGNING_KEYS_MAX_AGE_HOURS: i64 = 24;
+/// Least time between two reads of the signing keys, whatever the relay sends.
+const SIGNING_KEYS_RETRY_MINUTES: i64 = 5;
 
 /// Fallback safety-net polling interval (seconds) for an open conversation covered by the relay.
 pub(super) fn relay_conversation_safety_seconds(activity: Activity) -> i64 {
@@ -129,6 +137,10 @@ pub(super) struct RelayState {
     crypto_seed: [u8; 32],
     key: Option<EphemeralKey>,
     key_failed: bool,
+    signing_keys: Option<SigningKeys>,
+    signing_keys_at: Option<DateTime<Utc>>,
+    signing_keys_asked: Option<DateTime<Utc>>,
+    signing_key_unknown: bool,
     hook_url: Option<String>,
     org_fanout: bool,
     connected: bool,
@@ -219,16 +231,7 @@ impl RelayState {
 
     fn next_client_state(&mut self) -> String {
         self.next_seq = self.next_seq.saturating_add(1);
-        let mut raw = [0u8; 24];
-        raw[..16].copy_from_slice(&self.crypto_seed[..16]);
-        raw[16..24].copy_from_slice(&self.next_seq.to_be_bytes());
-        // Mix seed bytes with sequence number via simple XOR/rotate fold + hex for URL-safe state.
-        let mut state = String::with_capacity(48);
-        for (i, b) in raw.iter().enumerate() {
-            let mixed = b ^ self.crypto_seed[(i + 13) % 32].wrapping_add(self.next_seq as u8);
-            state.push_str(&format!("{mixed:02x}"));
-        }
-        state
+        client_state(&self.crypto_seed, self.next_seq)
     }
 }
 
@@ -408,6 +411,38 @@ impl GraphProvider {
         }
     }
 
+    /// Read Microsoft's signing keys when there are none, they are old, or a token named another.
+    fn refresh_signing_keys(&mut self) {
+        let now = self.clock.now();
+        let old = self.relay.signing_keys_at.is_none_or(|t| now - t >= Duration::hours(SIGNING_KEYS_MAX_AGE_HOURS));
+        let asked = self.relay.signing_keys_asked.is_some_and(|t| now - t < Duration::minutes(SIGNING_KEYS_RETRY_MINUTES));
+        if !(old || self.relay.signing_key_unknown) || asked || self.pending(|j| matches!(j, Job::SigningKeys)) {
+            return;
+        }
+        self.relay.signing_keys_asked = Some(now);
+        self.start(Job::SigningKeys, Request::get(SIGNING_KEYS_URL));
+    }
+
+    pub(super) fn on_signing_keys(&mut self, keys: SigningKeys) {
+        // An answer without usable keys doesn't replace working ones.
+        if keys.is_empty() {
+            return;
+        }
+        self.relay.signing_keys = Some(keys);
+        self.relay.signing_keys_at = Some(self.clock.now());
+        self.relay.signing_key_unknown = false;
+    }
+
+    /// Whether `tokens` prove that Microsoft Graph sent a notification for this app and tenant.
+    fn sent_by_graph(&mut self, tokens: &[String]) -> bool {
+        let (Some(keys), Some(tenant)) = (self.relay.signing_keys.as_ref(), self.tenant.as_deref()) else { return false };
+        let checked = keys.verify_all(tokens, &self.config.client_id, tenant, self.clock.now());
+        if checked == Err(ValidationError::UnknownKey) {
+            self.relay.signing_key_unknown = true;
+        }
+        checked.is_ok()
+    }
+
     fn sync_subscriptions(&mut self) {
         if !self.relay.connected || self.tokens.is_none() || self.build.is_some() || self.me.is_none() {
             return;
@@ -416,6 +451,8 @@ impl GraphProvider {
         if self.relay.key.is_none() || self.relay.hook_url.is_none() {
             return;
         }
+
+        self.refresh_signing_keys();
 
         // 1. Presence subscription (1 delegated subscription covering up to 650 watched people).
         self.sync_presence_subscription();
@@ -673,12 +710,14 @@ impl GraphProvider {
         let Ok(envelope) = serde_json::from_str::<GraphNotificationEnvelope>(payload) else {
             return;
         };
+        let verified = envelope.value.iter().any(|i| i.encrypted_content.is_some()) && self.sent_by_graph(&envelope.validation_tokens);
         for item in envelope.value {
-            self.process_notification(item);
+            self.process_notification(item, verified);
         }
     }
 
-    fn process_notification(&mut self, item: GraphNotification) {
+    /// `verified`: the notification's validation tokens prove Graph sent it.
+    fn process_notification(&mut self, item: GraphNotification, verified: bool) {
         let Some(sub) = self.relay.active.get(&item.subscription_id).cloned() else {
             return;
         };
@@ -695,11 +734,35 @@ impl GraphProvider {
             return;
         }
 
+        // Content that may not come from Graph is never shown: ask Graph itself instead.
+        if item.encrypted_content.is_some() && !verified {
+            self.fetch_instead(&sub.target, item.resource.as_deref());
+            return;
+        }
+
         match sub.target {
             SubTarget::Presence => self.handle_presence_notification(&item),
             SubTarget::ChatsAll | SubTarget::Chat(_) | SubTarget::Channel(_) => {
                 self.handle_message_notification(&sub.target, &item);
             }
+        }
+    }
+
+    /// Read from Graph what an unverified notification says changed.
+    fn fetch_instead(&mut self, target: &SubTarget, resource: Option<&str>) {
+        if *target == SubTarget::Presence {
+            self.presence_at = None;
+            return;
+        }
+        match resolve_fallback_conversation(target, resource) {
+            // Channels not loaded yet aren't covered by pokes.
+            Some(conv) if conv.as_str().contains('/') && !self.live.loaded.contains(&conv) => {
+                if !self.checking(&conv) {
+                    self.check(&conv);
+                }
+            }
+            Some(conv) => self.on_relay_poke(conv),
+            None => self.trigger_resync_check(),
         }
     }
 

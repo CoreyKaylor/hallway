@@ -19,6 +19,12 @@ a tenant restricts a delegated subscription.
   encrypts each notification's resource JSON (`RSA-OAEP-SHA1` symmetric key wrap, `HMAC-SHA256`
   signature, `AES-256-CBC` with PKCS#7 padding) to the client's public key. The relay forwards the
   opaque ciphertext verbatim and cannot read message bodies or presence states.
+- **Pushed content must prove it comes from Graph.** The client checks every `validationTokens` JWT
+  of a rich notification: Microsoft's signature (public keys from `login.microsoftonline.com`, read
+  daily and when a new key appears), expiry, this app as audience, this tenant as issuer, and Microsoft
+  Graph Change Tracking as the caller. If any check fails, the pushed content is discarded and the
+  client asks Graph itself. The tokens don't cover the content, so they add to the per-subscription
+  `clientState` check and the encryption rather than replacing them.
 - **Stateless HMAC-signed webhook URLs.** Every channel's `hook_url` embeds a 42-byte signed token
   (`version || key_id || channel_id || expires_unix || hmac_sha256[..16]`). The relay validates
   both Graph's `?validationToken=` handshake and webhook POSTs in constant time without a database

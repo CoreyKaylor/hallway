@@ -98,8 +98,14 @@ pub struct ReconnectPayload {
 pub struct GraphNotificationEnvelope {
     #[serde(default)]
     pub value: Vec<GraphNotification>,
-    #[serde(default)]
+    /// JWTs that prove Microsoft Graph sent this ([`crate::validation`]). Graph says `null` when it
+    /// couldn't make them.
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub validation_tokens: Vec<String>,
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Option::<Vec<String>>::deserialize(d).map(Option::unwrap_or_default)
 }
 
 /// One notification item inside [`GraphNotificationEnvelope::value`].

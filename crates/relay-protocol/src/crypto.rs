@@ -81,12 +81,12 @@ impl EphemeralKey {
     pub fn generate_from_seed(seed: [u8; 32], now: DateTime<Utc>) -> Result<Self, CryptoError> {
         let mut rng = ChaCha20Rng::from_seed(seed);
         let private = RsaPrivateKey::new(&mut rng, 2048).map_err(|e| CryptoError::KeyGen(e.to_string()))?;
-        Self::from_private_key(private, &seed[..8], now)
+        Self::from_private_key(private, now)
     }
 
     /// Build a self-signed certificate around an existing RSA private key (useful for fast tests).
-    fn from_private_key(private: RsaPrivateKey, serial_seed: &[u8], now: DateTime<Utc>) -> Result<Self, CryptoError> {
-        let cert_der = build_self_signed_cert(&private, serial_seed, now)?;
+    fn from_private_key(private: RsaPrivateKey, now: DateTime<Utc>) -> Result<Self, CryptoError> {
+        let cert_der = build_self_signed_cert(&private, now)?;
         let cert_base64 = STANDARD.encode(&cert_der);
         let thumbprint = sha2::Sha256::digest(&cert_der);
         let cert_id = encode_hex(&thumbprint[..8]);
@@ -138,6 +138,20 @@ impl EphemeralKey {
     }
 }
 
+/// The `clientState` of the `seq`th Graph subscription made with `seed`.
+///
+/// Graph echoes it in plain text through the relay, and `seed` also makes the private key, so it
+/// is a one-way HMAC-SHA256: seeing any number of states says nothing about the seed.
+pub fn client_state(seed: &[u8; 32], seq: u64) -> String {
+    // A key padded with zeros to the hash's block size is the same HMAC key.
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(seed);
+    let mut mac = HmacSha256::new(&key.into());
+    mac.update(b"hallway/graph-client-state/v1");
+    mac.update(&seq.to_be_bytes());
+    encode_hex(&mac.finalize().into_bytes())
+}
+
 /// Produce a Microsoft Graph–compatible [`GraphEncryptedContent`] for tests.
 #[cfg(any(test, feature = "test-encrypt"))]
 pub fn encrypt_for_test(
@@ -172,7 +186,7 @@ pub fn encrypt_for_test(
 
 /// Build a minimal, standards-compliant DER-encoded self-signed X.509v3 certificate containing the
 /// RSA public key and signed with `sha256WithRSAEncryption`.
-fn build_self_signed_cert(private: &RsaPrivateKey, serial_seed: &[u8], now: DateTime<Utc>) -> Result<Vec<u8>, CryptoError> {
+fn build_self_signed_cert(private: &RsaPrivateKey, now: DateTime<Utc>) -> Result<Vec<u8>, CryptoError> {
     // OID 1.2.840.113549.1.1.11 (sha256WithRSAEncryption) + NULL params
     const SHA256_WITH_RSA_ALG: &[u8] = &[0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00];
     // OID 1.2.840.113549.1.1.1 (rsaEncryption) + NULL params
@@ -183,9 +197,10 @@ fn build_self_signed_cert(private: &RsaPrivateKey, serial_seed: &[u8], now: Date
     // [0] EXPLICIT INTEGER v3 (2)
     let version = der_tlv(0xa0, &der_tlv(0x02, &[0x02]));
 
-    // Positive 8-byte serial number (ensure MSB is 0 and non-zero).
+    // Positive 8-byte serial number (ensure MSB is 0 and non-zero). It comes from the public
+    // modulus: the certificate is sent out, so nothing in it may reveal the key's seed.
     let mut serial_bytes = [0u8; 8];
-    for (dst, &src) in serial_bytes.iter_mut().zip(serial_seed.iter()) {
+    for (dst, &src) in serial_bytes.iter_mut().zip(sha2::Sha256::digest(private.n().to_bytes_be()).iter()) {
         *dst = src;
     }
     serial_bytes[0] &= 0x7f;
@@ -304,7 +319,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use chrono::{TimeZone, Utc};
 
-    use super::{CryptoError, EphemeralKey, encrypt_for_test};
+    use super::{CryptoError, EphemeralKey, client_state, encrypt_for_test};
 
     #[test]
     fn generates_valid_der_cert_and_decrypts_graph_rich_payload() {
@@ -333,5 +348,31 @@ mod tests {
         // Wrong key cannot unwrap dataKey.
         let other = EphemeralKey::generate_from_seed([0x99; 32], now).expect("other keygen");
         assert_eq!(other.decrypt(&encrypted), Err(CryptoError::KeyUnwrapFailed));
+    }
+
+    #[test]
+    fn client_states_differ_and_never_expose_the_seed_byte_by_byte() {
+        let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let state = client_state(&seed, 1);
+        assert_eq!(state.len(), 64);
+        assert_eq!(state, client_state(&seed, 1), "a renewed check compares against the same state");
+        assert_ne!(state, client_state(&seed, 2));
+
+        // A state mixed from seed bytes changes in one or two places when one seed byte does; a
+        // one-way function changes nearly everywhere, whichever byte it was.
+        for i in 0..seed.len() {
+            let mut other = seed;
+            other[i] ^= 1;
+            let changed = state.bytes().zip(client_state(&other, 1).bytes()).filter(|(a, b)| a != b).count();
+            assert!(changed > 32, "seed byte {i} changed only {changed} of 64 digits");
+        }
+    }
+
+    #[test]
+    fn the_certificate_does_not_carry_seed_bytes() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 15, 0, 0).single().expect("valid time");
+        let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let key = EphemeralKey::generate_from_seed(seed, now).expect("keygen");
+        assert!(!key.certificate_der().windows(7).any(|w| w == &seed[1..8]));
     }
 }
