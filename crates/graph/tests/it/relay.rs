@@ -597,3 +597,53 @@ fn signing_keys_401_and_malformed_body_do_not_refresh_tokens_or_surface_error() 
     assert_eq!(seen.lock().unwrap().iter().filter(|r| r.url.contains("/discovery/")).count(), 2, "retries signing keys after retry window");
     assert!(session.view().notice.is_none(), "malformed signing-keys response stays quiet");
 }
+
+#[test]
+fn malicious_relay_unknown_pokes_and_resync_bursts_do_not_multiply_graph_gets() {
+    let seed = [0x55; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+    let sub = json!({"id": "sub-presence", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string();
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/v1.0/subscriptions", 201, &sub).on(
+        Method::Delete,
+        "/v1.0/subscriptions/",
+        204,
+        "",
+    );
+    let seen = transport.seen.clone();
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: true });
+    session.settle(&mut provider);
+
+    let before_chats = seen.lock().unwrap().iter().filter(|r| r.method == Method::Get && r.url.contains("/me/chats")).count();
+
+    // Flood 50 pokes with unknown attacker-invented chat IDs and 20 rapid Resync frames.
+    for i in 0..50 {
+        feed.push(RelayInput::Poke { conversation: format!("attacker-chat-{i}"), change_type: Some("created".into()) });
+    }
+    for _ in 0..20 {
+        feed.push(RelayInput::Resync { reason: "flood".into() });
+    }
+    session.settle(&mut provider);
+
+    let reqs = seen.lock().unwrap();
+    let attacker_gets = reqs.iter().filter(|r| r.url.contains("attacker-chat-")).count();
+    let after_chats = reqs.iter().filter(|r| r.method == Method::Get && r.url.contains("/me/chats")).count();
+    assert_eq!(attacker_gets, 0, "unknown relay poke IDs must never trigger direct per-chat Graph GETs");
+    assert!(
+        after_chats - before_chats <= 2,
+        "burst of unknown pokes and resyncs must coalesce into at most a couple /me/chats GETs (got {})",
+        after_chats - before_chats
+    );
+}

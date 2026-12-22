@@ -92,7 +92,7 @@ pub(super) struct Live {
     /// Loaded channels, in the order they are checked.
     pub(super) channels: VecDeque<ConversationId>,
     /// Graph asked to slow down: checks are further apart until then.
-    slow_until: Option<DateTime<Utc>>,
+    pub(super) slow_until: Option<DateTime<Utc>>,
     /// A check failed and none has worked since (said once).
     failing: bool,
     /// Graph refused the filter on when messages changed: chats are checked by their newest page.

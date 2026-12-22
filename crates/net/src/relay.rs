@@ -343,7 +343,6 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, watch_tx: S
             Some(c) => c.clone(),
             None => match register_channel(&ctrl, &base_url, config.token.as_deref()) {
                 Ok(created) => {
-                    backoff_secs = 1;
                     last_event_id = None;
                     let _ = watch_tx.send(WatchMsg::ChannelReady {
                         base_url: base_url.clone(),
@@ -368,7 +367,11 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, watch_tx: S
         };
 
         let stream_url = resolve_stream_url(&base_url, &channel.stream_url);
+        let started_at = Utc::now();
         let outcome = run_sse_stream(&sse_client, &stream_url, &channel.stream_token, last_event_id.as_deref(), &tx, &wake, &stop);
+        if Utc::now() - started_at >= ChronoDuration::seconds(10) {
+            backoff_secs = 1;
+        }
         match outcome {
             StreamOutcome::Stopped => break,
             StreamOutcome::Reconnect => {

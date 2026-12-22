@@ -34,6 +34,14 @@ const MAX_CHANNEL_SUBS: usize = 12;
 const PRESENCE_RESUB_DEBOUNCE_SECONDS: i64 = 5;
 /// Coalesce window for bursts of `Poke` events on the same conversation.
 const POKE_COALESCE_MILLIS: i64 = 250;
+/// Maximum concurrent Graph message fetches started by relay pokes/unverified notifications.
+const MAX_INFLIGHT_POKE_CHECKS: usize = 4;
+/// Maximum queued conversations waiting for a poke check slot.
+const MAX_PENDING_POKES: usize = 64;
+/// Minimum interval between relay-poke-triggered `/me/chats` list refreshes.
+const POKE_CHATS_COOLDOWN_SECONDS: i64 = 5;
+/// Minimum interval between relay-initiated full resync checks (`Resync` / notification fallbacks).
+const RELAY_RESYNC_COOLDOWN_SECONDS: i64 = 10;
 
 /// Microsoft rotates its signing keys: read them again this often.
 const SIGNING_KEYS_MAX_AGE_HOURS: i64 = 24;
@@ -167,6 +175,8 @@ pub(super) struct RelayState {
     watched_sent: Vec<String>,
     last_poke_check: HashMap<ConversationId, DateTime<Utc>>,
     recheck_pokes: HashSet<ConversationId>,
+    last_poke_chats_at: Option<DateTime<Utc>>,
+    last_resync_at: Option<DateTime<Utc>>,
     pub(super) recheck_chats: bool,
 }
 
@@ -183,6 +193,8 @@ impl RelayState {
         self.watched_sent.clear();
         self.last_poke_check.clear();
         self.recheck_pokes.clear();
+        self.last_poke_chats_at = None;
+        self.last_resync_at = None;
         self.recheck_chats = false;
     }
 
@@ -334,7 +346,7 @@ impl GraphProvider {
                 self.relay.reconnecting = None;
             }
             RelayInput::Resync { .. } => {
-                self.trigger_resync_check();
+                self.trigger_rate_limited_resync();
             }
             RelayInput::Notification { payload } => {
                 self.on_relay_notification(&payload);
@@ -345,39 +357,87 @@ impl GraphProvider {
         }
     }
 
+    fn is_known_conversation(&self, conv: &ConversationId) -> bool {
+        self.live.loaded.contains(conv) || self.targets.contains_key(conv) || self.live.open.as_ref() == Some(conv)
+    }
+
+    fn inflight_poke_checks(&self) -> usize {
+        self.inflight.values().filter(|call| matches!(call.job, Job::Check { .. } | Job::Messages { before: None, .. })).count()
+    }
+
+    fn schedule_poke_check_chats(&mut self) {
+        let now = self.clock.now();
+        if self.live.slow_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if self.relay.last_poke_chats_at.is_some_and(|t| now - t < Duration::seconds(POKE_CHATS_COOLDOWN_SECONDS)) {
+            return;
+        }
+        self.relay.last_poke_chats_at = Some(now);
+        if self.pending(|j| matches!(j, Job::CheckChats { .. })) {
+            self.relay.recheck_chats = true;
+        } else {
+            self.live.chats_at = Some(now);
+            let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
+            let url = self.url(list.path());
+            self.start(Job::CheckChats { list }, Request::get(url));
+        }
+    }
+
+    fn trigger_rate_limited_resync(&mut self) {
+        let now = self.clock.now();
+        if self.live.slow_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if self.relay.last_resync_at.is_some_and(|t| now - t < Duration::seconds(RELAY_RESYNC_COOLDOWN_SECONDS)) {
+            return;
+        }
+        self.relay.last_resync_at = Some(now);
+        self.trigger_resync_check();
+    }
+
     fn on_relay_poke(&mut self, conv: ConversationId) {
         if self.tokens.is_none() || self.build.is_some() || self.me.is_none() {
             return;
         }
-        if self.live.loaded.contains(&conv) {
-            let now = self.clock.now();
-            let recently = self.relay.last_poke_check.get(&conv).is_some_and(|t| now - *t < Duration::milliseconds(POKE_COALESCE_MILLIS));
-            if self.checking(&conv) || recently {
-                self.relay.recheck_pokes.insert(conv);
-                return;
+        // Never issue direct per-conversation Graph GETs for unknown IDs supplied by a relay;
+        // coalesce unknown chat IDs into a single rate-limited chat-list check instead.
+        if !self.is_known_conversation(&conv) {
+            if !conv.as_str().contains('/') {
+                self.schedule_poke_check_chats();
             }
-            self.relay.last_poke_check.insert(conv.clone(), now);
+            return;
+        }
+        let now = self.clock.now();
+        let recently = self.relay.last_poke_check.get(&conv).is_some_and(|t| now - *t < Duration::milliseconds(POKE_COALESCE_MILLIS));
+        let busy = self.checking(&conv)
+            || self.pending(|j| matches!(j, Job::Messages { conversation, before: None } if conversation == &conv))
+            || self.live.slow_until.is_some_and(|until| now < until)
+            || self.inflight_poke_checks() >= MAX_INFLIGHT_POKE_CHECKS;
+        if busy || recently {
+            if self.relay.recheck_pokes.len() < MAX_PENDING_POKES {
+                self.relay.recheck_pokes.insert(conv);
+            }
+            return;
+        }
+        self.dispatch_poke_check(conv, now);
+    }
+
+    fn dispatch_poke_check(&mut self, conv: ConversationId, now: DateTime<Utc>) {
+        self.relay.last_poke_check.insert(conv.clone(), now);
+        if self.live.loaded.contains(&conv) {
             if self.live.open.as_ref() == Some(&conv) {
                 self.live.open_at = Some(now);
             }
             self.check(&conv);
             return;
         }
-        // Unloaded chat (e.g. a calendar meeting or DM not yet opened): load its newest messages
-        // directly so comments arrive immediately even if `/me/chats` lags behind the webhook,
-        // and also refresh chat previews (coalescing if one is already in flight).
+        // Known unloaded chat (e.g. a calendar meeting or DM not yet opened): load its newest
+        // messages directly so comments arrive even if `/me/chats` lags behind the webhook,
+        // and coalesce a rate-limited chat preview refresh.
         if !conv.as_str().contains('/') {
-            if !self.pending(|j| matches!(j, Job::Messages { conversation, before: None } if conversation == &conv)) {
-                self.load(&conv, None, super::MAX_PAGE);
-            }
-            if self.pending(|j| matches!(j, Job::CheckChats { .. })) {
-                self.relay.recheck_chats = true;
-            } else {
-                self.live.chats_at = Some(self.clock.now());
-                let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
-                let url = self.url(list.path());
-                self.start(Job::CheckChats { list }, Request::get(url));
-            }
+            self.load(&conv, None, super::MAX_PAGE);
+            self.schedule_poke_check_chats();
         }
     }
 
@@ -386,23 +446,29 @@ impl GraphProvider {
             return;
         }
         let now = self.clock.now();
+        if self.live.slow_until.is_some_and(|until| now < until) {
+            return;
+        }
+        let budget = MAX_INFLIGHT_POKE_CHECKS.saturating_sub(self.inflight_poke_checks());
+        if budget == 0 {
+            return;
+        }
         let ready: Vec<ConversationId> = self
             .relay
             .recheck_pokes
             .iter()
             .filter(|c| {
-                !self.checking(c) && self.relay.last_poke_check.get(*c).is_none_or(|t| now - *t >= Duration::milliseconds(POKE_COALESCE_MILLIS))
+                !self.checking(c)
+                    && !self.pending(|j| matches!(j, Job::Messages { conversation, before: None } if conversation == *c))
+                    && self.relay.last_poke_check.get(*c).is_none_or(|t| now - *t >= Duration::milliseconds(POKE_COALESCE_MILLIS))
             })
+            .take(budget)
             .cloned()
             .collect();
         for conv in ready {
             self.relay.recheck_pokes.remove(&conv);
-            if self.live.loaded.contains(&conv) {
-                self.relay.last_poke_check.insert(conv.clone(), now);
-                if self.live.open.as_ref() == Some(&conv) {
-                    self.live.open_at = Some(now);
-                }
-                self.check(&conv);
+            if self.is_known_conversation(&conv) {
+                self.dispatch_poke_check(conv, now);
             }
         }
     }
@@ -782,23 +848,23 @@ impl GraphProvider {
         match resolve_fallback_conversation(target, resource) {
             // Channels not loaded yet aren't covered by pokes.
             Some(conv) if conv.as_str().contains('/') && !self.live.loaded.contains(&conv) => {
-                if !self.checking(&conv) {
+                if self.is_known_conversation(&conv) && !self.checking(&conv) && self.inflight_poke_checks() < MAX_INFLIGHT_POKE_CHECKS {
                     self.check(&conv);
                 }
             }
             Some(conv) => self.on_relay_poke(conv),
-            None => self.trigger_resync_check(),
+            None => self.trigger_rate_limited_resync(),
         }
     }
 
     fn handle_lifecycle_event(&mut self, sub: &ActiveSub, event: &str) {
         match event {
             "reauthorizationRequired" => self.renew_subscription(&sub.id),
-            "missed" => self.trigger_resync_check(),
+            "missed" => self.trigger_rate_limited_resync(),
             "subscriptionRemoved" => {
                 self.relay.active.remove(&sub.id);
                 self.relay.by_target.remove(&sub.target);
-                self.trigger_resync_check();
+                self.trigger_rate_limited_resync();
             }
             _ => {}
         }
@@ -832,9 +898,9 @@ impl GraphProvider {
         }
         // Fallback when rich data is omitted (e.g. certain delete events): fetch conversation changes.
         if let Some(conv) = resolve_fallback_conversation(target, item.resource.as_deref()) {
-            self.check(&conv);
+            self.on_relay_poke(conv);
         } else {
-            self.trigger_resync_check();
+            self.trigger_rate_limited_resync();
         }
     }
 

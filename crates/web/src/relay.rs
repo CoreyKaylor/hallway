@@ -97,7 +97,6 @@ async fn run_web_relay(
             Some(c) => c.clone(),
             None => match register_channel(&base_url, token.as_deref()).await {
                 Ok(created) => {
-                    backoff_ms = 1000;
                     last_event_id = None;
                     if let Some(prev) = renew_stop.replace(Arc::new(AtomicBool::new(false))) {
                         prev.store(true, Ordering::Relaxed);
@@ -144,13 +143,20 @@ async fn run_web_relay(
             format!("{base_url}{}", active.stream_url)
         };
 
+        let started_at = crate::web::BrowserClock.now();
         match stream_once(&stream_url, &active.stream_token, last_event_id.as_deref(), &inbox, &stop).await {
             WebStreamOutcome::Stopped => break,
             WebStreamOutcome::Reconnect => {
+                if crate::web::BrowserClock.now() - started_at >= chrono::Duration::seconds(10) {
+                    backoff_ms = 1000;
+                }
                 sleep_ms(backoff_ms).await;
                 backoff_ms = (backoff_ms * 2).min(30_000);
             }
             WebStreamOutcome::ChannelGone(reason) => {
+                if crate::web::BrowserClock.now() - started_at >= chrono::Duration::seconds(10) {
+                    backoff_ms = 1000;
+                }
                 if let Some(cancel) = renew_stop.take() {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -161,6 +167,9 @@ async fn run_web_relay(
                 backoff_ms = (backoff_ms * 2).min(30_000);
             }
             WebStreamOutcome::Error { reason, seen_id } => {
+                if crate::web::BrowserClock.now() - started_at >= chrono::Duration::seconds(10) {
+                    backoff_ms = 1000;
+                }
                 if let Some(id) = seen_id {
                     last_event_id = Some(id);
                 }
