@@ -366,25 +366,42 @@ impl AccountManager {
             AccountAction::SignOut { profile_id } => {
                 self.in_flight = None;
                 let accounts = self.settings.accounts();
+                let last_profile = accounts.profiles.len() <= 1;
+                let mut warnings: Vec<String> = Vec::new();
                 if let Some(profile) = accounts.profiles.iter().find(|p| p.id == profile_id) {
-                    if let Ok(cfg) = self.resolve_config(profile, false) {
-                        let _ = Keychain::for_profile(&profile.id, &cfg).forget();
+                    match self.resolve_config(profile, false) {
+                        Ok(cfg) => {
+                            if let Err(e) = Keychain::for_profile(&profile.id, &cfg).forget() {
+                                warnings.push(format!("keychain: {e}"));
+                            }
+                        }
+                        Err(e) => warnings.push(format!("keychain config: {e}")),
                     }
-                    let _ = self.settings.clear_saved_for("graph", profile.user_id.as_deref());
+                    if let Err(e) = self.settings.clear_saved_for("graph", profile.user_id.as_deref(), last_profile) {
+                        warnings.push(format!("local cache: {e}"));
+                    }
                 }
-                let _ = self.settings.update_accounts(|a| {
+                if let Err(e) = self.settings.update_accounts(|a| {
                     if let Some(p) = a.profiles.iter_mut().find(|p| p.id == profile_id) {
                         p.user_name = None;
                         p.user_id = None;
                     }
-                });
+                }) {
+                    warnings.push(format!("config: {e}"));
+                }
+                let notice = if warnings.is_empty() {
+                    "Signed out; keychain token and local cache cleared.".to_string()
+                } else {
+                    format!("Signed out, but cleanup had errors ({}).", warnings.join("; "))
+                };
                 if self.managed && accounts.active == profile_id {
                     *host = self.signed_out_host(None);
-                    let _ = host.execute("notice.show", &serde_json::json!({"text": "Signed out; keychain token and local cache cleared."}));
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": notice}));
                     true
                 } else {
                     let mode = host.session.account_state().mode.clone();
                     host.session.set_account_state(self.build_account_state(mode, None));
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": notice}));
                     false
                 }
             }
@@ -446,27 +463,46 @@ impl AccountManager {
                 false
             }
             AccountAction::RemoveProfile { profile_id } => {
-                let was_active = self.settings.accounts().active == profile_id;
-                if let Some(profile) = self.settings.accounts().profiles.iter().find(|p| p.id == profile_id) {
-                    if let Ok(cfg) = self.resolve_config(profile, false) {
-                        let _ = Keychain::for_profile(&profile.id, &cfg).forget();
+                let accounts = self.settings.accounts();
+                let was_active = accounts.active == profile_id;
+                let last_profile = accounts.profiles.len() <= 1;
+                let mut warnings: Vec<String> = Vec::new();
+                if let Some(profile) = accounts.profiles.iter().find(|p| p.id == profile_id) {
+                    match self.resolve_config(profile, false) {
+                        Ok(cfg) => {
+                            if let Err(e) = Keychain::for_profile(&profile.id, &cfg).forget() {
+                                warnings.push(format!("keychain: {e}"));
+                            }
+                        }
+                        Err(e) => warnings.push(format!("keychain config: {e}")),
                     }
-                    let _ = self.settings.clear_saved_for("graph", profile.user_id.as_deref());
+                    if let Err(e) = self.settings.clear_saved_for("graph", profile.user_id.as_deref(), last_profile) {
+                        warnings.push(format!("local cache: {e}"));
+                    }
                 }
-                let _ = self.settings.update_accounts(|a| {
+                if let Err(e) = self.settings.update_accounts(|a| {
                     if a.profiles.len() > 1 {
                         a.profiles.retain(|p| p.id != profile_id);
                     }
-                });
+                }) {
+                    warnings.push(format!("config: {e}"));
+                }
                 let next_active = self.settings.accounts().active;
-                if self.managed && was_active {
+                let replaced = if self.managed && was_active {
                     *host = self.connect_or_sign_in_host(&next_active);
                     true
                 } else {
                     let mode = host.session.account_state().mode.clone();
                     host.session.set_account_state(self.build_account_state(mode, None));
                     false
+                };
+                if !warnings.is_empty() {
+                    let _ = host.execute(
+                        "notice.show",
+                        &serde_json::json!({"text": format!("Profile removed, but cleanup had errors ({}).", warnings.join("; "))}),
+                    );
                 }
+                replaced
             }
             AccountAction::TryDemo => {
                 self.in_flight = None;

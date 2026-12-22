@@ -341,11 +341,13 @@ impl Settings {
     ///
     /// # Errors
     /// When the cached file cannot be deleted.
-    pub fn clear_saved_for(&mut self, provider: &str, user_id: Option<&str>) -> Result<(), String> {
+    pub fn clear_saved_for(&mut self, provider: &str, user_id: Option<&str>, last_profile: bool) -> Result<(), String> {
         let Some(dir) = saved::folder() else { return Ok(()) };
         self.last_copy = (0, None);
         if let Some(id) = user_id {
             let _ = saved::forget_one(&dir, provider, id)?;
+        } else if last_profile {
+            let _ = saved::forget(&dir)?;
         }
         Ok(())
     }
