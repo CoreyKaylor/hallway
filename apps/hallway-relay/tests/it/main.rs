@@ -597,3 +597,41 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
     assert!(deleted.contains(&"sub-live-2".to_string()), "shutdown deleted second tenant sub: {deleted:?}");
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn removed_channel_sends_reconnect_and_closes_live_sse_stream() {
+    let relay = RunningRelay::start(test_config(&["tok"], 8, 50)).await;
+    let base_url = relay.url("");
+
+    let check = tokio::task::spawn_blocking(move || {
+        let agent = http_agent();
+        let mut resp = agent
+            .post(format!("{base_url}/v1/channels"))
+            .header("Authorization", "Bearer tok")
+            .header("Content-Type", "application/json")
+            .send("{}")
+            .expect("create");
+        let ch: CreateChannelResponse = serde_json::from_slice(&resp.body_mut().read_to_vec().expect("body")).expect("json");
+
+        let mut sse =
+            agent.get(format!("{base_url}{}", ch.stream_url)).header("Authorization", format!("Bearer {}", ch.stream_token)).call().expect("sse");
+        assert_eq!(sse.status().as_u16(), 200);
+
+        // Removing the channel while the SSE stream is open sends `reconnect` and terminates EOF.
+        let del = agent
+            .delete(format!("{base_url}/v1/channels/{}", ch.channel_id))
+            .header("Authorization", format!("Bearer {}", ch.stream_token))
+            .call()
+            .expect("delete");
+        assert_eq!(del.status().as_u16(), 204);
+
+        let frames = read_sse_frames(&mut sse, 2);
+        assert_eq!(frames.len(), 1, "stream ends right after reconnect frame: {frames:?}");
+        assert_eq!(frames[0].event.as_deref(), Some("reconnect"));
+        assert!(frames[0].data.contains("channel_removed"));
+    })
+    .await;
+
+    relay.stop().await;
+    check.expect("sse close check");
+}

@@ -6,11 +6,14 @@
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hallway_graph::{RelayFeed, RelayInput};
-use hallway_relay_protocol::{CreateChannelResponse, PokePayload, SseFrame, SseParser, WatchConversationsRequest};
+use hallway_relay_protocol::{
+    CreateChannelResponse, PokePayload, ReconnectPayload, RenewChannelResponse, SseFrame, SseParser, WatchConversationsRequest,
+};
 
 /// Optional UI wakeup callback fired when a relay SSE event arrives (e.g. `egui::Context::request_repaint`).
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -109,8 +112,17 @@ impl RelayKeychain {
 }
 
 enum WatchMsg {
-    ChannelReady { base_url: String, channel_id: String, stream_token: String },
+    ChannelReady { base_url: String, channel_id: String, stream_token: String, expires_at: DateTime<Utc>, org_fanout: bool },
+    ChannelClosed,
     Conversations(Vec<String>),
+}
+
+struct ControlTarget {
+    base_url: String,
+    channel_id: String,
+    stream_token: String,
+    org_fanout: bool,
+    renew_at: DateTime<Utc>,
 }
 
 /// Native background SSE client implementing [`RelayFeed`].
@@ -135,12 +147,14 @@ impl NativeRelayFeed {
         let https_only = config.url.trim().starts_with("https://");
         let thread_stop = Arc::clone(&stop);
         let loop_watch_tx = watch_tx.clone();
+        let watch_tx_events = tx.clone();
+        let watch_wake = wake.clone();
         let _ = std::thread::Builder::new().name("hallway-relay-sse".into()).spawn(move || {
             run_relay_loop(config, tx, loop_watch_tx, wake, thread_stop);
         });
         let watch_stop = Arc::clone(&stop);
         let _ = std::thread::Builder::new().name("hallway-relay-watch".into()).spawn(move || {
-            run_watch_loop(https_only, watch_rx, watch_stop);
+            run_watch_loop(https_only, watch_rx, watch_tx_events, watch_wake, watch_stop);
         });
         Self { rx, watch_tx, stop }
     }
@@ -168,44 +182,113 @@ fn notify_wake(wake: &Option<WakeCallback>) {
     }
 }
 
-fn run_watch_loop(https_only: bool, rx: Receiver<WatchMsg>, stop: Arc<AtomicBool>) {
+/// How long from `now` to wait before renewing a channel expiring at `expires_at`
+/// (renews 1 hour before expiry, or at 75% of TTL for shorter lifetimes).
+fn renew_delay(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Duration {
+    let rem_ms = (expires_at - now).num_milliseconds().max(0) as u64;
+    let margin_ms = (rem_ms / 4).min(3_600_000);
+    Duration::from_millis(rem_ms.saturating_sub(margin_ms).max(500))
+}
+
+fn apply_watch_msg(msg: WatchMsg, target: &mut Option<ControlTarget>, conversations: &mut Vec<String>, dirty: &mut bool) {
+    match msg {
+        WatchMsg::ChannelReady { base_url, channel_id, stream_token, expires_at, org_fanout } => {
+            let now = Utc::now();
+            let renew_at = now + ChronoDuration::from_std(renew_delay(expires_at, now)).unwrap_or_else(|_| ChronoDuration::seconds(30));
+            *target = Some(ControlTarget { base_url, channel_id, stream_token, org_fanout, renew_at });
+            if org_fanout && !conversations.is_empty() {
+                *dirty = true;
+            }
+        }
+        WatchMsg::ChannelClosed => {
+            *target = None;
+            *dirty = false;
+        }
+        WatchMsg::Conversations(list) => {
+            *conversations = list;
+            if target.as_ref().is_some_and(|t| t.org_fanout) && !conversations.is_empty() {
+                *dirty = true;
+            }
+        }
+    }
+}
+
+fn run_watch_loop(https_only: bool, rx: Receiver<WatchMsg>, tx: Sender<RelayInput>, wake: Option<WakeCallback>, stop: Arc<AtomicBool>) {
     let agent = control_agent(https_only);
-    let mut target: Option<(String, String, String)> = None;
+    let mut target: Option<ControlTarget> = None;
     let mut conversations: Vec<String> = Vec::new();
-    while let Ok(msg) = rx.recv() {
+    let mut dirty = false;
+    loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match msg {
-            WatchMsg::ChannelReady { base_url, channel_id, stream_token } => {
-                target = Some((base_url, channel_id, stream_token));
-            }
-            WatchMsg::Conversations(list) => {
-                conversations = list;
-            }
-        }
-        // Coalesce any queued updates before issuing the PUT.
-        while let Ok(more) = rx.try_recv() {
-            match more {
-                WatchMsg::ChannelReady { base_url, channel_id, stream_token } => {
-                    target = Some((base_url, channel_id, stream_token));
-                }
-                WatchMsg::Conversations(list) => {
-                    conversations = list;
+        let now = Utc::now();
+        let wait = target
+            .as_ref()
+            .map(|t| (t.renew_at - now).to_std().unwrap_or(Duration::ZERO))
+            .unwrap_or(Duration::from_secs(60))
+            .min(Duration::from_secs(5));
+        match rx.recv_timeout(wait) {
+            Ok(msg) => {
+                apply_watch_msg(msg, &mut target, &mut conversations, &mut dirty);
+                while let Ok(more) = rx.try_recv() {
+                    apply_watch_msg(more, &mut target, &mut conversations, &mut dirty);
                 }
             }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
-        if let Some((base_url, channel_id, stream_token)) = &target
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if dirty
+            && let Some(t) = &target
+            && t.org_fanout
             && !conversations.is_empty()
         {
-            let url = format!("{base_url}/v1/channels/{channel_id}/watch");
+            dirty = false;
+            let url = format!("{}/v1/channels/{}/watch", t.base_url, t.channel_id);
             let body = WatchConversationsRequest { conversations: conversations.clone() };
             if let Ok(json) = serde_json::to_string(&body) {
                 let _ = agent
                     .put(&url)
-                    .header("Authorization", format!("Bearer {stream_token}"))
+                    .header("Authorization", format!("Bearer {}", t.stream_token))
                     .header("Content-Type", "application/json")
                     .send(json.as_bytes());
+            }
+        }
+        let now = Utc::now();
+        if let Some(t) = target.as_mut()
+            && now >= t.renew_at
+        {
+            let url = format!("{}/v1/channels/{}/renew", t.base_url, t.channel_id);
+            let resp =
+                agent.post(&url).header("Authorization", format!("Bearer {}", t.stream_token)).header("Content-Type", "application/json").send("{}");
+            match resp {
+                Ok(mut r) => {
+                    let status = r.status().as_u16();
+                    if (200..300).contains(&status) {
+                        if let Ok(bytes) = r.body_mut().with_config().limit(64 * 1024).read_to_vec()
+                            && let Ok(renewed) = serde_json::from_slice::<RenewChannelResponse>(&bytes)
+                        {
+                            let now = Utc::now();
+                            let delay =
+                                ChronoDuration::from_std(renew_delay(renewed.expires_at, now)).unwrap_or_else(|_| ChronoDuration::seconds(30));
+                            t.renew_at = now + delay;
+                            let _ = tx.send(RelayInput::Ready { hook_url: renewed.hook_url, org_fanout: t.org_fanout });
+                            notify_wake(&wake);
+                        } else {
+                            t.renew_at = Utc::now() + ChronoDuration::seconds(30);
+                        }
+                    } else if status == 404 || status == 401 {
+                        target = None;
+                    } else {
+                        t.renew_at = Utc::now() + ChronoDuration::seconds(30);
+                    }
+                }
+                Err(_) => {
+                    t.renew_at = Utc::now() + ChronoDuration::seconds(30);
+                }
             }
         }
     }
@@ -260,14 +343,15 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, watch_tx: S
             Some(c) => c.clone(),
             None => match register_channel(&ctrl, &base_url, config.token.as_deref()) {
                 Ok(created) => {
+                    backoff_secs = 1;
                     last_event_id = None;
-                    if created.org_fanout {
-                        let _ = watch_tx.send(WatchMsg::ChannelReady {
-                            base_url: base_url.clone(),
-                            channel_id: created.channel_id.to_string(),
-                            stream_token: created.stream_token.clone(),
-                        });
-                    }
+                    let _ = watch_tx.send(WatchMsg::ChannelReady {
+                        base_url: base_url.clone(),
+                        channel_id: created.channel_id.to_string(),
+                        stream_token: created.stream_token.clone(),
+                        expires_at: created.expires_at,
+                        org_fanout: created.org_fanout,
+                    });
                     let _ = tx.send(RelayInput::Ready { hook_url: created.hook_url.clone(), org_fanout: created.org_fanout });
                     notify_wake(&wake);
                     active_channel = Some(created.clone());
@@ -288,11 +372,13 @@ fn run_relay_loop(config: RelayClientConfig, tx: Sender<RelayInput>, watch_tx: S
         match outcome {
             StreamOutcome::Stopped => break,
             StreamOutcome::Reconnect => {
-                backoff_secs = 1;
+                sleep_with_stop(&stop, Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs * 2).min(30);
             }
             StreamOutcome::ChannelGone { reason } => {
                 active_channel = None;
                 last_event_id = None;
+                let _ = watch_tx.send(WatchMsg::ChannelClosed);
                 let _ = tx.send(RelayInput::Reconnecting { reason });
                 notify_wake(&wake);
                 sleep_with_stop(&stop, Duration::from_secs(backoff_secs));
@@ -421,7 +507,13 @@ fn dispatch_frame(frame: SseFrame, tx: &Sender<RelayInput>, wake: &Option<WakeCa
             }
             notify_wake(wake);
         }
-        "reconnect" => return Some(StreamOutcome::Reconnect),
+        "reconnect" => {
+            let reason = serde_json::from_str::<ReconnectPayload>(&frame.data).map(|r| r.reason).unwrap_or_default();
+            if reason == "channel_expired" || reason == "channel_removed" {
+                return Some(StreamOutcome::ChannelGone { reason: format!("relay {reason}") });
+            }
+            return Some(StreamOutcome::Reconnect);
+        }
         _ => {}
     }
     None
@@ -453,5 +545,17 @@ mod tests {
         assert!(validate_relay_url("http://relay.example.com").is_err());
         assert!(validate_relay_url("ftp://relay.example.com").is_err());
         assert!(validate_relay_url("").is_err());
+    }
+
+    #[test]
+    fn renew_delay_schedules_before_expiry() {
+        use chrono::{Duration as ChronoDuration, TimeZone, Utc};
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single().unwrap();
+        // 24h TTL renews 1h before expiry (23h).
+        assert_eq!(super::renew_delay(now + ChronoDuration::hours(24), now), std::time::Duration::from_secs(23 * 3600));
+        // Short 60s TTL renews at 75% (45s).
+        assert_eq!(super::renew_delay(now + ChronoDuration::seconds(60), now), std::time::Duration::from_secs(45));
+        // Already-expired channel clamps to a non-zero retry floor.
+        assert!(super::renew_delay(now - ChronoDuration::seconds(5), now) >= std::time::Duration::from_millis(500));
     }
 }

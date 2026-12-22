@@ -6,8 +6,12 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use chrono::{DateTime, Utc};
 use hallway_graph::{RelayFeed, RelayInput};
-use hallway_relay_protocol::{CreateChannelResponse, PokePayload, ResyncPayload, SseParser, WatchConversationsRequest};
+use hallway_model::Clock as _;
+use hallway_relay_protocol::{
+    CreateChannelResponse, PokePayload, ReconnectPayload, RenewChannelResponse, ResyncPayload, SseParser, WatchConversationsRequest,
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
@@ -85,6 +89,7 @@ async fn run_web_relay(
 
     let mut backoff_ms: i32 = 1000;
     let mut channel: Option<CreateChannelResponse> = None;
+    let mut renew_stop: Option<Arc<AtomicBool>> = None;
     let mut last_event_id: Option<String> = None;
 
     while !stop.load(Ordering::Relaxed) {
@@ -92,7 +97,11 @@ async fn run_web_relay(
             Some(c) => c.clone(),
             None => match register_channel(&base_url, token.as_deref()).await {
                 Ok(created) => {
+                    backoff_ms = 1000;
                     last_event_id = None;
+                    if let Some(prev) = renew_stop.replace(Arc::new(AtomicBool::new(false))) {
+                        prev.store(true, Ordering::Relaxed);
+                    }
                     if created.org_fanout {
                         let cid = created.channel_id.to_string();
                         let stok = created.stream_token.clone();
@@ -103,6 +112,18 @@ async fn run_web_relay(
                         }
                     } else {
                         *watch_target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    }
+                    if let Some(cancel) = renew_stop.as_ref() {
+                        spawn_renew_loop(RenewCtx {
+                            base_url: base_url.clone(),
+                            channel_id: created.channel_id.to_string(),
+                            stream_token: created.stream_token.clone(),
+                            expires_at: created.expires_at,
+                            org_fanout: created.org_fanout,
+                            inbox: Arc::clone(&inbox),
+                            stop: Arc::clone(&stop),
+                            cancel: Arc::clone(cancel),
+                        });
                     }
                     push(&inbox, RelayInput::Ready { hook_url: created.hook_url.clone(), org_fanout: created.org_fanout });
                     channel = Some(created.clone());
@@ -126,9 +147,13 @@ async fn run_web_relay(
         match stream_once(&stream_url, &active.stream_token, last_event_id.as_deref(), &inbox, &stop).await {
             WebStreamOutcome::Stopped => break,
             WebStreamOutcome::Reconnect => {
-                backoff_ms = 1000;
+                sleep_ms(backoff_ms).await;
+                backoff_ms = (backoff_ms * 2).min(30_000);
             }
             WebStreamOutcome::ChannelGone(reason) => {
+                if let Some(cancel) = renew_stop.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 channel = None;
                 last_event_id = None;
                 push(&inbox, RelayInput::Reconnecting { reason });
@@ -146,6 +171,9 @@ async fn run_web_relay(
         }
     }
 
+    if let Some(cancel) = renew_stop.take() {
+        cancel.store(true, Ordering::Relaxed);
+    }
     push(&inbox, RelayInput::Disconnected);
 }
 
@@ -267,7 +295,13 @@ async fn stream_once(
                     let reason = serde_json::from_str::<ResyncPayload>(&frame.data).map(|r| r.reason).unwrap_or_else(|_| "resync".into());
                     push(inbox, RelayInput::Resync { reason });
                 }
-                "reconnect" => return WebStreamOutcome::Reconnect,
+                "reconnect" => {
+                    let reason = serde_json::from_str::<ReconnectPayload>(&frame.data).map(|r| r.reason).unwrap_or_default();
+                    if reason == "channel_expired" || reason == "channel_removed" {
+                        return WebStreamOutcome::ChannelGone(format!("relay {reason}"));
+                    }
+                    return WebStreamOutcome::Reconnect;
+                }
                 _ => {}
             }
         }
@@ -289,6 +323,71 @@ async fn put_watched(base_url: &str, channel_id: &str, stream_token: &str, conve
     let req = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|e| js_error(&e))?;
     let _ = JsFuture::from(window.fetch_with_request(&req)).await.map_err(|e| js_error(&e))?;
     Ok(())
+}
+
+struct RenewCtx {
+    base_url: String,
+    channel_id: String,
+    stream_token: String,
+    expires_at: DateTime<Utc>,
+    org_fanout: bool,
+    inbox: Arc<Mutex<Vec<RelayInput>>>,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn spawn_renew_loop(mut ctx: RenewCtx) {
+    wasm_bindgen_futures::spawn_local(async move {
+        while !ctx.stop.load(Ordering::Relaxed) && !ctx.cancel.load(Ordering::Relaxed) {
+            let now = crate::web::WebClock.now();
+            let rem_ms = (ctx.expires_at - now).num_milliseconds().max(0);
+            let margin_ms = (rem_ms / 4).min(3_600_000);
+            let wait_ms = (rem_ms - margin_ms).max(500).min(i64::from(i32::MAX)) as i32;
+            sleep_ms(wait_ms).await;
+            if ctx.stop.load(Ordering::Relaxed) || ctx.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            match renew_channel(&ctx.base_url, &ctx.channel_id, &ctx.stream_token).await {
+                Ok(renewed) => {
+                    ctx.expires_at = renewed.expires_at;
+                    push(&ctx.inbox, RelayInput::Ready { hook_url: renewed.hook_url, org_fanout: ctx.org_fanout });
+                }
+                Err(RenewErr::Gone) => break,
+                Err(RenewErr::Transient) => sleep_ms(30_000).await,
+            }
+        }
+    });
+}
+
+enum RenewErr {
+    Gone,
+    Transient,
+}
+
+async fn renew_channel(base_url: &str, channel_id: &str, stream_token: &str) -> Result<RenewChannelResponse, RenewErr> {
+    let window = web_sys::window().ok_or(RenewErr::Transient)?;
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_mode(web_sys::RequestMode::Cors);
+    let headers = web_sys::Headers::new().map_err(|_| RenewErr::Transient)?;
+    headers.set("Content-Type", "application/json").map_err(|_| RenewErr::Transient)?;
+    headers.set("Authorization", &format!("Bearer {stream_token}")).map_err(|_| RenewErr::Transient)?;
+    init.set_headers(&headers);
+    init.set_body(&js_sys::Uint8Array::from(b"{}".as_slice()));
+    let url = format!("{base_url}/v1/channels/{channel_id}/renew");
+    let req = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|_| RenewErr::Transient)?;
+    let resp: web_sys::Response =
+        JsFuture::from(window.fetch_with_request(&req)).await.map_err(|_| RenewErr::Transient)?.dyn_into().map_err(|_| RenewErr::Transient)?;
+    let status = resp.status();
+    if status == 404 || status == 401 {
+        return Err(RenewErr::Gone);
+    }
+    if !(200..300).contains(&status) {
+        return Err(RenewErr::Transient);
+    }
+    let buf = JsFuture::from(resp.array_buffer().map_err(|_| RenewErr::Transient)?).await.map_err(|_| RenewErr::Transient)?;
+    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+    serde_json::from_slice(&bytes).map_err(|_| RenewErr::Transient)
 }
 
 async fn sleep_ms(ms: i32) {

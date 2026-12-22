@@ -294,6 +294,7 @@ impl Broker for InMemoryBroker {
         };
         if let Some(slot) = removed {
             self.detach_watched(id, &slot);
+            let _ = slot.tx.send(BrokerEvent::Reconnect { reason: "channel_removed".to_string() });
             self.total_channels.fetch_sub(1, Ordering::Relaxed);
             self.metrics.active_channels.fetch_sub(1, Ordering::Relaxed);
         }
@@ -416,6 +417,9 @@ impl Broker for InMemoryBroker {
         let removed = evicted.len();
         for (id, slot) in evicted {
             self.detach_watched(id, &slot);
+            // Tell any attached SSE stream to close so StreamGuard drops `Arc<ChannelSlot>`
+            // instead of keeping a dead channel open with keepalives.
+            let _ = slot.tx.send(BrokerEvent::Reconnect { reason: "channel_expired".to_string() });
         }
         if removed > 0 {
             self.total_channels.fetch_sub(removed, Ordering::Relaxed);
@@ -460,4 +464,48 @@ fn compute_replay(ring: &RingState, last_event_id: Option<u64>) -> ReplayPlan {
     }
     let missed: Vec<(u64, EventKind, Bytes)> = ring.events.iter().filter(|(id, _, _)| *id > last).cloned().collect();
     ReplayPlan::Events(missed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use chrono::{Duration as ChronoDuration, Utc};
+    use hallway_relay_protocol::ChannelId;
+
+    use super::{Broker, BrokerEvent, InMemoryBroker, InMemoryBrokerConfig};
+    use crate::metrics::Metrics;
+
+    #[test]
+    fn sweep_and_remove_signal_active_subscribers_to_reconnect() {
+        let broker = InMemoryBroker::new(
+            InMemoryBrokerConfig {
+                max_channels: 16,
+                ring_capacity: 8,
+                ring_max_bytes: 64 * 1024,
+                hook_rate_per_min: 60,
+                hook_burst: 10,
+                max_watched_per_channel: 32,
+            },
+            Arc::new(Metrics::default()),
+        );
+        let now = Utc::now();
+        let tok = [0x11; 32];
+        let id1 = ChannelId::from_bytes([1; 16]);
+        broker.register(id1, tok, now + ChronoDuration::seconds(10)).unwrap();
+        let mut sub1 = broker.subscribe(id1, &tok, None).unwrap();
+
+        // Sweeping past expiry evicts the channel AND tells the live SSE subscriber to reconnect.
+        let evicted = broker.sweep(now + ChronoDuration::seconds(20), Duration::from_secs(60));
+        assert_eq!(evicted, 1);
+        assert!(matches!(sub1.receiver.try_recv(), Ok(BrokerEvent::Reconnect { reason }) if reason == "channel_expired"));
+
+        // Explicit removal also tells the live SSE subscriber to reconnect.
+        let id2 = ChannelId::from_bytes([2; 16]);
+        broker.register(id2, tok, now + ChronoDuration::hours(1)).unwrap();
+        let mut sub2 = broker.subscribe(id2, &tok, None).unwrap();
+        broker.remove(id2, &tok).unwrap();
+        assert!(matches!(sub2.receiver.try_recv(), Ok(BrokerEvent::Reconnect { reason }) if reason == "channel_removed"));
+    }
 }
