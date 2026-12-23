@@ -1123,7 +1123,7 @@ fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, th
     let url_edit = ui.add(
         egui::TextEdit::singleline(&mut form.relay_url)
             .desired_width(ui.available_width().min(380.0))
-            .hint_text("https://relay.example.com (blank = periodic checks)"),
+            .hint_text("https://relay.example.com (blank = manual F5 / on-open)"),
     );
     url_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Relay URL"));
 

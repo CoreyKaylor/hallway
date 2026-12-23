@@ -112,6 +112,8 @@ fn what_is_read_here_is_told_to_microsoft_in_batches_and_at_once_on_leaving() {
         "body": {"contentType": "text", "content": "Kiln is hot"}})
     );
     let mut r = run(tenant().once(Method::Get, "lastModifiedDateTime%20gt", Ok(Response::new(200, found))));
+    // Advance past the on-open debounce window so opening the already-loaded unread chat checks for new messages.
+    r.clock.advance(Duration::seconds(16));
     r.run("nav.select", json!({"conversation": "c-group"}));
     assert!(bodies(&r.view()).contains(&"Kiln is hot".to_string()), "a message arrived as I looked");
     let opened = reads(&r);

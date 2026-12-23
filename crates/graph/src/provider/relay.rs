@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use hallway_http::Request;
-use hallway_model::ConversationId;
-use hallway_provider::{Activity, ProviderEvent};
+use hallway_model::{ConversationId, TeamId};
+use hallway_provider::ProviderEvent;
 use hallway_relay_protocol::{
     EphemeralKey, GraphNotification, GraphNotificationEnvelope, SIGNING_KEYS_URL, SigningKeys, ValidationError, client_state,
     parse_graph_conversation_id,
@@ -40,6 +40,11 @@ const MAX_INFLIGHT_POKE_CHECKS: usize = 4;
 const MAX_PENDING_POKES: usize = 64;
 /// Minimum interval between relay-poke-triggered `/me/chats` list refreshes.
 const POKE_CHATS_COOLDOWN_SECONDS: i64 = 5;
+/// Minimum interval between relay-poke-triggered `/teams/{team}/allChannels` refreshes per team.
+const POKE_TEAM_COOLDOWN_SECONDS: i64 = 30;
+/// Bounds on queued unknown-channel pokes awaiting team-channel discovery.
+const MAX_PENDING_TEAM_POKE_TEAMS: usize = 32;
+const MAX_PENDING_TEAM_POKES_PER_TEAM: usize = 8;
 /// Minimum interval between relay-initiated full resync checks (`Resync` / notification fallbacks).
 const RELAY_RESYNC_COOLDOWN_SECONDS: i64 = 10;
 /// Minimum interval between relay-triggered OAuth token refreshes after a `401` on channel register.
@@ -49,44 +54,6 @@ const RELAY_AUTH_REFRESH_COOLDOWN_SECONDS: i64 = 60;
 const SIGNING_KEYS_MAX_AGE_HOURS: i64 = 24;
 /// Least time between two reads of the signing keys, whatever the relay sends.
 const SIGNING_KEYS_RETRY_MINUTES: i64 = 5;
-
-/// Fallback safety-net polling interval (seconds) for an open conversation covered by the relay.
-pub(super) fn relay_conversation_safety_seconds(activity: Activity) -> i64 {
-    match activity {
-        Activity::Active => 300,
-        Activity::Idle => 600,
-        Activity::Away => 1200,
-    }
-}
-
-/// Fallback safety-net polling interval (seconds) for the chat list when covered by the relay
-/// (keeps cross-device read state and newly created chats in sync).
-pub(super) fn relay_chats_safety_seconds(activity: Activity) -> i64 {
-    match activity {
-        Activity::Active => 240,
-        Activity::Idle => 600,
-        Activity::Away => 1800,
-    }
-}
-
-/// Fallback safety-net polling interval (seconds) for the chat list under org fan-out
-/// (known chats receive pokes; polling only discovers newly created chats and read-state sync).
-pub(super) fn relay_org_fanout_chats_seconds(activity: Activity) -> i64 {
-    match activity {
-        Activity::Active => 120,
-        Activity::Idle => 300,
-        Activity::Away => 900,
-    }
-}
-
-/// Fallback safety-net polling interval (seconds) for presence covered by a live subscription.
-pub(super) fn relay_presence_safety_seconds(activity: Activity) -> i64 {
-    match activity {
-        Activity::Active => 600,
-        Activity::Idle => 1200,
-        Activity::Away => 1800,
-    }
-}
 
 /// Events delivered from the relay SSE client to [`GraphProvider`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +153,8 @@ pub(super) struct RelayState {
     last_poke_check: HashMap<ConversationId, DateTime<Utc>>,
     recheck_pokes: HashSet<ConversationId>,
     last_poke_chats_at: Option<DateTime<Utc>>,
+    last_poke_team_at: HashMap<TeamId, DateTime<Utc>>,
+    pub(super) pending_team_pokes: HashMap<TeamId, Vec<ConversationId>>,
     last_resync_at: Option<DateTime<Utc>>,
     last_auth_refresh_at: Option<DateTime<Utc>>,
     pub(super) recheck_chats: bool,
@@ -207,6 +176,8 @@ impl RelayState {
         self.last_poke_check.clear();
         self.recheck_pokes.clear();
         self.last_poke_chats_at = None;
+        self.last_poke_team_at.clear();
+        self.pending_team_pokes.clear();
         self.last_resync_at = None;
         self.last_auth_refresh_at = None;
         self.recheck_chats = false;
@@ -218,25 +189,6 @@ impl RelayState {
 
     pub(super) fn is_live(&self) -> bool {
         self.connected && (self.org_fanout || !self.active.is_empty())
-    }
-
-    pub(super) fn covers_presence(&self) -> bool {
-        self.connected && self.by_target.contains_key(&SubTarget::Presence)
-    }
-
-    /// Whether a Graph subscription delivers messages even for brand-new chats not yet in
-    /// `self.targets` (`SubTarget::ChatsAll`). Org fan-out only pokes chats already in
-    /// `watched_sent`, so periodic `CheckChats` still runs to discover new DMs and meetings.
-    pub(super) fn covers_all_chats(&self) -> bool {
-        self.connected && self.by_target.contains_key(&SubTarget::ChatsAll)
-    }
-
-    pub(super) fn covers_all_channels(&self) -> bool {
-        self.connected && self.org_fanout
-    }
-
-    pub(super) fn is_org_fanout_live(&self) -> bool {
-        self.connected && self.org_fanout
     }
 
     pub(super) fn covers_conversation(&self, conv: &ConversationId) -> bool {
@@ -365,11 +317,14 @@ impl GraphProvider {
                 self.ensure_ephemeral_key();
             }
             RelayInput::Reconnecting { reason } => {
+                let was_connected = self.relay.connected;
                 self.relay.connected = false;
                 self.relay.had_disconnect = true;
                 self.relay.reconnecting = Some(reason);
-                // Immediately catch up via polling while reconnecting.
-                self.trigger_resync_check();
+                // Run a single catch-up check when losing a live connection (not on retry loops).
+                if was_connected {
+                    self.trigger_resync_check();
+                }
             }
             RelayInput::Disconnected => {
                 self.relay.connected = false;
@@ -422,11 +377,36 @@ impl GraphProvider {
         if self.pending(|j| matches!(j, Job::CheckChats { .. })) {
             self.relay.recheck_chats = true;
         } else {
-            self.live.chats_at = Some(now);
             let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
             let url = self.url(list.path());
             self.start(Job::CheckChats { list }, Request::get(url));
         }
+    }
+
+    fn schedule_poke_team_channels(&mut self, team: TeamId, conv: ConversationId) {
+        // Anti-amplification: only refresh channels for a team this signed-in user belongs to.
+        if !self.teams.iter().any(|t| t.id == team) {
+            return;
+        }
+        let now = self.clock.now();
+        if self.live.slow_until.is_some_and(|until| now < until) {
+            return;
+        }
+        if self.relay.pending_team_pokes.len() < MAX_PENDING_TEAM_POKE_TEAMS || self.relay.pending_team_pokes.contains_key(&team) {
+            let queued = self.relay.pending_team_pokes.entry(team.clone()).or_default();
+            if !queued.contains(&conv) && queued.len() < MAX_PENDING_TEAM_POKES_PER_TEAM {
+                queued.push(conv);
+            }
+        }
+        if self.pending(|j| matches!(j, Job::RefreshTeamChannels { team: t, .. } if *t == team)) {
+            return;
+        }
+        if self.relay.last_poke_team_at.get(&team).is_some_and(|t| now - *t < Duration::seconds(POKE_TEAM_COOLDOWN_SECONDS)) {
+            return;
+        }
+        self.relay.last_poke_team_at.insert(team.clone(), now);
+        let url = self.url(&format!("/teams/{}/allChannels?$select=id,displayName,webUrl", seg(team.as_str())));
+        self.start(Job::RefreshTeamChannels { team, all: true, pages: 0, last_next: None }, Request::get(url));
     }
 
     fn trigger_rate_limited_resync(&mut self) {
@@ -446,9 +426,12 @@ impl GraphProvider {
             return;
         }
         // Never issue direct per-conversation Graph GETs for unknown IDs supplied by a relay;
-        // coalesce unknown chat IDs into a single rate-limited chat-list check instead.
+        // coalesce unknown chat IDs into a rate-limited chat-list check and unknown channel IDs
+        // (for known teams only) into a rate-limited team-channels refresh.
         if !self.is_known_conversation(&conv) {
-            if !conv.as_str().contains('/') {
+            if let Some((team_str, _)) = conv.as_str().split_once('/') {
+                self.schedule_poke_team_channels(TeamId::new(team_str), conv);
+            } else {
                 self.schedule_poke_check_chats();
             }
             return;
@@ -476,9 +459,6 @@ impl GraphProvider {
     fn dispatch_poke_check(&mut self, conv: ConversationId, now: DateTime<Utc>) {
         self.relay.last_poke_check.insert(conv.clone(), now);
         if self.live.loaded.contains(&conv) {
-            if self.live.open.as_ref() == Some(&conv) {
-                self.live.open_at = Some(now);
-            }
             self.check(&conv);
             return;
         }
@@ -539,7 +519,7 @@ impl GraphProvider {
                 self.out.push(ProviderEvent::Failed {
                     request: "relay".into(),
                     client_ref: None,
-                    error: format!("couldn't generate relay encryption key ({err}); continuing with periodic checks"),
+                    error: format!("couldn't generate relay encryption key ({err}); live push disabled, press F5 to refresh"),
                 });
             }
         }
@@ -896,7 +876,7 @@ impl GraphProvider {
     /// Read from Graph what an unverified notification says changed.
     fn fetch_instead(&mut self, target: &SubTarget, resource: Option<&str>) {
         if *target == SubTarget::Presence {
-            self.presence_at = None;
+            self.presence_resync = true;
             return;
         }
         match resolve_fallback_conversation(target, resource) {
@@ -934,7 +914,7 @@ impl GraphProvider {
             return;
         }
         // Fallback when rich content is absent or unreadable: trigger immediate presence check.
-        self.presence_at = None;
+        self.presence_resync = true;
     }
 
     fn handle_message_notification(&mut self, target: &SubTarget, item: &GraphNotification) {
@@ -978,9 +958,6 @@ impl GraphProvider {
         match self.cache.get(&key) {
             None if self.sending(conversation) && self.me.as_ref() == Some(&message.author) => {}
             None => {
-                if self.live.open.as_ref() == Some(conversation) {
-                    self.live.lively_at = Some(self.clock.now());
-                }
                 self.cache.insert(key, message.clone());
                 self.out.push(ProviderEvent::MessagePosted { message, client_ref: None });
             }
@@ -993,11 +970,10 @@ impl GraphProvider {
     }
 
     pub(super) fn trigger_resync_check(&mut self) {
-        self.live.open_at = None;
-        self.live.chats_at = None;
-        self.live.channels_at = None;
+        self.live.open_pending = true;
+        self.live.resync_chats = true;
         self.live.resync_channels = true;
-        self.presence_at = None;
+        self.presence_resync = true;
     }
 }
 

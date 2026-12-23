@@ -106,8 +106,8 @@ results.
 | Provider request | Graph |
 |---|---|
 | `snapshot` | `GET /me`, `GET /organization`, `GET /me/joinedTeams?$select=id,displayName,internalId` (every page; a team's `internalId` matches the id of its main channel, which goes by the team's name; where Graph leaves it out, the channel called General is taken as the main one) and the first page of chats: `GET /me/chats?$expand=members,lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc`, or, where Graph refuses that, `GET /me/chats?$expand=members` and `GET /me/chats?$expand=lastMessagePreview`. Availability follows on its own: `POST /communications/getPresencesByUserId` (650 ids per request). |
-| `watchPresence` | `POST /communications/getPresencesByUserId` for the people on screen (once a minute when active, every 3 minutes when idle, paused when away; or pushed via `hallway-relay` in `docs/relay.md` through a `/communications/presences` change-notification subscription). |
-| `watchConversations` | Fallback checks when no `hallway-relay` (`docs/relay.md`) change-notification subscription covers a conversation. The open chat: `GET /chats/{id}/messages?$orderby=lastModifiedDateTime desc&$filter=lastModifiedDateTime gt {newest change seen}`, so edits, reactions and deletions come too (where Graph refuses the filter, the newest 20 by when they changed). The open channel and, in turns, three of the last 20 channels loaded: `GET /teams/{t}/channels/{c}/messages?$top=10&$expand=replies`, which Graph lists by their newest reply. Every other chat: the chat list's first page, as at start; a chat whose last message moved is reported, and the engine loads it when it is unread and in the sidebar. Cadences and Microsoft's polling policy are below. |
+| `watchPresence` | `POST /communications/getPresencesByUserId` fetched once on demand when newly watched people appear on screen (and refreshed on `F5` or pushed live via `hallway-relay` in `docs/relay.md` through a `/communications/presences` change-notification subscription). No periodic timer polls presence. |
+| `watchConversations` | Event-driven refresh (`docs/relay.md`). Without a live relay covering a conversation, switching to an already-loaded conversation performs one debounced check (at most once every 15 seconds per conversation, widened under Graph throttling): chats use `GET /chats/{id}/messages?$orderby=lastModifiedDateTime desc&$filter=lastModifiedDateTime gt {newest change seen}` (falling back to the newest 20 when the filter is refused), and channels use `GET /teams/{t}/channels/{c}/messages?$top=10&$expand=replies`. With a live relay connected, messages arrive via Graph change notifications or org fan-out pokes (including automatic team-channel discovery when poked for a newly created channel in a known team), and one-shot catch-up checks run only on initial connect, reconnect, `resync`, or wake from sleep. No periodic background polling timers run against Teams APIs. |
 | `listConversations` | `GET /teams/{id}/channels` for each team, two teams at a time (the teams of channels kept in the sidebar first), the chat lists' later pages back to `since` (newest first, stopping at the first page whose last messages go back further — the engine asks from just before the saved copy, at most 30 days back, so a start reads a page or two instead of every chat), and best-effort `GET /me/calendarView` (30 days back through 14 days ahead, `Prefer: outlook.timezone="UTC"`, up to 10 pages) to fill in Teams meetings whose chat hasn't been listed or never had a message (recurring meetings collapse to the soonest active/upcoming occurrence or most recent past one; channel meetings and cancelled events are skipped; a refusal without `Calendars.Read` is ignored quietly). A channel's id is `{team}/{channel}`, so one kept in the sidebar opens before its team is listed. |
 | `moreChats` | The next page where the list stopped, when the person looks further back in the chat history (moving on past its end, or its "look further back" line). Picking a person needs no listing: `startChat` finds the one-to-one chat with them however old. |
 | `loadMessages` | Chats: `GET /chats/{id}/messages?$top=50&$orderby=createdDateTime desc`. Channels: `GET /teams/{t}/channels/{c}/messages?$top=50&$expand=replies`. Earlier pages (`before`) follow `@odata.nextLink`. |
@@ -189,41 +189,37 @@ file stops keeping one. The headless host (CLI, MCP) never reads or writes it.
   channels: a channel's unread count is known only after it is opened (until then the view says
   `unreadKnown: false`, and a screen reader hears "unread not known until opened"), and its read
   marker stays on this computer, kept across refreshes.
-- **Live updates, polling cadence, and Microsoft's Teams API polling rule.** Microsoft's
+- **Live updates and Microsoft's Teams API polling rule.** Microsoft's
   [Teams API overview](https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview)
   ("Polling requirements") states that apps polling to see whether a resource changed should poll
   at most once per day and use Microsoft Graph change notifications for anything more frequent,
   noting that non-compliant polling may be throttled, suspended, or terminated under the Microsoft
-  APIs Terms of Use. For ongoing or team-wide use, configure the self-hosted webhook relay
-  (`docs/relay.md`) so updates arrive via Microsoft Graph change notifications, and register your
-  organisation's own Microsoft Entra application ID rather than sharing `BUILT_IN_CLIENT_ID`.
+  APIs Terms of Use.
 
-  Without a relay configured, fallback polling checks run at these intervals (in seconds):
+  Hallway runs **no periodic background polling timers** against Teams APIs (chats, channels,
+  messages, or presence):
 
-  | | Active | Idle (window behind, or 5m inactive) | Away (window hidden/minimised) |
-  |---|---|---|---|
-  | Open conversation, message in last 2 minutes | 10 | 60 | 300 |
-  | Open conversation, quiet up to 10 minutes | 20 | 60 | 300 |
-  | Open conversation, quiet longer | 45 | 120 | 300 |
-  | Chat list (every other chat) | 40 | 120 | 300 |
-  | Loaded channels (three per round) | 180 | 600 | 1200 |
-  | Presence (`getPresencesByUserId`) | 60 | 180 | paused |
+  - **With `hallway-relay` configured (`docs/relay.md`):** Messages, edits, reactions, replies,
+    newly created chats and channels, and presence changes arrive in real time via Microsoft Graph
+    change notifications (or org fan-out pokes). A one-shot catch-up check runs only on initial
+    relay connect, reconnect recovery, a relay `resync` event, or a laptop sleep/wake clock jump
+    (> 3 minutes). When a poke names a newly created channel in a known team, Hallway runs a
+    rate-limited `/teams/{team}/allChannels` discovery and loads the channel's messages.
+  - **Without a relay configured:** Conversations refresh on demand when you switch to them
+    (debounced to at most once every 15 seconds per conversation; widened to 30 seconds for ten
+    minutes after a 429/503/504) and when you press `F5` (`app.sync`), which reloads the open
+    conversation, chat list, teams/channels, and presence. Newly watched people on screen have
+    their presence fetched once on demand.
 
-  With a live relay connected (`docs/relay.md`), messages and presence arrive via Graph change
-  notifications and low-frequency safety-net checks run every 300 / 600 / 1200 s for the open
-  conversation, 240 / 600 / 1800 s for the chat list (120 / 300 / 900 s under org fan-out), and
-  600 / 1200 / 1800 s for presence.
+  For ongoing or team-wide use, configure the self-hosted webhook relay (`docs/relay.md`) and
+  register your organisation's own Microsoft Entra application ID rather than sharing
+  `BUILT_IN_CLIENT_ID`.
 
-  Sending, or a message arriving, brings the open conversation back to the lively interval; coming
-  back to the window checks at once. After a 429, 503 or 504 every check is twice as far apart
-  for ten minutes. When checks fail (no network), it is said once and they continue once a
-  minute until one works. Messages arriving in the open conversation are read as they arrive
-  only while the window is in front; otherwise they wait, unread, until you are back. A
-  conversation Graph refuses (403 or 404: you were removed, or it is closed to this account) is
-  no longer checked and says why when opened; the rest go on at their pace. Chats loaded in the
-  background that Graph refuses are marked the same way, without a notice. A channel
-  never opened has no unread count to keep (see above), so it isn't checked. F5 still reloads
-  everything at once.
+  Messages arriving in the open conversation are read as they arrive only while the window is in
+  front; otherwise they wait, unread, until you are back. A conversation Graph refuses (403 or
+  404: you were removed, or it is closed to this account) is no longer checked and says why when
+  opened. Chats loaded in the background that Graph refuses are marked the same way, without a
+  notice. `F5` reloads everything at once (including the currently open conversation).
 - **Read state in Teams.** Reading a chat here marks it read for the official clients too.
   Microsoft documents no read state for channels and no way to the activity feed's count, so
   reading a channel here doesn't change its unread count in Teams. Marking read covers the whole

@@ -124,7 +124,7 @@ url = "https://relay.example.com"
 # HALLWAY_RELAY_TOKEN in the environment, or set `token = "..."` here for headless hosts.
 ```
 
-Unset `url` (the default) keeps Hallway in polling-only mode.
+Unset `url` (the default) keeps Hallway in manual-refresh (`F5`) and debounced on-open refresh mode with no background Teams API polling.
 
 ## Graph subscription behaviour and limits
 
@@ -132,10 +132,12 @@ Unset `url` (the default) keeps Hallway in polling-only mode.
   (up to 650 watched people, 55-minute TTL renewed at 40 minutes).
 - **Chats**: Probes `/users/{me}/chats/getAllMessages`; if Graph refuses delegated access on that
   path, falls back to subscribing to the open chat and recently active chats (`/chats/{id}/messages`,
-  capped to protect tenant quotas) while keeping background chat-list polling for the rest.
+  capped to protect tenant quotas).
 - **Channels**: Subscribes to the open and sidebar-watched channels
   (`/teams/{team}/channels/{channel}/messages`, capped) when `ChannelMessage.Read.All` is granted.
-- **Fallback**: Any resource Graph refuses to subscribe to stays on adaptive polling and is
-  reported honestly in the client's diagnostics. While live subscriptions are healthy, fallback
-  polling slows to a low-frequency safety net; on disconnect it immediately returns to the normal
-  cadence.
+  In org fan-out mode, a poke for a newly created channel in a known team triggers a rate-limited
+  `/teams/{team}/allChannels` discovery so the channel appears and loads immediately.
+- **No background polling fallback**: Any resource Graph refuses to subscribe to refreshes on
+  open (debounced) and on manual `F5` (`app.sync`), and is reported honestly in the client's
+  diagnostics. When a live relay disconnects and reconnects, a single catch-up resync runs so no
+  messages are lost across the gap.

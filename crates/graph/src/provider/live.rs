@@ -1,7 +1,7 @@
-//! Keeping conversations current without live updates (`watchConversations`): checking the
-//! open conversation often, the chat list now and then and loaded channels rarely, each more
-//! slowly the less present the person is. Graph sends changes only to a public webhook; the
-//! relay (phase 4) will receive them, and these checks remain the fallback.
+//! Keeping conversations current via event-driven checks (`watchConversations`): debounced
+//! on-open refreshes when no live relay covers a conversation, plus one-shot catch-up checks
+//! after relay reconnects, resyncs, or wake-from-sleep. No periodic background polling timers
+//! run against Teams APIs (complying with Microsoft Graph's Teams API polling requirements).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -10,13 +10,14 @@ use hallway_http::Request;
 use hallway_model::{ConversationId, Message};
 use hallway_provider::{Activity, ProviderEvent};
 
-use super::relay::{relay_chats_safety_seconds, relay_conversation_safety_seconds, relay_org_fanout_chats_seconds};
 use super::{ChatList, GraphProvider, Job, Target, seg};
 use crate::{map, wire};
 
-/// Loaded channels checked in turns, and how many per round.
+/// Loaded channels retained for one-shot resync catch-up.
 const MAX_CHANNELS: usize = 20;
-const CHANNELS_PER_ROUND: usize = 3;
+/// Minimum seconds between automatic on-open refreshes of the same conversation when no live
+/// relay covers it (prevents repeated GETs while switching back and forth).
+pub(super) const OPEN_DEBOUNCE_SECONDS: i64 = 15;
 /// Messages per check: changes since the last one (chats), or the threads that moved last
 /// (channels list theirs by their newest reply).
 const CHANGES_PAGE: u32 = 50;
@@ -25,43 +26,9 @@ const NEWEST_PAGE: u32 = 20;
 /// Most consecutive `@odata.nextLink` pages followed during a single check round (caps runaway
 /// catch-up bursts at ~500 messages for chats / ~100 threads for channels).
 const MAX_CHECK_PAGES: usize = 10;
-/// After Graph asks to slow down, checks are this much further apart, for this long.
+/// After Graph asks to slow down, debounces are this much further apart, for this long.
 const SLOWER: i32 = 2;
 const SLOW_MINUTES: i64 = 10;
-/// While checks fail (no network), at most one a minute.
-const FAILING_SECONDS: i64 = 60;
-
-/// Seconds between checks of the open conversation: moderately paced while the person is here and
-/// the conversation is lively, backing off sharply when quiet, idle, or hidden.
-pub(super) fn open_every(activity: Activity, quiet: Option<Duration>) -> i64 {
-    let quiet = quiet.unwrap_or(Duration::MAX);
-    match activity {
-        Activity::Active if quiet < Duration::minutes(2) => 10,
-        Activity::Active if quiet < Duration::minutes(10) => 20,
-        Activity::Active => 45,
-        Activity::Idle if quiet < Duration::minutes(10) => 60,
-        Activity::Idle => 120,
-        Activity::Away => 300,
-    }
-}
-
-/// Seconds between checks of the chat list (every other chat's newest message).
-pub(super) fn chats_every(activity: Activity) -> i64 {
-    match activity {
-        Activity::Active => 40,
-        Activity::Idle => 120,
-        Activity::Away => 300,
-    }
-}
-
-/// Seconds between rounds of loaded channels (Graph keeps no summary of them).
-pub(super) fn channels_every(activity: Activity) -> i64 {
-    match activity {
-        Activity::Active => 180,
-        Activity::Idle => 600,
-        Activity::Away => 1200,
-    }
-}
 
 fn presence_rank(a: Activity) -> u8 {
     match a {
@@ -71,27 +38,28 @@ fn presence_rank(a: Activity) -> u8 {
     }
 }
 
-/// What is kept current, and when each part was last checked.
+/// What is open and loaded, plus one-shot event-driven refresh flags.
 #[derive(Default)]
 pub(super) struct Live {
-    /// Told what to keep current: no checks before the first `watchConversations`.
+    /// Told what to watch: no checks before the first `watchConversations`.
     pub(super) watching: bool,
     pub(super) open: Option<ConversationId>,
     pub(super) activity: Activity,
-    pub(super) open_at: Option<DateTime<Utc>>,
-    /// When a message last arrived in the open conversation (or was sent there).
-    pub(super) lively_at: Option<DateTime<Utc>>,
-    pub(super) chats_at: Option<DateTime<Utc>>,
-    pub(super) channels_at: Option<DateTime<Utc>>,
-    /// One-shot catch-up pass across loaded channels after a relay disconnect/resync/wake.
+    /// One-shot check queued for `open` (debounced on-open switch or relay resync).
+    pub(super) open_pending: bool,
+    /// One-shot chat-list catch-up queued by a relay `Ready`/reconnect/`Resync`/wake event.
+    pub(super) resync_chats: bool,
+    /// One-shot catch-up pass across loaded channels after a relay `Ready`/reconnect/`Resync`/wake.
     pub(super) resync_channels: bool,
+    /// When each conversation was last loaded or checked (drives debounced on-open refresh).
+    pub(super) checked_at: HashMap<ConversationId, DateTime<Utc>>,
     /// Conversations whose newest messages were loaded: a check reports only what is new.
     pub(super) loaded: HashSet<ConversationId>,
     /// Per chat, the newest change seen (`lastModifiedDateTime`): the next check asks after it.
     pub(super) since: HashMap<ConversationId, DateTime<Utc>>,
-    /// Loaded channels, in the order they are checked.
+    /// Loaded channels, in most-recently-loaded order (for one-shot resync catch-up).
     pub(super) channels: VecDeque<ConversationId>,
-    /// Graph asked to slow down: checks are further apart until then.
+    /// Graph asked to slow down: debounces widen and non-essential pokes pause until then.
     pub(super) slow_until: Option<DateTime<Utc>>,
     /// A check failed and none has worked since (said once).
     failing: bool,
@@ -100,7 +68,7 @@ pub(super) struct Live {
 }
 
 impl Live {
-    /// Polling interval multiplier during Graph throttle backoff (`SLOWER` while throttled, else `1`).
+    /// Backoff multiplier during Graph throttle slowdown (`SLOWER` while throttled, else `1`).
     pub(super) fn slow_multiplier(&self, now: DateTime<Utc>) -> i64 {
         if self.slow_until.is_some_and(|t| t > now) { i64::from(SLOWER) } else { 1 }
     }
@@ -114,6 +82,7 @@ fn newest_change(page: &[wire::ChatMessage]) -> Option<DateTime<Utc>> {
 impl GraphProvider {
     /// `watchConversations`: what is open and how present the person is.
     pub(super) fn watch(&mut self, open: Option<&ConversationId>, activity: Activity) {
+        let now = self.clock.now();
         let open_covered = open.is_some_and(|o| self.relay.covers_conversation(o));
         let live = &mut self.live;
         live.watching = true;
@@ -121,19 +90,17 @@ impl GraphProvider {
         let left = live.open.as_ref() != open || presence_rank(activity) > presence_rank(live.activity);
         if live.open.as_ref() != open {
             live.open = open.cloned();
-            // Without live relay coverage, check a newly opened conversation at once; with a
-            // healthy relay covering it, skip the redundant immediate GET.
-            if !open_covered {
-                live.open_at = None;
-            }
-            live.lively_at = open.and_then(|o| self.cache.iter().filter(|((c, _), _)| c == o).map(|(_, m)| m.sent).max());
-        }
-        // Back at the window: refresh the chat list (for cross-device read state) and check the
-        // open conversation immediately only if the relay isn't covering it.
-        if presence_rank(activity) < presence_rank(live.activity) {
-            live.chats_at = None;
-            if !open_covered {
-                live.open_at = None;
+            live.open_pending = false;
+            // Without live relay coverage, refresh a newly selected loaded conversation once
+            // (debounced per conversation); with a healthy relay covering it, skip the extra GET.
+            if !open_covered
+                && let Some(o) = open
+                && live.loaded.contains(o)
+            {
+                let gap = Duration::seconds(OPEN_DEBOUNCE_SECONDS * live.slow_multiplier(now));
+                if live.checked_at.get(o).is_none_or(|t| now - *t >= gap) {
+                    live.open_pending = true;
+                }
             }
         }
         live.activity = activity;
@@ -148,12 +115,10 @@ impl GraphProvider {
         let now = self.clock.now();
         let live = &mut self.live;
         live.loaded.insert(conversation.clone());
+        live.checked_at.insert(conversation.clone(), now);
         if let Some(at) = newest_change(page) {
             let since = live.since.entry(conversation.clone()).or_insert(at);
             *since = (*since).max(at);
-        }
-        if live.open.as_ref() == Some(conversation) {
-            live.open_at = Some(now);
         }
         if matches!(self.targets.get(conversation), Some(Target::Channel { .. })) || conversation.as_str().contains('/') {
             live.channels.retain(|c| c != conversation);
@@ -162,77 +127,33 @@ impl GraphProvider {
         }
     }
 
-    /// Graph asked to wait (429, 503, 504): check less often for a while.
+    /// Graph asked to wait (429, 503, 504): widen debounces and pause bursts for a while.
     pub(super) fn slow_down(&mut self) {
         self.live.slow_until = Some(self.clock.now() + Duration::minutes(SLOW_MINUTES));
     }
 
-    /// The chat list was just read (with the snapshot): its next check can wait its turn.
-    pub(super) fn chats_read(&mut self) {
-        self.live.chats_at = Some(self.clock.now());
-    }
-
-    /// The person sent something in `conversation`: it is lively.
-    pub(super) fn note_sent(&mut self, conversation: &ConversationId) {
-        if self.live.open.as_ref() == Some(conversation) {
-            self.live.lively_at = Some(self.clock.now());
-        }
-    }
-
-    /// Start whatever checks are due.
+    /// Dispatch any pending one-shot event-driven checks (debounced on-open refresh or relay resync).
     pub(super) fn check_live(&mut self) {
         if !self.live.watching || self.tokens.is_none() || self.build.is_some() || self.me.is_none() {
             return;
         }
-        let now = self.clock.now();
-        let slow = self.live.slow_multiplier(now);
-        let floor = if self.live.failing { FAILING_SECONDS } else { 0 };
-        let every = |s: i64| Duration::seconds((s * slow).max(floor));
-        let due = |at: Option<DateTime<Utc>>, gap: Duration| at.is_none_or(|t| now - t >= gap);
-        let activity = self.live.activity;
-
-        if let Some(open) = self.live.open.clone()
+        if std::mem::take(&mut self.live.open_pending)
+            && let Some(open) = self.live.open.clone()
             && self.live.loaded.contains(&open)
             && !self.checking(&open)
         {
-            let base = if self.relay.covers_conversation(&open) {
-                relay_conversation_safety_seconds(activity)
-            } else {
-                open_every(activity, self.live.lively_at.map(|t| now - t))
-            };
-            if due(self.live.open_at, every(base)) {
-                self.live.open_at = Some(now);
-                self.check(&open);
-            }
+            self.check(&open);
         }
-        let chats_base = if self.relay.covers_all_chats() {
-            relay_chats_safety_seconds(activity)
-        } else if self.relay.is_org_fanout_live() {
-            relay_org_fanout_chats_seconds(activity)
-        } else {
-            chats_every(activity)
-        };
-        if due(self.live.chats_at, every(chats_base)) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
-            self.live.chats_at = Some(now);
+        if std::mem::take(&mut self.live.resync_chats) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
             let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
             let url = self.url(list.path());
             self.start(Job::CheckChats { list }, Request::get(url));
         }
-        let resync_channels = std::mem::take(&mut self.live.resync_channels);
-        let check_channels = resync_channels || (!self.relay.covers_all_channels() && due(self.live.channels_at, every(channels_every(activity))));
-        if check_channels {
-            self.live.channels_at = Some(now);
-            let mut turn = 0;
-            for _ in 0..self.live.channels.len() {
-                if !resync_channels && turn == CHANNELS_PER_ROUND {
-                    break;
-                }
-                let Some(c) = self.live.channels.pop_front() else { break };
-                self.live.channels.push_back(c.clone());
-                let covered = !resync_channels && self.relay.covers_conversation(&c);
-                if !covered && self.live.open.as_ref() != Some(&c) && !self.checking(&c) {
+        if std::mem::take(&mut self.live.resync_channels) {
+            let channels: Vec<ConversationId> = self.live.channels.iter().cloned().collect();
+            for c in channels {
+                if self.live.open.as_ref() != Some(&c) && !self.checking(&c) {
                     self.check(&c);
-                    turn += 1;
                 }
             }
         }
@@ -265,6 +186,7 @@ impl GraphProvider {
                 conversation.as_str().split_once('/').map(|(team, channel)| Target::Channel { team: team.into(), channel: channel.into() })
             });
         let Some(target) = target else { return };
+        self.live.checked_at.insert(conversation.clone(), self.clock.now());
         let (path, filtered) = match target {
             Target::Chat(id) => match self.live.since.get(conversation).filter(|_| !self.live.no_filter) {
                 // Graph filters on when a message last changed only when it also orders by it.
@@ -342,9 +264,6 @@ impl GraphProvider {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        if !posted.is_empty() && self.live.open.as_ref() == Some(conversation) {
-            self.live.lively_at = Some(self.clock.now());
-        }
         self.learn(people);
         self.learn_fallback(mention_people);
         posted.sort_by(|a, b| a.sent.cmp(&b.sent).then_with(|| a.id.cmp(&b.id)));
@@ -438,19 +357,17 @@ impl GraphProvider {
                 (None, _) => false,
             };
             if unseen {
-                self.live.open_at = Some(self.clock.now());
                 self.check(&open);
             }
         }
         if std::mem::take(&mut self.relay.recheck_chats) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
-            self.live.chats_at = Some(self.clock.now());
             let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
             let url = self.url(list.path());
             self.start(Job::CheckChats { list }, Request::get(url));
         }
     }
 
-    /// A check failed: said once, then checks wait a minute until one works.
+    /// A check failed: said once until one works again.
     pub(super) fn check_failed(&mut self, error: String) {
         if !self.live.failing {
             self.live.failing = true;
@@ -463,6 +380,7 @@ impl GraphProvider {
         let live = &mut self.live;
         live.loaded.remove(conversation);
         live.since.remove(conversation);
+        live.checked_at.remove(conversation);
         live.channels.retain(|c| c != conversation);
         self.out.push(ProviderEvent::MessagesFailed { conversation: conversation.clone(), error });
     }

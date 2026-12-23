@@ -3220,8 +3220,8 @@ const OPTIONAL: [(Capability, &str, &str); 7] = [
     ),
 ];
 
-/// Without live updates, a provider that checks says how often.
-const CHECKED: &str = "Changes aren't pushed: new messages are checked for, every few seconds in the conversation you have open and every minute or two elsewhere (less often while the window is in the background). F5 checks everything now.";
+/// Without live push updates, explain how refresh works truthfully.
+const CHECKED: &str = "Live push is off (no relay configured): conversations refresh when you open them and when you press F5. Configure a relay in Settings for real-time updates.";
 
 fn unavailable(data: &Data) -> Vec<Unavailable> {
     let Some(p) = &data.provider else { return Vec::new() };

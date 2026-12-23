@@ -352,6 +352,9 @@ fn run_sync(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
     state.data.images.retain(|_, p| !matches!(p, crate::data::Pic::Failed(_)));
     state.data.previews.retain(|_, p| !matches!(p, crate::data::PreviewState::Failed));
     state.queue.push_back(ProviderRequest::Snapshot);
+    if let Some(selected) = state.ui.selected.clone() {
+        crate::data::request_load(state, selected);
+    }
     Ok(Value::Null)
 }
 
@@ -3836,13 +3839,13 @@ fn run_relay_set(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     }
     ui.account.relay_status = Some(match &url {
         Some(u) => format!("Configured ({u})"),
-        None => "Periodic checks (no relay configured)".into(),
+        None => "Manual refresh (F5) and on-open (no relay configured)".into(),
     });
     let has_token = ui.account.relay_has_token;
     ui.account.actions.push(crate::account::AccountAction::SetRelay { url: url.clone(), token: token_action });
     ui.notice = Some(match &url {
         Some(u) => format!("Live updates relay set to {u}."),
-        None => "Live updates relay disabled; using periodic checks.".into(),
+        None => "Live updates relay disabled; press F5 or reopen a conversation to refresh.".into(),
     });
     Ok(json!({"url": url, "hasToken": has_token}))
 }

@@ -1212,18 +1212,19 @@ fn a_meeting_is_made_through_online_meetings_and_posted_without_auto_joining() {
 }
 
 #[test]
-fn availability_of_the_people_on_screen_is_checked_again_every_minute() {
-    let mut r = Run::new(tenant(), Some(tokens(60)));
+fn availability_of_the_people_on_screen_is_fetched_once_and_refreshed_on_sync() {
+    let mut r = Run::new(tenant(), Some(tokens(600)));
     assert_eq!(row(&r.view(), "c-dm").and_then(|x| x.presence), Some(hallway_engine::Presence::Busy), "Bo shows as Graph says");
     let asked = r.requests_to("getPresencesByUserId").len();
     let body = r.requests_to("getPresencesByUserId").last().unwrap().body_text();
     assert!(body.contains("u-bo") && body.contains("u-ama"), "the people in the sidebar's chats: {body}");
-    r.clock.advance(Duration::seconds(30));
+    // No periodic timer polls presence while idle.
+    r.clock.advance(Duration::minutes(10));
     r.settle();
-    assert_eq!(r.requests_to("getPresencesByUserId").len(), asked, "not before a minute");
-    r.clock.advance(Duration::seconds(31));
-    r.settle();
-    assert_eq!(r.requests_to("getPresencesByUserId").len(), asked + 1);
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), asked, "no periodic timer polls presence");
+    // Manual F5 (`app.sync`) refreshes presence on demand.
+    r.run("app.sync", json!({}));
+    assert!(r.requests_to("getPresencesByUserId").len() > asked, "F5 refreshes presence on demand");
 }
 
 #[test]
@@ -1554,12 +1555,16 @@ fn open_channel_watches_presence_for_its_message_authors() {
         "channel author gets status emoji badge"
     );
 
-    // Switching away stops watching closed-channel authors on the next poll.
+    // Switching away stops watching closed-channel authors: no background timer polls presence,
+    // and the next explicit sync does not re-ask for `u-chan-only`.
     r.run("nav.select", json!({"conversation": "c-dm"}));
-    r.clock.advance(Duration::seconds(61));
+    let count_after_switch = r.requests_to("getPresencesByUserId").len();
+    r.clock.advance(Duration::minutes(5));
     r.settle();
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), count_after_switch, "no background timer polls presence");
+    r.run("app.sync", json!({}));
     let latest = r.requests_to("getPresencesByUserId").last().unwrap().body_text();
-    assert!(!latest.contains("u-chan-only"), "closed channel author is no longer watched: {latest}");
+    assert!(!latest.contains("u-chan-only"), "closed channel author is no longer watched on sync: {latest}");
 }
 
 #[test]
@@ -2136,9 +2141,8 @@ fn dm_names_resolve_unknown_members_and_never_regress_on_null_refresh_call_event
     assert_eq!(row(&r.view(), "c-dm-null").map(|x| x.label.clone()), Some("Sam Rivera".into()), "null member resolved via /$batch /users");
     assert_eq!(row(&r.view(), "c-dm-preview").map(|x| x.label.clone()), Some("Elin Strand".into()), "null member resolved from lastMessagePreview");
 
-    // Advance 35s to trigger CheckChats returning null displayNames and empty members.
-    r.clock.advance(Duration::seconds(35));
-    r.settle();
+    // Trigger CheckChats via manual F5 sync (no background polling timers).
+    r.run("app.sync", json!({}));
     assert_eq!(row(&r.view(), "c-dm-null").map(|x| x.label.clone()), Some("Sam Rivera".into()), "null refresh does not regress to Unknown");
     assert_eq!(row(&r.view(), "c-dm-preview").map(|x| x.label.clone()), Some("Elin Strand".into()), "memberless refresh keeps Elin Strand");
 
@@ -2190,9 +2194,12 @@ fn two_lists_check_chats_fetches_members_for_newly_discovered_meeting_chat() {
          "body": {"contentType": "text", "content": "Deploying hotfix now"}}
     ]});
 
+    let feed = relay::ScriptedFeed::default();
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
     let transport = tenant()
         .on(Method::Post, "markChatReadForUser", 204, "")
         .on(Method::Get, "/me/calendarView?", 200, &json!({"value": []}).to_string())
+        .on(Method::Post, "/v1.0/subscriptions", 201, &json!({"id": "sub-presence", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string())
         .instead(
             Method::Get,
             "/me/chats?$expand=members,lastMessagePreview",
@@ -2205,18 +2212,29 @@ fn two_lists_check_chats_fetches_members_for_newly_discovered_meeting_chat() {
         .on(Method::Get, &format!("/chats/{meet_id}?$expand=members"), 200, &meet_chat.to_string())
         .on(Method::Get, &format!("/chats/{meet_id}/messages"), 200, &meet_messages.to_string());
 
-    let mut r = Run::new(transport, Some(tokens(60)));
-    assert!(row(&r.view(), meet_id).is_none());
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(60)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), [0x55; 32]);
+    let mut session = Session::new(clock);
+    session.settle(&mut provider);
+    assert!(row(&session.view(), meet_id).is_none());
 
-    // Advance 45s so CheckChats (using ChatList::Previews) discovers the brand-new meeting chat.
-    r.clock.advance(Duration::seconds(45));
-    r.settle();
+    // An org fan-out poke for the brand-new meeting chat triggers CheckChats (ChatList::Previews),
+    // which fetches its members, loads its messages, and notifies.
+    feed.push(hallway_graph::RelayInput::Poke { conversation: meet_id.into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
 
-    let v = r.view();
+    let v = session.view();
     let meet_row = row(&v, meet_id).expect("new meeting chat pops up in collapsed Meetings even under two_lists");
     assert_eq!(meet_row.label, "Incident triage");
     assert_eq!(meet_row.unread, 1);
-    let notes = r.session.take_notifications();
+    let notes = session.take_notifications();
     assert!(notes.iter().any(|n| n.conversation.as_str() == meet_id), "meeting comment triggered notification: {notes:?}");
 }
 

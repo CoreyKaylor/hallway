@@ -17,14 +17,14 @@ use serde_json::json;
 use super::{AllowAll, TestClock, row, t0, tenant, tokens};
 
 #[derive(Clone, Default)]
-struct ScriptedFeed {
+pub(super) struct ScriptedFeed {
     inputs: Arc<Mutex<Vec<RelayInput>>>,
     watched: Arc<Mutex<Vec<Vec<String>>>>,
     identity_tokens: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl ScriptedFeed {
-    fn push(&self, input: RelayInput) {
+    pub(super) fn push(&self, input: RelayInput) {
         self.inputs.lock().unwrap().push(input);
     }
 
@@ -259,19 +259,28 @@ fn relay_chats_all_403_falls_back_to_per_chat_and_disconnect_restores_polling() 
         .collect();
     assert!(sub_resources.iter().any(|r| r.contains("/chats/c-group/messages")), "fell back to per-chat subscription: {sub_resources:?}");
 
-    // While live, 10s passing does NOT trigger active 5s polling on the subscribed open chat.
+    // While live, 10 minutes passing in normal ticks (no sleep jump) does NOT trigger any background timer polling.
     let checks_while_live_before = seen.lock().unwrap().iter().filter(|r| r.url.contains("/chats/c-group/messages")).count();
-    clock.advance(Duration::seconds(10));
-    session.settle(&mut provider);
+    for _ in 0..20 {
+        clock.advance(Duration::seconds(30));
+        session.settle(&mut provider);
+    }
     let checks_while_live_after = seen.lock().unwrap().iter().filter(|r| r.url.contains("/chats/c-group/messages")).count();
-    assert_eq!(checks_while_live_after, checks_while_live_before, "live relay slows open-chat polling to safety-net cadence");
+    assert_eq!(checks_while_live_after, checks_while_live_before, "live relay runs zero background polling timers");
 
-    // Reconnecting immediately triggers a catch-up poll.
+    // Losing a live connection triggers one catch-up check, and does NOT resume timer polling on retry loops.
     feed.push(RelayInput::Reconnecting { reason: "network reset".into() });
     session.settle(&mut provider);
     assert!(matches!(provider.relay_status(), RelayStatus::Reconnecting { .. }));
     let checks_after_disconnect = seen.lock().unwrap().iter().filter(|r| r.url.contains("/chats/c-group/messages")).count();
-    assert!(checks_after_disconnect > checks_while_live_after, "disconnect immediately triggers catch-up check");
+    assert!(checks_after_disconnect > checks_while_live_after, "disconnect immediately triggers one catch-up check");
+
+    // Repeated Reconnecting retries and idle time do NOT trigger periodic polling.
+    feed.push(RelayInput::Reconnecting { reason: "still offline".into() });
+    clock.advance(Duration::minutes(2));
+    session.settle(&mut provider);
+    let checks_after_retry = seen.lock().unwrap().iter().filter(|r| r.url.contains("/chats/c-group/messages")).count();
+    assert_eq!(checks_after_retry, checks_after_disconnect, "no periodic polling timers during reconnect retries");
 }
 
 #[test]
@@ -722,4 +731,85 @@ fn relay_auth_required_refreshes_id_token_and_unloaded_sidebar_channel_poke_load
 
     let loaded_chan = seen.lock().unwrap().iter().any(|r| r.method == Method::Get && r.url.contains("/teams/t-1/channels/ch-gen/messages"));
     assert!(loaded_chan, "poke on an unloaded sidebar channel must fetch its messages");
+}
+
+#[test]
+fn org_fanout_poke_for_unknown_channel_refreshes_known_team_and_ignores_unknown_team() {
+    let seed = [0xd4; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+
+    let sub = json!({"id": "sub-presence", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string();
+    let updated_channels = json!({"value": [
+        {"id": "ch-gen", "displayName": "General"},
+        {"id": "ch-new", "displayName": "Kiln Alerts"}
+    ]})
+    .to_string();
+    let new_chan_msgs = json!({"value": [{
+        "id": "m-new-ch-1",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T15:32:00Z",
+        "lastModifiedDateTime": "2026-11-24T15:32:00Z",
+        "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+        "body": {"contentType": "html", "content": "<p><at id=\"0\">Rosa Quill</at> New channel is live!</p>"},
+        "mentions": [{"id": 0, "mentionText": "Rosa Quill", "mentioned": {"user": {"id": "u-me", "displayName": "Rosa Quill"}}}]
+    }]})
+    .to_string();
+
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Post, "/v1.0/subscriptions", 201, &sub)
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        .on(Method::Get, "/teams/t-1/channels/ch-new/messages", 200, &new_chan_msgs)
+        // First listing returns General only (from tenant()); subsequent /allChannels returns Kiln Alerts too.
+        .once(Method::Get, "/teams/t-1/allChannels", Ok(Response::new(200, updated_channels)))
+        .once(
+            Method::Get,
+            "/teams/t-1/allChannels",
+            Ok(Response::new(200, json!({"value": [{"id": "ch-gen", "displayName": "General"}]}).to_string())),
+        );
+    let seen = transport.seen.clone();
+
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: true });
+    session.settle(&mut provider);
+    let _ = session.take_notifications();
+
+    // 1. Poke for an unknown team ID triggers ZERO Graph requests (anti-amplification).
+    let reqs_before_unknown = seen.lock().unwrap().len();
+    feed.push(RelayInput::Poke { conversation: "t-forged/ch-secret".into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
+    assert_eq!(seen.lock().unwrap().len(), reqs_before_unknown, "forged/unknown team poke must not issue any Graph requests");
+
+    // 2. Poke for a newly created channel in known team `t-1` refreshes `/teams/t-1/allChannels`,
+    //    discovers `t-1/ch-new`, loads its messages, and fires a mention notification.
+    let all_channels_before = seen.lock().unwrap().iter().filter(|r| r.url.contains("/teams/t-1/allChannels")).count();
+    feed.push(RelayInput::Poke { conversation: "t-1/ch-new".into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
+
+    let all_channels_after = seen.lock().unwrap().iter().filter(|r| r.url.contains("/teams/t-1/allChannels")).count();
+    assert_eq!(all_channels_after, all_channels_before + 1, "unknown channel poke in known team refreshes team channels");
+    assert!(
+        seen.lock().unwrap().iter().any(|r| r.url.contains("/teams/t-1/channels/ch-new/messages")),
+        "newly discovered channel messages loaded after team refresh"
+    );
+    let notes = session.take_notifications();
+    assert!(notes.iter().any(|n| n.conversation.as_str() == "t-1/ch-new"), "new channel @mention fired notification: {notes:?}");
+
+    // 3. Another unknown channel poke for the same team within the 30s cooldown is rate-limited.
+    feed.push(RelayInput::Poke { conversation: "t-1/ch-another".into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
+    let all_channels_cooldown = seen.lock().unwrap().iter().filter(|r| r.url.contains("/teams/t-1/allChannels")).count();
+    assert_eq!(all_channels_cooldown, all_channels_after, "team-channel refresh respects 30s cooldown");
 }

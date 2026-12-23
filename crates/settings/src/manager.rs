@@ -188,7 +188,7 @@ impl AccountManager {
             || self.settings.prefs().relay.token.as_deref().is_some_and(|s| !s.trim().is_empty());
         let relay_status = Some(match &relay_url {
             Some(u) => format!("Live updates via {u}"),
-            None => "Periodic checks (no relay configured)".into(),
+            None => "Manual refresh (F5) and on-open (no relay configured)".into(),
         });
         AccountState {
             managed: self.managed,

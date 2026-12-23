@@ -19,7 +19,7 @@ mod relay;
 use changes::Reads;
 use live::Live;
 pub use relay::{RelayFeed, RelayInput, RelayStatus};
-use relay::{RelayState, SubTarget, relay_presence_safety_seconds};
+use relay::{RelayState, SubTarget};
 
 /// Graph v1.0.
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
@@ -39,9 +39,7 @@ const MAX_ATTEMPTS: u32 = 4;
 const MAX_PUMP: usize = 64;
 /// Longest wait Graph may ask for before a retry, in seconds (5 minutes).
 const MAX_RETRY_AFTER: i64 = 300;
-/// How often watched people's availability is checked without live updates.
-const PRESENCE_EVERY_SECONDS: i64 = 60;
-/// Gentle periodic calendar refresh while the user is Active (15 minutes).
+/// Gentle periodic Outlook calendar refresh while the user is Active (15 minutes).
 const CALENDAR_EVERY_SECONDS: i64 = 900;
 /// Wall-clock gap between consecutive `poll()` calls that indicates the host slept (3 minutes).
 const SLEEP_JUMP_SECONDS: i64 = 180;
@@ -309,6 +307,14 @@ enum Job {
     CheckChats {
         list: ChatList,
     },
+    /// Standalone team-channel discovery triggered by a relay poke for an unknown channel in a
+    /// known team (never touches `self.listing.channel_calls`).
+    RefreshTeamChannels {
+        team: TeamId,
+        all: bool,
+        pages: usize,
+        last_next: Option<String>,
+    },
     /// Fetch metadata (type, topic, members, read state) for a chat opened from search or cache
     /// that wasn't in the initial `/me/chats` listing.
     Chat {
@@ -464,10 +470,10 @@ pub struct GraphProvider {
     listing: Listing,
     /// Each team's main channel id, where Graph said (`internalId`).
     primary: HashMap<String, String>,
-    /// The people whose availability is kept current (`watchPresence`), and when it was last
-    /// asked for.
+    /// The people whose availability is watched (`watchPresence`), whether a one-shot presence
+    /// fetch is queued, and the set already fetched since the last refresh.
     watched: Vec<String>,
-    presence_at: Option<DateTime<Utc>>,
+    presence_resync: bool,
     /// Whose availability the last round asked for.
     presence_asked: HashSet<String>,
     /// Graph refused one chat list with both members and last messages.
@@ -586,7 +592,7 @@ impl GraphProvider {
             listing: Listing::default(),
             primary: HashMap::new(),
             watched: Vec::new(),
-            presence_at: None,
+            presence_resync: false,
             presence_asked: HashSet::new(),
             two_lists: false,
             teams: Vec::new(),
@@ -782,13 +788,8 @@ impl GraphProvider {
             },
             // Graph wouldn't give allChannels (standard, private and incoming shared channels):
             // fall back to /channels for this team.
-            400 | 404 | 501 if matches!(call.job, Job::Channels { all: true, .. }) => {
-                if let Job::Channels { team, round, .. } = call.job
-                    && round == self.listing.round
-                {
-                    let url = self.url(&format!("/teams/{}/channels?$select=id,displayName,webUrl", seg(team.as_str())));
-                    self.start(Job::Channels { team, round, all: false, pages: 0, last_next: None }, Request::get(url));
-                }
+            400 | 404 | 501 if matches!(call.job, Job::Channels { all: true, .. } | Job::RefreshTeamChannels { all: true, .. }) => {
+                self.fallback_all_channels(call.job);
             }
             // No settings kept yet: start from this device's.
             404 if matches!(call.job, Job::LoadSettings) => {
@@ -809,6 +810,20 @@ impl GraphProvider {
                 let error = graph_error(&response);
                 self.fail(call, error);
             }
+        }
+    }
+
+    fn fallback_all_channels(&mut self, job: Job) {
+        match job {
+            Job::Channels { team, round, .. } if round == self.listing.round => {
+                let url = self.url(&format!("/teams/{}/channels?$select=id,displayName,webUrl", seg(team.as_str())));
+                self.start(Job::Channels { team, round, all: false, pages: 0, last_next: None }, Request::get(url));
+            }
+            Job::RefreshTeamChannels { team, .. } => {
+                let url = self.url(&format!("/teams/{}/channels?$select=id,displayName,webUrl", seg(team.as_str())));
+                self.start(Job::RefreshTeamChannels { team, all: false, pages: 0, last_next: None }, Request::get(url));
+            }
+            _ => {}
         }
     }
 
@@ -933,6 +948,9 @@ impl GraphProvider {
             // Best-effort name resolution for members Graph returned without `displayName`.
             Job::ResolveUsers { .. } => {}
             Job::Check { .. } | Job::CheckChats { .. } => self.check_failed(error),
+            Job::RefreshTeamChannels { team, .. } => {
+                self.relay.pending_team_pokes.remove(&team);
+            }
             Job::Chat { .. } => {}
             Job::Subscribe { target, .. } => self.on_subscription_failed(target),
             Job::RenewSubscription { id } => self.on_subscription_renew_failed(&id),
@@ -1005,6 +1023,9 @@ impl GraphProvider {
                 parse::<wire::Page<wire::ChatMessage>>(text).map(|p| self.on_check(&conversation, filtered, pages, high_water, last_next.as_deref(), &p))
             }
             Job::CheckChats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_check_chats(p, list)),
+            Job::RefreshTeamChannels { team, all, pages, last_next } => {
+                parse::<wire::Page<wire::Channel>>(text).map(|p| self.on_refresh_team_channels(&team, all, pages, last_next.as_deref(), p))
+            }
             Job::Send { conversation, client_ref } => parse::<wire::ChatMessage>(text).map(|m| self.on_sent(&conversation, client_ref, &m)),
             Job::React { conversation, message, emoji, on } => {
                 self.on_reacted(&conversation, &message, &emoji, on);
@@ -1259,13 +1280,10 @@ impl GraphProvider {
         }
     }
 
-    fn on_channels(&mut self, team: &TeamId, round: u64, all: bool, pages: usize, last_next: Option<&str>, page: wire::Page<wire::Channel>) {
-        if round != self.listing.round {
-            return;
-        }
+    fn ingest_team_channels(&mut self, team: &TeamId, channels: Vec<wire::Channel>) {
         let mut conversations = Vec::new();
         let main = self.primary.get(team.as_str()).cloned();
-        for c in page.value {
+        for c in channels {
             let display_name = c.display_name.as_deref().map(hallway_model::clean_inline).filter(|n| !n.is_empty());
             // The main channel shares the team's thread id; where Graph didn't say, it is the one
             // called General.
@@ -1298,6 +1316,13 @@ impl GraphProvider {
         if !conversations.is_empty() {
             self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
         }
+    }
+
+    fn on_channels(&mut self, team: &TeamId, round: u64, all: bool, pages: usize, last_next: Option<&str>, page: wire::Page<wire::Channel>) {
+        if round != self.listing.round {
+            return;
+        }
+        self.ingest_team_channels(team, page.value);
         match page.next_link {
             Some(next) if pages + 1 < MAX_LIST_PAGES && last_next != Some(next.as_str()) => {
                 self.start(Job::Channels { team: team.clone(), round, all, pages: pages + 1, last_next: Some(next.clone()) }, Request::get(next));
@@ -1305,6 +1330,26 @@ impl GraphProvider {
             _ => {
                 self.listing.channel_calls = self.listing.channel_calls.saturating_sub(1);
                 self.pump_listing();
+            }
+        }
+    }
+
+    fn on_refresh_team_channels(&mut self, team: &TeamId, all: bool, pages: usize, last_next: Option<&str>, page: wire::Page<wire::Channel>) {
+        self.ingest_team_channels(team, page.value);
+        if let Some(next) = page.next_link
+            && pages + 1 < MAX_LIST_PAGES
+            && last_next != Some(next.as_str())
+        {
+            self.start(Job::RefreshTeamChannels { team: team.clone(), all, pages: pages + 1, last_next: Some(next.clone()) }, Request::get(next));
+            return;
+        }
+        if let Some(poked) = self.relay.pending_team_pokes.remove(team) {
+            for conv in poked {
+                if self.targets.contains_key(&conv)
+                    && !self.pending(|j| matches!(j, Job::Messages { conversation, before: None } if *conversation == conv))
+                {
+                    self.load(&conv, None, MAX_PAGE);
+                }
             }
         }
     }
@@ -1635,12 +1680,11 @@ impl GraphProvider {
         self.primary = b.primary;
         self.listing.next = b.next;
         let presence_of: Vec<String> = people.keys().map(|p| p.as_str().to_string()).collect();
-        self.chats_read();
         self.out.push(ProviderEvent::Snapshot { me: me_id, people: snapshot_people, teams: b.teams, conversations });
         // Availability follows on its own; it holds nothing up.
         let base = self.base.clone();
-        self.presence_at = Some(self.clock.now());
         self.presence_asked = presence_of.iter().cloned().collect();
+        self.presence_resync = self.watched.iter().any(|id| !self.presence_asked.contains(id));
         for chunk in presence_of.chunks(PRESENCE_BATCH) {
             self.start(Job::Presence, Request::post_json(format!("{base}/communications/getPresencesByUserId"), &json!({ "ids": chunk })));
         }
@@ -1649,28 +1693,18 @@ impl GraphProvider {
         }
     }
 
-    /// Ask for the watched people's availability when it is due and isn't on its way already.
-    /// Pauses completely while Away (hidden window), backs off while Idle or under Graph throttle
-    /// slowdown, and falls back to safety-net cadence when covered by a relay subscription.
+    /// Ask for watched people's availability on demand (when newly watched people appear or a
+    /// one-shot relay resync/fallback requests it). No periodic timer polls presence.
     fn check_presence(&mut self) {
-        if self.live.watching && self.live.activity == hallway_provider::Activity::Away {
+        if !self.presence_resync
+            || self.watched.is_empty()
+            || self.pending(|j| matches!(j, Job::Presence))
+            || self.tokens.is_none()
+            || self.build.is_some()
+        {
             return;
         }
-        let now = self.clock.now();
-        let base = if self.relay.covers_presence() {
-            relay_presence_safety_seconds(self.live.activity)
-        } else if self.live.activity == hallway_provider::Activity::Idle {
-            PRESENCE_EVERY_SECONDS * 3
-        } else {
-            PRESENCE_EVERY_SECONDS
-        };
-        let every = base * self.live.slow_multiplier(now);
-        let due = self.presence_at.is_none_or(|at| now - at >= Duration::seconds(every));
-        let asking = self.pending(|j| matches!(j, Job::Presence));
-        if self.watched.is_empty() || !due || asking || self.tokens.is_none() || self.build.is_some() {
-            return;
-        }
-        self.presence_at = Some(now);
+        self.presence_resync = false;
         self.presence_asked = self.watched.iter().cloned().collect();
         let base = self.base.clone();
         for chunk in self.watched.clone().chunks(PRESENCE_BATCH) {
@@ -2022,7 +2056,6 @@ impl GraphProvider {
                 self.learn_fallback(mention_people);
                 self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
                 self.out.push(ProviderEvent::MessagePosted { message, client_ref: Some(client_ref) });
-                self.note_sent(conversation);
             }
             None => self.out.push(ProviderEvent::Failed {
                 request: "send".into(),
@@ -2795,11 +2828,11 @@ impl Provider for GraphProvider {
             ProviderRequest::WatchPresence { people } => {
                 // Graph users only (people known by address, from search, have no presence).
                 let ids: Vec<String> = people.iter().map(|p| p.as_str().to_string()).filter(|id| !id.contains(':')).collect();
-                // Someone not asked about yet is asked about now; the rest wait for the minute.
+                // Someone not asked about yet is fetched once; already-asked people are not re-polled.
                 let new = ids.iter().any(|id| !self.presence_asked.contains(id));
                 self.watched = ids;
                 if new {
-                    self.presence_at = None;
+                    self.presence_resync = true;
                 }
                 self.check_presence();
             }
@@ -2969,7 +3002,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::Meeting { .. } => "createMeeting",
         Job::FindPeople => "findPeople",
         Job::StartChat { .. } => "startChat",
-        Job::Check { .. } | Job::CheckChats { .. } => "check for new messages",
+        Job::Check { .. } | Job::CheckChats { .. } | Job::RefreshTeamChannels { .. } => "check for new messages",
         Job::Subscribe { .. } | Job::RenewSubscription { .. } | Job::DeleteSubscription | Job::SigningKeys => "relay",
         Job::Edit { .. } => "editMessage",
         Job::Delete { .. } => "deleteMessage",

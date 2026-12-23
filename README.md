@@ -100,7 +100,7 @@ cargo run -p hallway-desktop -- --scenario busy-org        # desktop demo
 cargo run -p hallway-tui-app -- --scenario busy-org        # terminal demo
 ```
 
-> **Note on sync & permissions:** Hallway uses documented Microsoft Graph v1.0 endpoints only. For real-time push updates via Microsoft Graph change notifications — recommended for regular or team-wide use under Microsoft's Teams API polling requirements — configure the self-hosted webhook relay ([docs/relay.md](docs/relay.md)) and your organisation's own Entra app registration. See [docs/graph.md](docs/graph.md) for the exact permissions, polling cadences, and admin-consent requirements.
+> **Note on sync & permissions:** Hallway uses documented Microsoft Graph v1.0 endpoints only and runs no periodic background polling timers against Teams APIs. Without a relay, conversations refresh on open (debounced) and on `F5`. For real-time push updates via Microsoft Graph change notifications, configure the self-hosted webhook relay ([docs/relay.md](docs/relay.md)) and your organisation's own Entra app registration. See [docs/graph.md](docs/graph.md) for the exact permissions and admin-consent requirements.
 
 ---
 

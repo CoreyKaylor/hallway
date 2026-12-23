@@ -1,5 +1,5 @@
-//! Without live updates: checks of the open conversation, the chat list and loaded channels,
-//! at a pace that follows how lively the conversation is and how present the person is.
+//! Without a live relay: zero periodic background Teams API polling timers, debounced on-open
+//! refresh when switching to a loaded conversation, and full on-demand refresh via F5 (`app.sync`).
 //!
 //! Provenance: synthetic Graph JSON in the shapes Microsoft documents, as in main.rs.
 
@@ -34,33 +34,51 @@ fn with_group_open(transport: Scripted) -> Run {
     r
 }
 
+/// Switch away from `c-group` and back after `seconds` to exercise debounced on-open refresh.
+fn reopen_group(r: &mut Run, seconds: i64) {
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    r.clock.advance(Duration::seconds(seconds));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+}
+
 #[test]
-fn a_lively_open_chat_is_checked_more_often_than_a_quiet_one_and_a_hidden_window_least() {
-    // The check after the newest message (15:00) finds one at 15:30:20.
+fn no_background_polling_runs_on_idle_ticks_and_opening_refreshes_with_debounce() {
     let found = json!({"value": [message("g4", "2026-11-24T15:30:20Z", "u-bo", "Kiln is hot")]});
     let mut r = with_group_open(tenant().once(
         Method::Get,
         "lastModifiedDateTime%20gt%202026-11-24T15:00:00.000Z",
         Ok(Response::new(200, found.to_string())),
     ));
-    let start = checks(&r);
-    wait(&mut r, 2);
-    let lively = checks(&r) - start;
-    assert!(bodies(&r.view()).iter().any(|b| b == "Kiln is hot"), "what a check finds shows");
+    let checks_start = checks(&r);
+    let chats_start = r.requests_to("/me/chats?").len();
+    let presence_start = r.requests_to("getPresencesByUserId").len();
 
-    // Ten quiet minutes later, with the person still there.
-    wait(&mut r, 10);
-    r.run("focus.set", json!({"pane": "timeline"}));
-    let before = checks(&r);
-    wait(&mut r, 2);
-    let quiet = checks(&r) - before;
-
+    // Waiting 10 minutes across Active, Idle, and Away triggers ZERO background Teams API polls.
+    wait(&mut r, 5);
+    r.run("app.window", json!({"focused": false}));
+    wait(&mut r, 3);
     r.run("app.window", json!({"visible": false}));
-    let before = checks(&r);
     wait(&mut r, 2);
-    let hidden = checks(&r) - before;
+    assert_eq!(checks(&r), checks_start, "no background open-chat polling");
+    assert_eq!(r.requests_to("/me/chats?").len(), chats_start, "no background chat-list polling");
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), presence_start, "no background presence polling");
 
-    assert!(lively > quiet && quiet > hidden, "lively {lively}, quiet {quiet}, hidden {hidden}");
+    // Reopening the loaded chat after >=15s runs ONE debounced check and delivers the new message.
+    r.run("app.window", json!({"visible": true, "focused": true}));
+    reopen_group(&mut r, 1);
+    assert_eq!(checks(&r), checks_start + 1, "reopening after >15s runs one debounced check");
+    assert!(bodies(&r.view()).iter().any(|b| b == "Kiln is hot"), "what the on-open check found shows");
+
+    // Switching away and back within the 15s debounce skips redundant GETs.
+    let after_first = checks(&r);
+    reopen_group(&mut r, 5);
+    assert_eq!(checks(&r), after_first, "reopening within 15s debounce skips redundant check");
+
+    // Manual F5 (`app.sync`) reloads the open conversation and chat list on demand.
+    let loads_before_f5 = r.requests_to("/chats/c-group/messages").len();
+    r.run("app.sync", json!({}));
+    assert!(r.requests_to("/chats/c-group/messages").len() > loads_before_f5, "F5 refreshes the open conversation");
+    assert!(r.requests_to("/me/chats?").len() > chats_start, "F5 refreshes the chat list");
 }
 
 #[test]
@@ -68,16 +86,15 @@ fn a_message_found_once_is_reported_once_and_a_deletion_changes_it() {
     let deleted = json!({"value": [{"id": "g3", "messageType": "message", "createdDateTime": "2026-11-24T15:00:00Z",
         "lastModifiedDateTime": "2026-11-24T15:30:30Z", "deletedDateTime": "2026-11-24T15:30:30Z",
         "from": {"user": {"id": "u-ama", "displayName": "Ama Serwaa"}}, "body": {"contentType": "html", "content": ""}}]});
-    // Opening a chat loaded earlier checks it at once.
     let transport = tenant()
         // After the deletion, nothing has changed since.
         .instead(Method::Get, "lastModifiedDateTime%20gt%202026-11-24T15:30:30.000Z", 200, r#"{"value": []}"#)
         .once(Method::Get, "lastModifiedDateTime%20gt", Ok(Response::new(200, deleted.to_string())));
     let mut r = with_group_open(transport);
-    wait(&mut r, 1);
+    reopen_group(&mut r, 16);
     assert!(!bodies(&r.view()).iter().any(|b| b.contains("Thursday")), "the deleted message no longer reads as it did");
-    // Later checks answer with what is already shown: nothing changes, nothing is unread.
-    wait(&mut r, 2);
+    // Later on-open checks answer with what is already shown: nothing changes, nothing is unread.
+    reopen_group(&mut r, 16);
     assert_eq!(row(&r.view(), "c-group").map(|x| x.unread), Some(0));
 }
 
@@ -98,10 +115,10 @@ fn chat_list(dm_at: &str) -> String {
 }
 
 #[test]
-fn a_new_message_in_another_chat_comes_in_with_the_chat_list() {
+fn a_new_message_in_another_chat_comes_in_with_manual_sync() {
     let lists = "/me/chats?$expand=members,lastMessagePreview";
     let dm = json!({"value": [message("d1", "2026-11-24T15:30:40Z", "u-bo", "Got a minute?")]});
-    // Answers are taken newest-added first: the snapshot's list, then the check's.
+    // Answers are taken newest-added first: the snapshot's list, then F5's list.
     let transport = tenant()
         .once(Method::Get, "/chats/c-dm/messages?$top", Ok(Response::new(200, dm.to_string())))
         .once(Method::Get, lists, Ok(Response::new(200, chat_list("2026-11-24T15:30:40Z"))))
@@ -109,12 +126,12 @@ fn a_new_message_in_another_chat_comes_in_with_the_chat_list() {
     let mut r = with_group_open(transport);
     assert_eq!(row(&r.view(), "c-dm").map(|x| x.unread), Some(0));
     assert!(r.session.take_notifications().is_empty(), "the unread group chat was there at the start: no notification");
-    wait(&mut r, 1);
+    r.run("app.sync", json!({}));
     assert!(row(&r.view(), "c-dm").is_some_and(|x| x.unread > 0), "the 1:1 chat is unread with its new message");
     let shown = r.session.take_notifications();
     assert!(shown.len() == 1 && shown[0].conversation.as_str() == "c-dm" && shown[0].body == "Got a minute?", "{shown:?}");
-    wait(&mut r, 2);
-    assert!(r.session.take_notifications().is_empty(), "once, not at every check");
+    r.run("app.sync", json!({}));
+    assert!(r.session.take_notifications().is_empty(), "once, not on every refresh");
 }
 
 #[test]
@@ -132,7 +149,7 @@ fn a_chat_read_earlier_loads_again_when_its_newest_message_moves() {
     r.run("nav.select", json!({"conversation": "c-dm"}));
     r.run("nav.select", json!({"conversation": "c-group"}));
     assert_eq!(row(&r.view(), "c-dm").map(|x| x.unread), Some(0), "read when it was open");
-    wait(&mut r, 1);
+    r.run("app.sync", json!({}));
     assert!(row(&r.view(), "c-dm").is_some_and(|x| x.unread > 0), "the message that moved the chat is loaded and unread");
 }
 
@@ -140,14 +157,11 @@ fn a_chat_read_earlier_loads_again_when_its_newest_message_moves() {
 fn a_chat_graph_refuses_is_marked_there_not_retried_and_says_why_when_opened() {
     let lists = "/me/chats?$expand=members,lastMessagePreview";
     let refused = r#"{"error":{"code":"Forbidden","message":"Insufficient privileges (InsufficientPrivileges)"}}"#;
-    let transport = tenant()
-        .instead(Method::Get, "/chats/c-dm/messages", 403, refused)
-        .once(Method::Get, lists, Ok(Response::new(200, chat_list("2026-11-24T15:30:40Z"))))
-        .once(Method::Get, lists, Ok(Response::new(200, chat_list("2026-11-24T09:00:00Z"))));
+    let transport =
+        tenant().instead(Method::Get, "/chats/c-dm/messages", 403, refused).instead(Method::Get, lists, 200, &chat_list("2026-11-24T15:30:40Z"));
     let mut r = with_group_open(transport);
-    wait(&mut r, 3);
     let asked = r.requests_to("/chats/c-dm/messages").len();
-    assert_eq!(asked, 1, "asked once in the background, not again at every check");
+    assert_eq!(asked, 1, "asked once in the background, not retried");
     assert!(r.view().notice.is_none(), "a load nobody asked for doesn't take the notice line: {:?}", r.view().notice);
     r.run("nav.select", json!({"conversation": "c-dm"}));
     let t = r.view().timeline.unwrap();
@@ -158,24 +172,32 @@ fn a_chat_graph_refuses_is_marked_there_not_retried_and_says_why_when_opened() {
 fn a_refused_check_stops_that_conversation_only() {
     let refused = Response::new(404, r#"{"error":{"code":"NotFound","message":"gone"}}"#);
     let mut r = with_group_open(tenant().once(Method::Get, "lastModifiedDateTime%20gt", Ok(refused)));
-    let (checked, listed) = (checks(&r), r.requests_to("/me/chats?").len());
-    wait(&mut r, 2);
-    assert_eq!(checks(&r), checked, "the refused chat isn't checked again");
-    assert!(r.requests_to("/me/chats?").len() - listed >= 3, "the rest keep their pace");
+    // First debounced reopen hits 404 -> marks c-group refused and removes it from loaded checks.
+    reopen_group(&mut r, 16);
+    let after_refusal = checks(&r);
+    // Subsequent reopens do NOT re-check the refused chat, while c-dm still refreshes normally.
+    let dm_before = r.requests_to("/chats/c-dm/messages").len();
+    reopen_group(&mut r, 16);
+    assert_eq!(checks(&r), after_refusal, "the refused chat isn't checked again");
+    assert!(r.requests_to("/chats/c-dm/messages").len() > dm_before, "other conversations still refresh on open");
 }
 
 #[test]
-fn when_graph_asks_to_wait_checks_slow_down() {
+fn when_graph_asks_to_wait_open_debounce_widens() {
     let busy = Response::new(429, r#"{"error":{"code":"TooManyRequests","message":"slow down"}}"#).with_header("Retry-After", "1");
-    let mut calm = with_group_open(tenant());
-    let mut slowed = with_group_open(tenant().once(Method::Get, "lastModifiedDateTime%20gt", Ok(busy)));
-    for r in [&mut calm, &mut slowed] {
-        wait(r, 1);
-    }
-    let (a, b) = (checks(&calm), checks(&slowed));
-    wait(&mut calm, 5);
-    wait(&mut slowed, 5);
-    assert!(checks(&slowed) - b < checks(&calm) - a, "fewer checks after Graph said it was busy");
+    let mut r = with_group_open(tenant().once(Method::Get, "lastModifiedDateTime%20gt", Ok(busy)));
+    // First debounced reopen triggers 429 -> slow_down() doubles open debounce from 15s to 30s.
+    reopen_group(&mut r, 16);
+    // Let the 1s Retry-After retry settle before measuring the throttled debounce window.
+    r.clock.advance(Duration::seconds(2));
+    r.settle();
+    let after_429 = checks(&r);
+    // Reopening after 20s (< 30s throttled debounce) is skipped.
+    reopen_group(&mut r, 20);
+    assert_eq!(checks(&r), after_429, "throttled debounce skips reopen at 20s");
+    // Reopening after 35s (> 30s throttled debounce) proceeds.
+    reopen_group(&mut r, 35);
+    assert!(checks(&r) > after_429, "throttled debounce allows reopen after 30s");
 }
 
 #[test]
@@ -198,17 +220,18 @@ fn multipage_check_burst_follows_next_link_and_recovers_if_interrupted() {
         .once(Method::Get, "$skiptoken=burst-p2", Ok(Response::new(500, r#"{"error":{"code":"InternalServerError","message":"transient"}}"#)));
     let mut r = with_group_open(transport);
 
-    // First check runs on opening the already-loaded unread chat: page 1 arrives, page 2 fails ->
-    // `g5` shows, `g4` not yet, and `since` must not advance past `g4`.
+    // First debounced reopen: page 1 arrives, page 2 fails -> `g5` shows, `g4` not yet, and
+    // `since` must not advance past `g4`.
+    reopen_group(&mut r, 16);
     let shown = bodies(&r.view());
     assert!(shown.iter().any(|b| b == "Newest after sleep"), "page 1 message arrived: {shown:?}");
     assert!(!shown.iter().any(|b| b == "Older burst message"), "page 2 failed on first try");
 
-    // After the 60s failure backoff, retry still queries from 15:00:00Z and recovers `g4`, then
-    // advances `since` to 15:32:00Z for subsequent checks.
-    wait(&mut r, 2);
+    // Next debounced reopen still queries from 15:00:00Z and recovers `g4`, advancing `since` to 15:32:00Z.
+    reopen_group(&mut r, 16);
     let shown = bodies(&r.view());
     assert!(shown.iter().any(|b| b == "Older burst message"), "page 2 message recovered on retry: {shown:?}");
+    reopen_group(&mut r, 16);
     assert!(
         r.requests_to("/chats/c-group/messages").iter().any(|q| q.url.contains("lastModifiedDateTime%20gt%202026-11-24T15:32:00.000Z")),
         "since advances to 15:32:00Z once pagination completes"
@@ -227,13 +250,13 @@ fn repeating_next_link_in_check_stops_without_looping() {
         .instead(Method::Get, "lastModifiedDateTime%20gt%202026-11-24T15:00:00.000Z", 200, &looping.to_string())
         .instead(Method::Get, "lastModifiedDateTime%20gt%202026-11-24T15:32:00.000Z", 200, r#"{"value": []}"#);
     let mut r = with_group_open(transport);
-    wait(&mut r, 1);
+    reopen_group(&mut r, 16);
     let followups = r.requests_to("$skiptoken=same").len();
     assert_eq!(followups, 1, "repeating nextLink is followed at most once: {followups}");
 }
 
 #[test]
-fn presence_polling_pauses_when_window_is_hidden_and_read_marker_changes_do_not_recheck_open_chat() {
+fn read_marker_only_chat_list_change_does_not_recheck_open_chat() {
     let lists = "/me/chats?$expand=members,lastMessagePreview";
     // Same message timestamp on c-group (15:00:00Z), only read marker moved forward.
     let read_only_move = json!({"value": [
@@ -248,18 +271,34 @@ fn presence_polling_pauses_when_window_is_hidden_and_read_marker_changes_do_not_
          "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T15:05:00Z"}}
     ]})
     .to_string();
-    let transport = tenant().once(Method::Get, lists, Ok(Response::new(200, read_only_move))).once(
+    let feed = super::relay::ScriptedFeed::default();
+    let clock = super::TestClock(std::sync::Arc::new(std::sync::Mutex::new(super::t0())));
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").once(Method::Get, lists, Ok(Response::new(200, read_only_move))).once(
         Method::Get,
         lists,
         Ok(Response::new(200, chat_list("2026-11-24T09:00:00Z"))),
     );
-    let mut r = with_group_open(transport);
+    let seen = transport.seen.clone();
+    let mut provider = hallway_graph::GraphProvider::new(
+        hallway_auth::Config::new("client-1"),
+        Some(tokens(600)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(super::AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), [0x77; 32]);
+    let mut session = hallway_engine::Session::new(clock);
+    session.settle(&mut provider);
+    session.execute("nav.select", &json!({"conversation": "c-group"})).unwrap();
+    session.settle(&mut provider);
 
-    // Hide the window -> Activity::Away pauses presence polling completely.
-    r.run("app.window", json!({"visible": false}));
-    let presence_before = r.requests_to("getPresencesByUserId").len();
-    let checks_before = checks(&r);
-    wait(&mut r, 3);
-    assert_eq!(r.requests_to("getPresencesByUserId").len(), presence_before, "Away pauses presence polling");
-    assert_eq!(checks(&r), checks_before, "read-marker-only chat list change does not re-check open chat");
+    let checks_before =
+        seen.lock().unwrap().iter().filter(|q| q.url.contains("/chats/c-group/messages") && q.url.contains("lastModifiedDateTime")).count();
+    // Poke for an unknown chat triggers CheckChats, returning a read-marker-only move on c-group.
+    feed.push(hallway_graph::RelayInput::Poke { conversation: "c-unknown".into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
+    let checks_after =
+        seen.lock().unwrap().iter().filter(|q| q.url.contains("/chats/c-group/messages") && q.url.contains("lastModifiedDateTime")).count();
+    assert_eq!(checks_after, checks_before, "read-marker-only chat list change does not re-check open chat");
 }
