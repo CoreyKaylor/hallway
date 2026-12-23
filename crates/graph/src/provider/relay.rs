@@ -42,6 +42,8 @@ const MAX_PENDING_POKES: usize = 64;
 const POKE_CHATS_COOLDOWN_SECONDS: i64 = 5;
 /// Minimum interval between relay-initiated full resync checks (`Resync` / notification fallbacks).
 const RELAY_RESYNC_COOLDOWN_SECONDS: i64 = 10;
+/// Minimum interval between relay-triggered OAuth token refreshes after a `401` on channel register.
+const RELAY_AUTH_REFRESH_COOLDOWN_SECONDS: i64 = 60;
 
 /// Microsoft rotates its signing keys: read them again this often.
 const SIGNING_KEYS_MAX_AGE_HOURS: i64 = 24;
@@ -103,6 +105,9 @@ pub enum RelayInput {
     Poke { conversation: String, change_type: Option<String> },
     /// Relay reported a replay gap or slow-consumer lag; trigger an immediate catch-up check.
     Resync { reason: String },
+    /// Relay rejected channel registration with HTTP 401/403 (e.g. expired 1h OIDC `id_token`);
+    /// triggers a rate-limited OAuth token refresh so a fresh `id_token` is supplied.
+    AuthRequired,
 }
 
 /// Non-blocking stream of relay events polled by [`GraphProvider::poll`].
@@ -165,6 +170,7 @@ pub(super) struct RelayState {
     hook_url: Option<String>,
     org_fanout: bool,
     connected: bool,
+    ever_ready: bool,
     had_disconnect: bool,
     reconnecting: Option<String>,
     next_seq: u64,
@@ -181,6 +187,7 @@ pub(super) struct RelayState {
     recheck_pokes: HashSet<ConversationId>,
     last_poke_chats_at: Option<DateTime<Utc>>,
     last_resync_at: Option<DateTime<Utc>>,
+    last_auth_refresh_at: Option<DateTime<Utc>>,
     pub(super) recheck_chats: bool,
 }
 
@@ -192,6 +199,7 @@ impl RelayState {
         self.key_failed = false;
         self.org_fanout = false;
         self.connected = false;
+        self.ever_ready = false;
         self.had_disconnect = false;
         self.reconnecting = None;
         self.watched_sent.clear();
@@ -200,6 +208,7 @@ impl RelayState {
         self.recheck_pokes.clear();
         self.last_poke_chats_at = None;
         self.last_resync_at = None;
+        self.last_auth_refresh_at = None;
         self.recheck_chats = false;
     }
 
@@ -293,7 +302,7 @@ impl GraphProvider {
         }
     }
 
-    fn sync_relay_identity_token(&mut self) {
+    pub(super) fn sync_relay_identity_token(&mut self) {
         let current = self.tokens.as_ref().and_then(|t| t.id_token.as_deref());
         if self.relay.identity_token_sent.as_deref() == current {
             return;
@@ -346,8 +355,11 @@ impl GraphProvider {
                     self.relay.chats_all_refused = false;
                     self.relay.watched_sent.clear();
                 }
-                if std::mem::take(&mut self.relay.had_disconnect) {
-                    // Catch up anything missed while disconnected or while subscriptions re-registered.
+                let was_ready = self.relay.ever_ready;
+                self.relay.ever_ready = true;
+                if std::mem::take(&mut self.relay.had_disconnect) || (!was_ready && self.me.is_some()) {
+                    // Catch up anything missed while disconnected, during startup between Snapshot
+                    // and initial relay registration, or while subscriptions re-registered.
                     self.trigger_resync_check();
                 }
                 self.ensure_ephemeral_key();
@@ -367,12 +379,26 @@ impl GraphProvider {
             RelayInput::Resync { .. } => {
                 self.trigger_rate_limited_resync();
             }
+            RelayInput::AuthRequired => {
+                self.refresh_identity_for_relay();
+            }
             RelayInput::Notification { payload } => {
                 self.on_relay_notification(&payload);
             }
             RelayInput::Poke { conversation, .. } => {
                 self.on_relay_poke(ConversationId::new(conversation));
             }
+        }
+    }
+
+    fn refresh_identity_for_relay(&mut self) {
+        let now = self.clock.now();
+        if self.relay.last_auth_refresh_at.is_some_and(|t| now - t < Duration::seconds(RELAY_AUTH_REFRESH_COOLDOWN_SECONDS)) {
+            return;
+        }
+        if self.tokens.as_ref().and_then(|t| t.refresh_token.as_ref()).is_some() {
+            self.relay.last_auth_refresh_at = Some(now);
+            self.renew();
         }
     }
 
@@ -442,6 +468,11 @@ impl GraphProvider {
         self.dispatch_poke_check(conv, now);
     }
 
+    fn is_sidebar_channel(&self, conv: &ConversationId) -> bool {
+        conv.as_str().contains('/')
+            && (self.live.open.as_ref() == Some(conv) || self.live.channels.contains(conv) || self.listing.first.contains(conv))
+    }
+
     fn dispatch_poke_check(&mut self, conv: ConversationId, now: DateTime<Utc>) {
         self.relay.last_poke_check.insert(conv.clone(), now);
         if self.live.loaded.contains(&conv) {
@@ -457,6 +488,10 @@ impl GraphProvider {
         if !conv.as_str().contains('/') {
             self.load(&conv, None, super::MAX_PAGE);
             self.schedule_poke_check_chats();
+        } else if self.is_sidebar_channel(&conv) {
+            // Unloaded channel kept in the sidebar: load its newest messages so unread badges
+            // and @mention notifications fire even before the channel is clicked.
+            self.load(&conv, None, super::MAX_PAGE);
         }
     }
 

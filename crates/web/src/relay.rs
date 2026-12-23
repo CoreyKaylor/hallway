@@ -139,7 +139,14 @@ async fn run_web_relay(
                         channel = Some(created.clone());
                         created
                     }
-                    Err(reason) => {
+                    Err(WebRegisterErr::Unauthorized(reason)) => {
+                        push(&inbox, RelayInput::AuthRequired);
+                        push(&inbox, RelayInput::Reconnecting { reason });
+                        sleep_ms(backoff_ms).await;
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        continue;
+                    }
+                    Err(WebRegisterErr::Other(reason)) => {
                         push(&inbox, RelayInput::Reconnecting { reason });
                         sleep_ms(backoff_ms).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
@@ -198,32 +205,42 @@ async fn run_web_relay(
     push(&inbox, RelayInput::Disconnected);
 }
 
-async fn register_channel(base_url: &str, token: Option<&str>, identity_token: Option<String>) -> Result<CreateChannelResponse, String> {
-    let window = web_sys::window().ok_or("no window")?;
+enum WebRegisterErr {
+    Unauthorized(String),
+    Other(String),
+}
+
+async fn register_channel(base_url: &str, token: Option<&str>, identity_token: Option<String>) -> Result<CreateChannelResponse, WebRegisterErr> {
+    let window = web_sys::window().ok_or_else(|| WebRegisterErr::Other("no window".into()))?;
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
     init.set_mode(web_sys::RequestMode::Cors);
-    let headers = web_sys::Headers::new().map_err(|e| js_error(&e))?;
-    headers.set("Content-Type", "application/json").map_err(|e| js_error(&e))?;
+    let headers = web_sys::Headers::new().map_err(|e| WebRegisterErr::Other(js_error(&e)))?;
+    headers.set("Content-Type", "application/json").map_err(|e| WebRegisterErr::Other(js_error(&e)))?;
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
-        headers.set("Authorization", &format!("Bearer {tok}")).map_err(|e| js_error(&e))?;
+        headers.set("Authorization", &format!("Bearer {tok}")).map_err(|e| WebRegisterErr::Other(js_error(&e)))?;
     }
     init.set_headers(&headers);
     let payload = serde_json::to_vec(&CreateChannelRequest { ttl_seconds: None, identity_token }).unwrap_or_else(|_| b"{}".to_vec());
     init.set_body(&js_sys::Uint8Array::from(payload.as_slice()));
-    let req = web_sys::Request::new_with_str_and_init(&format!("{base_url}/v1/channels"), &init).map_err(|e| js_error(&e))?;
-    let resp: web_sys::Response =
-        JsFuture::from(window.fetch_with_request(&req)).await.map_err(|e| js_error(&e))?.dyn_into().map_err(|e| js_error(&e))?;
+    let req = web_sys::Request::new_with_str_and_init(&format!("{base_url}/v1/channels"), &init).map_err(|e| WebRegisterErr::Other(js_error(&e)))?;
+    let resp: web_sys::Response = JsFuture::from(window.fetch_with_request(&req))
+        .await
+        .map_err(|e| WebRegisterErr::Other(js_error(&e)))?
+        .dyn_into()
+        .map_err(|e| WebRegisterErr::Other(js_error(&e)))?;
     let status = resp.status();
     if status == 401 || status == 403 {
-        return Err("relay rejected credentials or identity token".into());
+        return Err(WebRegisterErr::Unauthorized("relay rejected credentials or identity token".into()));
     }
     if !(200..300).contains(&status) {
-        return Err(format!("relay returned HTTP {status}"));
+        return Err(WebRegisterErr::Other(format!("relay returned HTTP {status}")));
     }
-    let buf = JsFuture::from(resp.array_buffer().map_err(|e| js_error(&e))?).await.map_err(|e| js_error(&e))?;
+    let buf = JsFuture::from(resp.array_buffer().map_err(|e| WebRegisterErr::Other(js_error(&e)))?)
+        .await
+        .map_err(|e| WebRegisterErr::Other(js_error(&e)))?;
     let bytes = js_sys::Uint8Array::new(&buf).to_vec();
-    serde_json::from_slice(&bytes).map_err(|e| format!("unexpected relay answer: {e}"))
+    serde_json::from_slice(&bytes).map_err(|e| WebRegisterErr::Other(format!("unexpected relay answer: {e}")))
 }
 
 enum WebStreamOutcome {
@@ -332,19 +349,33 @@ async fn stream_once(
 
 async fn put_watched(base_url: &str, channel_id: &str, stream_token: &str, conversations: Vec<String>) -> Result<(), String> {
     let window = web_sys::window().ok_or("no window")?;
-    let init = web_sys::RequestInit::new();
-    init.set_method("PUT");
-    init.set_mode(web_sys::RequestMode::Cors);
-    let headers = web_sys::Headers::new().map_err(|e| js_error(&e))?;
-    headers.set("Content-Type", "application/json").map_err(|e| js_error(&e))?;
-    headers.set("Authorization", &format!("Bearer {stream_token}")).map_err(|e| js_error(&e))?;
-    init.set_headers(&headers);
     let payload = serde_json::to_vec(&WatchConversationsRequest { conversations }).map_err(|e| e.to_string())?;
-    init.set_body(&js_sys::Uint8Array::from(payload.as_slice()));
     let url = format!("{base_url}/v1/channels/{channel_id}/watch");
-    let req = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|e| js_error(&e))?;
-    let _ = JsFuture::from(window.fetch_with_request(&req)).await.map_err(|e| js_error(&e))?;
-    Ok(())
+    let mut backoff_ms = 2000;
+    for attempt in 0..4 {
+        let init = web_sys::RequestInit::new();
+        init.set_method("PUT");
+        init.set_mode(web_sys::RequestMode::Cors);
+        let headers = web_sys::Headers::new().map_err(|e| js_error(&e))?;
+        headers.set("Content-Type", "application/json").map_err(|e| js_error(&e))?;
+        headers.set("Authorization", &format!("Bearer {stream_token}")).map_err(|e| js_error(&e))?;
+        init.set_headers(&headers);
+        init.set_body(&js_sys::Uint8Array::from(payload.as_slice()));
+        let req = web_sys::Request::new_with_str_and_init(&url, &init).map_err(|e| js_error(&e))?;
+        if let Ok(val) = JsFuture::from(window.fetch_with_request(&req)).await
+            && let Ok(resp) = val.dyn_into::<web_sys::Response>()
+        {
+            let status = resp.status();
+            if (200..300).contains(&status) || status == 401 || status == 404 {
+                return Ok(());
+            }
+        }
+        if attempt < 3 {
+            sleep_ms(backoff_ms).await;
+            backoff_ms = (backoff_ms * 2).min(15_000);
+        }
+    }
+    Err("watch update failed after retries".into())
 }
 
 struct RenewCtx {

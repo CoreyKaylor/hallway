@@ -828,6 +828,7 @@ impl GraphProvider {
             Ok(t) => {
                 (self.on_tokens)(Some(&t));
                 self.tokens = Some(t);
+                self.sync_relay_identity_token();
                 for call in std::mem::take(&mut self.parked) {
                     self.dispatch(call);
                 }

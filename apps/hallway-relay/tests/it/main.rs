@@ -521,7 +521,13 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
         .route(
             "/v1.0/chats/{chat}/members",
             axum_get(|AxumPath(chat): AxumPath<String>| async move {
-                if chat == "19:boss_hr@unq.gbl.spaces" { Json(json!({"value": [{"userId": "user-b"}]})) } else { Json(json!({"value": []})) }
+                if chat == "19:boss_hr@unq.gbl.spaces" {
+                    Json(json!({"value": [{"userId": "user-b"}]}))
+                } else if chat == "19:brand_new_dm@unq.gbl.spaces" {
+                    Json(json!({"value": [{"userId": "user-a"}, {"userId": "user-b"}]}))
+                } else {
+                    Json(json!({"value": []}))
+                }
             }),
         )
         .with_state(Arc::clone(&mock));
@@ -640,7 +646,7 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
         let shared_env = GraphNotificationEnvelope {
             value: vec![GraphNotification {
                 subscription_id: "sub-live-2".into(),
-                client_state: Some(client_state),
+                client_state: Some(client_state.clone()),
                 change_type: Some("created".into()),
                 resource: Some("teams('t1')/channels('c1')/messages('m-42')".into()),
                 ..GraphNotification::default()
@@ -666,6 +672,32 @@ async fn org_fanout_reconciles_subscribes_fans_out_pokes_to_multiple_clients_and
         let a_poke: PokePayload = serde_json::from_str(&a_frames[0].data).expect("poke json");
         assert_eq!(a_poke.conversation, "t1/c1");
         assert_eq!(a_poke.change_type.as_deref(), Some("created"));
+
+        // 3. Brand-new DM that NEITHER user ever registered in `PUT /watch` is proactively fanned
+        //    out to both verified members via Graph member lookup.
+        let new_dm_env = GraphNotificationEnvelope {
+            value: vec![GraphNotification {
+                subscription_id: "sub-live-1".into(),
+                client_state: Some(client_state),
+                change_type: Some("created".into()),
+                resource: Some("chats('19:brand_new_dm@unq.gbl.spaces')/messages('m-new-1')".into()),
+                ..GraphNotification::default()
+            }],
+            validation_tokens: Vec::new(),
+        };
+        let hook3 = agent
+            .post(&tenant_hook_url)
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_string(&new_dm_env).expect("json").as_str())
+            .expect("post new dm hook");
+        assert_eq!(hook3.status().as_u16(), 202);
+
+        for sse in [&mut sse_a, &mut sse_b] {
+            let frames = read_sse_frames(sse, 1);
+            assert_eq!(frames[0].event.as_deref(), Some("poke"));
+            let poke: PokePayload = serde_json::from_str(&frames[0].data).expect("poke json");
+            assert_eq!(poke.conversation, "19:brand_new_dm@unq.gbl.spaces");
+        }
     })
     .await;
 

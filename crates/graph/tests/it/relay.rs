@@ -20,6 +20,7 @@ use super::{AllowAll, TestClock, row, t0, tenant, tokens};
 struct ScriptedFeed {
     inputs: Arc<Mutex<Vec<RelayInput>>>,
     watched: Arc<Mutex<Vec<Vec<String>>>>,
+    identity_tokens: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl ScriptedFeed {
@@ -30,6 +31,10 @@ impl ScriptedFeed {
     fn watched_updates(&self) -> Vec<Vec<String>> {
         self.watched.lock().unwrap().clone()
     }
+
+    fn identity_updates(&self) -> Vec<Option<String>> {
+        self.identity_tokens.lock().unwrap().clone()
+    }
 }
 
 impl RelayFeed for ScriptedFeed {
@@ -39,6 +44,10 @@ impl RelayFeed for ScriptedFeed {
 
     fn set_watched(&mut self, conversations: Vec<String>) {
         self.watched.lock().unwrap().push(conversations);
+    }
+
+    fn set_identity_token(&mut self, token: Option<String>) {
+        self.identity_tokens.lock().unwrap().push(token);
     }
 }
 
@@ -646,4 +655,71 @@ fn malicious_relay_unknown_pokes_and_resync_bursts_do_not_multiply_graph_gets() 
         "burst of unknown pokes and resyncs must coalesce into at most a couple /me/chats GETs (got {})",
         after_chats - before_chats
     );
+}
+
+#[test]
+fn relay_auth_required_refreshes_id_token_and_unloaded_sidebar_channel_poke_loads_messages() {
+    let seed = [0x66; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+    let sub = json!({"id": "sub-presence", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string();
+    let refreshed = json!({
+        "access_token": "access-refreshed",
+        "refresh_token": "refresh-2",
+        "id_token": "fresh-oidc-id-token",
+        "expires_in": 3600,
+        "scope": "openid offline_access Chat.ReadWrite"
+    })
+    .to_string();
+    let chan_page = json!({"value": [{
+        "id": "m-chan-poke-1",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T15:35:00Z",
+        "lastModifiedDateTime": "2026-11-24T15:35:00Z",
+        "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+        "body": {"contentType": "html", "content": "<p><at id=\"0\">Rosa Quill</at> check the kiln!</p>"},
+        "mentions": [{"id": 0, "mentionText": "Rosa Quill", "mentioned": {"user": {"id": "u-me", "displayName": "Rosa Quill"}}}]
+    }]})
+    .to_string();
+
+    let transport = tenant()
+        .on(Method::Post, "/oauth2/v2.0/token", 200, &refreshed)
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Post, "/v1.0/subscriptions", 201, &sub)
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        .instead(Method::Get, "/teams/t-1/channels/ch-gen/messages", 200, &chan_page);
+    let seen = transport.seen.clone();
+
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+    let mut session = Session::new(clock.clone());
+    // Keep `t-1/ch-gen` in the sidebar without ever opening it.
+    session.execute("sidebar.keep", &json!({"conversation": "t-1/ch-gen"})).ok();
+    session.settle(&mut provider);
+
+    // 1. Relay signals AuthRequired (e.g. expired 1h id_token) -> GraphProvider refreshes and
+    //    hands the fresh OIDC id_token directly to the relay feed.
+    feed.push(RelayInput::AuthRequired);
+    session.settle(&mut provider);
+    assert!(
+        feed.identity_updates().iter().any(|t| t.as_deref() == Some("fresh-oidc-id-token")),
+        "AuthRequired must refresh OAuth tokens and forward fresh id_token: {:?}",
+        feed.identity_updates()
+    );
+
+    // 2. Relay connects in org fan-out mode and delivers a poke for the kept-but-unloaded channel.
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: true });
+    session.settle(&mut provider);
+    feed.push(RelayInput::Poke { conversation: "t-1/ch-gen".into(), change_type: Some("created".into()) });
+    session.settle(&mut provider);
+
+    let loaded_chan = seen.lock().unwrap().iter().any(|r| r.method == Method::Get && r.url.contains("/teams/t-1/channels/ch-gen/messages"));
+    assert!(loaded_chan, "poke on an unloaded sidebar channel must fetch its messages");
 }

@@ -229,21 +229,25 @@ fn run_watch_loop(https_only: bool, rx: Receiver<WatchMsg>, tx: Sender<RelayInpu
     let mut target: Option<ControlTarget> = None;
     let mut conversations: Vec<String> = Vec::new();
     let mut dirty = false;
+    let mut watch_retry_at: Option<DateTime<Utc>> = None;
+    let mut watch_backoff_secs: u64 = 2;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let now = Utc::now();
-        let wait = target
-            .as_ref()
-            .map(|t| (t.renew_at - now).to_std().unwrap_or(Duration::ZERO))
-            .unwrap_or(Duration::from_secs(60))
-            .min(Duration::from_secs(5));
+        let renew_wait = target.as_ref().map(|t| (t.renew_at - now).to_std().unwrap_or(Duration::ZERO)).unwrap_or(Duration::from_secs(60));
+        let watch_wait = watch_retry_at.map(|t| (t - now).to_std().unwrap_or(Duration::ZERO)).unwrap_or(Duration::from_secs(60));
+        let wait = renew_wait.min(watch_wait).min(Duration::from_secs(5));
         match rx.recv_timeout(wait) {
             Ok(msg) => {
                 apply_watch_msg(msg, &mut target, &mut conversations, &mut dirty);
                 while let Ok(more) = rx.try_recv() {
                     apply_watch_msg(more, &mut target, &mut conversations, &mut dirty);
+                }
+                if dirty {
+                    watch_retry_at = None;
+                    watch_backoff_secs = 2;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -252,20 +256,39 @@ fn run_watch_loop(https_only: bool, rx: Receiver<WatchMsg>, tx: Sender<RelayInpu
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        let now = Utc::now();
         if dirty
+            && watch_retry_at.is_none_or(|at| now >= at)
             && let Some(t) = &target
             && t.org_fanout
             && !conversations.is_empty()
         {
-            dirty = false;
             let url = format!("{}/v1/channels/{}/watch", t.base_url, t.channel_id);
             let body = WatchConversationsRequest { conversations: conversations.clone() };
             if let Ok(json) = serde_json::to_string(&body) {
-                let _ = agent
+                match agent
                     .put(&url)
                     .header("Authorization", format!("Bearer {}", t.stream_token))
                     .header("Content-Type", "application/json")
-                    .send(json.as_bytes());
+                    .send(json.as_bytes())
+                {
+                    Ok(resp) if (200..300).contains(&resp.status().as_u16()) => {
+                        dirty = false;
+                        watch_retry_at = None;
+                        watch_backoff_secs = 2;
+                    }
+                    Ok(resp) if resp.status().as_u16() == 401 || resp.status().as_u16() == 404 => {
+                        target = None;
+                        dirty = false;
+                        watch_retry_at = None;
+                    }
+                    _ => {
+                        // Retry transient watch failures with backoff so no watched conversations
+                        // are silently lost after a brief network blip.
+                        watch_retry_at = Some(Utc::now() + ChronoDuration::seconds(watch_backoff_secs as i64));
+                        watch_backoff_secs = (watch_backoff_secs * 2).min(30);
+                    }
+                }
             }
         }
         let now = Utc::now();
@@ -378,7 +401,18 @@ fn run_relay_loop(
                         active_channel = Some(created.clone());
                         created
                     }
-                    Err(reason) => {
+                    Err(RegisterErr::Unauthorized(reason)) => {
+                        let _ = tx.send(RelayInput::AuthRequired);
+                        let _ = tx.send(RelayInput::Reconnecting { reason });
+                        notify_wake(&wake);
+                        if sleep_with_stop_or_wake(&stop, Some(&id_updated), Duration::from_secs(backoff_secs)) {
+                            backoff_secs = 1;
+                        } else {
+                            backoff_secs = (backoff_secs * 2).min(30);
+                        }
+                        continue;
+                    }
+                    Err(RegisterErr::Other(reason)) => {
                         let _ = tx.send(RelayInput::Reconnecting { reason });
                         notify_wake(&wake);
                         if sleep_with_stop_or_wake(&stop, Some(&id_updated), Duration::from_secs(backoff_secs)) {
@@ -433,28 +467,33 @@ fn run_relay_loop(
     let _ = tx.send(RelayInput::Disconnected);
 }
 
+enum RegisterErr {
+    Unauthorized(String),
+    Other(String),
+}
+
 fn register_channel(
     agent: &ureq::Agent,
     base_url: &str,
     token: Option<&str>,
     identity_token: Option<String>,
-) -> Result<CreateChannelResponse, String> {
+) -> Result<CreateChannelResponse, RegisterErr> {
     let url = format!("{base_url}/v1/channels");
     let mut req = agent.post(&url).header("Content-Type", "application/json");
     if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header("Authorization", format!("Bearer {tok}"));
     }
     let payload = serde_json::to_string(&CreateChannelRequest { ttl_seconds: None, identity_token }).unwrap_or_else(|_| "{}".to_string());
-    let mut resp = req.send(payload.as_bytes()).map_err(|e| format!("relay unreachable: {e}"))?;
+    let mut resp = req.send(payload.as_bytes()).map_err(|e| RegisterErr::Other(format!("relay unreachable: {e}")))?;
     let status = resp.status().as_u16();
     if status == 401 || status == 403 {
-        return Err("relay rejected credentials or identity token (HTTP 401)".into());
+        return Err(RegisterErr::Unauthorized("relay rejected credentials or identity token (HTTP 401)".into()));
     }
     if !(200..300).contains(&status) {
-        return Err(format!("relay returned HTTP {status} when registering channel"));
+        return Err(RegisterErr::Other(format!("relay returned HTTP {status} when registering channel")));
     }
-    let body = resp.body_mut().with_config().limit(64 * 1024).read_to_vec().map_err(|e| e.to_string())?;
-    serde_json::from_slice(&body).map_err(|e| format!("unexpected relay answer: {e}"))
+    let body = resp.body_mut().with_config().limit(64 * 1024).read_to_vec().map_err(|e| RegisterErr::Other(e.to_string()))?;
+    serde_json::from_slice(&body).map_err(|e| RegisterErr::Other(format!("unexpected relay answer: {e}")))
 }
 
 enum StreamOutcome {

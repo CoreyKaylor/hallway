@@ -23,7 +23,7 @@ use hallway_relay_protocol::{
 use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tracing::{info, warn};
 
 use crate::broker::Broker;
@@ -37,8 +37,9 @@ const JWKS_MAX_AGE_HOURS: i64 = 24;
 const JWKS_RETRY_MINUTES: i64 = 5;
 const MEMBERSHIP_ALLOW_TTL_SECS: i64 = 300;
 const MEMBERSHIP_DENY_TTL_SECS: i64 = 60;
-const MAX_MEMBERSHIP_CACHE: usize = 50_000;
-const MAX_MEMBER_PAGES: usize = 10;
+const MAX_CONVERSATION_CACHE: usize = 20_000;
+const MAX_MEMBER_PAGES: usize = 25;
+const MAX_PROACTIVE_LOOKUPS: usize = 16;
 
 /// Commands delivered from the HTTP webhook handler or shutdown hook to the background manager.
 #[derive(Debug)]
@@ -55,20 +56,23 @@ struct JwksCache {
     attempted_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Copy)]
-struct MembershipEntry {
-    allowed: bool,
+struct CachedMembers {
+    /// Lowercased Entra user object IDs (`oid`) belonging to the conversation, or `None` when the
+    /// lookup failed / was denied (cached briefly so repeated failures fail closed without looping).
+    members: Option<HashSet<String>>,
     expires_at: DateTime<Utc>,
 }
 
 /// Shared handle held by [`crate::server::AppState`] for validating and routing tenant webhooks,
-/// verifying client Entra OIDC identities, and authorizing watched conversations via Graph.
+/// verifying client Entra OIDC identities, authorizing watched conversations via Graph, and
+/// proactively poking connected members for brand-new conversations.
 pub struct TenantHandle {
     cfg: OrgGraphConfig,
     agent: ureq::Agent,
     app_token: Arc<AsyncMutex<Option<CachedToken>>>,
     jwks: Arc<AsyncMutex<JwksCache>>,
-    memberships: Arc<StdMutex<HashMap<(String, String), MembershipEntry>>>,
+    conv_members: Arc<StdMutex<HashMap<String, CachedMembers>>>,
+    proactive_sem: Arc<Semaphore>,
     hook_token: String,
     client_state: String,
     cmd_tx: mpsc::UnboundedSender<TenantCmd>,
@@ -102,20 +106,23 @@ impl TenantHandle {
 
     /// Filter `conversations` down to only those that `user_id` is verified to be a member of in
     /// Microsoft Graph. Fails closed (drops a conversation) on any Graph error or malformed ID.
+    ///
+    /// Uses a shared per-conversation member-set cache so 600+ users watching `#general` incur only
+    /// one Graph lookup per TTL window instead of 600.
     pub async fn filter_authorized_conversations(&self, user_id: &str, conversations: Vec<String>, max_watched: usize) -> Vec<String> {
         let candidates = dedup_safe_conversations(conversations, max_watched);
         if candidates.is_empty() {
             return Vec::new();
         }
-        let now = Utc::now();
+        let uid = user_id.to_ascii_lowercase();
         let mut allowed = Vec::new();
         let mut uncached = Vec::new();
-        if let Ok(cache) = self.memberships.lock() {
+        let now = Utc::now();
+        if let Ok(cache) = self.conv_members.lock() {
             for conv in candidates {
-                let key = (user_id.to_ascii_lowercase(), conv.clone());
-                match cache.get(&key) {
+                match cache.get(&conv) {
                     Some(entry) if entry.expires_at > now => {
-                        if entry.allowed {
+                        if entry.members.as_ref().is_some_and(|m| m.contains(&uid)) {
                             allowed.push(conv);
                         }
                     }
@@ -131,36 +138,23 @@ impl TenantHandle {
         };
         let agent = self.agent.clone();
         let base_url = self.cfg.graph_base_url.clone();
-        let uid = user_id.to_string();
-        let probed = tokio::task::spawn_blocking(move || {
+        let fetched = tokio::task::spawn_blocking(move || {
             uncached
                 .into_iter()
                 .map(|conv| {
-                    let ok = graph_user_is_member(&agent, &base_url, &token, &uid, &conv);
-                    (conv, ok)
+                    let members = graph_fetch_members(&agent, &base_url, &token, &conv);
+                    (conv, members)
                 })
                 .collect::<Vec<_>>()
         })
         .await
         .unwrap_or_default();
 
-        let now = Utc::now();
-        if let Ok(mut cache) = self.memberships.lock() {
-            if cache.len() + probed.len() > MAX_MEMBERSHIP_CACHE {
-                cache.retain(|_, v| v.expires_at > now);
-                if cache.len() + probed.len() > MAX_MEMBERSHIP_CACHE {
-                    cache.clear();
-                }
-            }
-            for (conv, is_member) in probed {
-                let ttl = if is_member { MEMBERSHIP_ALLOW_TTL_SECS } else { MEMBERSHIP_DENY_TTL_SECS };
-                cache.insert(
-                    (user_id.to_ascii_lowercase(), conv.clone()),
-                    MembershipEntry { allowed: is_member, expires_at: now + chrono::Duration::seconds(ttl) },
-                );
-                if is_member {
-                    allowed.push(conv);
-                }
+        for (conv, members) in fetched {
+            let is_member = members.as_ref().is_some_and(|m| m.contains(&uid));
+            store_cached_members(&self.conv_members, conv.clone(), members);
+            if is_member {
+                allowed.push(conv);
             }
         }
         allowed
@@ -249,15 +243,69 @@ impl TenantHandle {
         let Some(conversation) = conversation else {
             return 0;
         };
+        if !is_safe_conversation_id(&conversation) {
+            return 0;
+        }
         let poke = PokePayload { conversation: conversation.clone(), change_type: item.change_type.clone() };
         let Ok(json) = serde_json::to_vec(&poke) else {
             return 0;
         };
-        let delivered = self.broker.publish_poke(&conversation, Bytes::from(json));
+        let payload = Bytes::from(json);
+        let (delivered, already_sent) = self.broker.publish_poke(&conversation, payload.clone());
         if delivered > 0 {
             self.metrics.tenant_webhooks_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // Proactively deliver pokes to connected verified members who haven't registered this
+        // conversation in `PUT /watch` yet (e.g. brand-new 1:1 DMs, new group/meeting chats, new
+        // channels, or chats beyond `max_watched_per_channel`), without blocking Graph's webhook
+        // response.
+        if self.broker.has_verified_users() {
+            self.spawn_proactive_member_fanout(conversation, payload, already_sent, delivered == 0);
+        }
         delivered
+    }
+
+    fn spawn_proactive_member_fanout(
+        &self,
+        conversation: String,
+        payload: Bytes,
+        already_sent: HashSet<hallway_relay_protocol::ChannelId>,
+        count_metric: bool,
+    ) {
+        let Ok(permit) = Arc::clone(&self.proactive_sem).try_acquire_owned() else {
+            return;
+        };
+        let cfg = self.cfg.clone();
+        let agent = self.agent.clone();
+        let app_token = Arc::clone(&self.app_token);
+        let conv_members = Arc::clone(&self.conv_members);
+        let broker = Arc::clone(&self.broker);
+        let metrics = Arc::clone(&self.metrics);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let now = Utc::now();
+            let cached = conv_members.lock().ok().and_then(|c| c.get(&conversation).filter(|e| e.expires_at > now).map(|e| e.members.clone()));
+            let members = match cached {
+                Some(entry) => entry,
+                None => {
+                    let Some(token) = get_shared_token(&cfg, &agent, &app_token).await else { return };
+                    let base = cfg.graph_base_url.clone();
+                    let conv_lookup = conversation.clone();
+                    let fetched = tokio::task::spawn_blocking(move || graph_fetch_members(&agent, &base, &token, &conv_lookup)).await.ok().flatten();
+                    store_cached_members(&conv_members, conversation, fetched.clone());
+                    fetched
+                }
+            };
+            let Some(member_ids) = members else { return };
+            let extra = broker.channels_for_users(&member_ids, &already_sent);
+            if extra.is_empty() {
+                return;
+            }
+            let sent = broker.publish_poke_to_channels(&extra, payload);
+            if sent > 0 && count_metric {
+                metrics.tenant_webhooks_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
     }
 }
 
@@ -292,7 +340,8 @@ pub fn spawn(
         agent: agent.clone(),
         app_token: Arc::clone(&app_token),
         jwks: Arc::new(AsyncMutex::new(JwksCache::default())),
-        memberships: Arc::new(StdMutex::new(HashMap::new())),
+        conv_members: Arc::new(StdMutex::new(HashMap::new())),
+        proactive_sem: Arc::new(Semaphore::new(MAX_PROACTIVE_LOOKUPS)),
         hook_token,
         client_state: client_state.clone(),
         cmd_tx,
@@ -535,16 +584,19 @@ fn is_safe_graph_id(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'@'))
 }
 
+fn is_safe_conversation_id(trimmed: &str) -> bool {
+    match trimmed.split_once('/') {
+        Some((team, chan)) => !chan.contains('/') && is_safe_graph_id(team) && is_safe_graph_id(chan),
+        None => is_safe_graph_id(trimmed),
+    }
+}
+
 fn dedup_safe_conversations(conversations: Vec<String>, max_watched: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in conversations {
         let trimmed = raw.trim();
-        let valid = match trimmed.split_once('/') {
-            Some((team, chan)) => !chan.contains('/') && is_safe_graph_id(team) && is_safe_graph_id(chan),
-            None => is_safe_graph_id(trimmed),
-        };
-        if valid && seen.insert(trimmed.to_string()) {
+        if is_safe_conversation_id(trimmed) && seen.insert(trimmed.to_string()) {
             out.push(trimmed.to_string());
             if out.len() >= max_watched {
                 break;
@@ -552,6 +604,20 @@ fn dedup_safe_conversations(conversations: Vec<String>, max_watched: usize) -> V
         }
     }
     out
+}
+
+fn store_cached_members(cache: &Arc<StdMutex<HashMap<String, CachedMembers>>>, conv: String, members: Option<HashSet<String>>) {
+    let now = Utc::now();
+    let ttl = if members.is_some() { MEMBERSHIP_ALLOW_TTL_SECS } else { MEMBERSHIP_DENY_TTL_SECS };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CONVERSATION_CACHE {
+            guard.retain(|_, v| v.expires_at > now);
+            if guard.len() >= MAX_CONVERSATION_CACHE {
+                guard.clear();
+            }
+        }
+        guard.insert(conv, CachedMembers { members, expires_at: now + chrono::Duration::seconds(ttl) });
+    }
 }
 
 #[derive(Deserialize)]
@@ -569,36 +635,33 @@ struct GraphMember {
     user_id: Option<String>,
 }
 
-fn graph_user_is_member(agent: &ureq::Agent, graph_base_url: &str, app_token: &str, user_id: &str, conversation: &str) -> bool {
+fn graph_fetch_members(agent: &ureq::Agent, graph_base_url: &str, app_token: &str, conversation: &str) -> Option<HashSet<String>> {
     let base = graph_base_url.trim_end_matches('/');
     let mut next_url = match conversation.split_once('/') {
         Some((team, chan)) => format!("{base}/teams/{team}/channels/{chan}/members?$select=userId"),
         None => format!("{base}/chats/{conversation}/members?$select=userId"),
     };
     let auth = format!("Bearer {app_token}");
+    let mut members = HashSet::new();
     for _ in 0..MAX_MEMBER_PAGES {
-        let Ok(mut resp) = agent.get(&next_url).header("Authorization", &auth).call() else {
-            return false;
-        };
+        let mut resp = agent.get(&next_url).header("Authorization", &auth).call().ok()?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            return false;
+            return None;
         }
-        let Ok(bytes) = resp.body_mut().with_config().limit(256 * 1024).read_to_vec() else {
-            return false;
-        };
-        let Ok(page) = serde_json::from_slice::<MemberPage>(&bytes) else {
-            return false;
-        };
-        if page.value.iter().any(|m| m.user_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(user_id))) {
-            return true;
+        let bytes = resp.body_mut().with_config().limit(256 * 1024).read_to_vec().ok()?;
+        let page = serde_json::from_slice::<MemberPage>(&bytes).ok()?;
+        for m in page.value {
+            if let Some(id) = m.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                members.insert(id.to_ascii_lowercase());
+            }
         }
         match page.next_link {
             Some(link) if link.starts_with(base) && link != next_url => next_url = link,
-            _ => return false,
+            _ => return Some(members),
         }
     }
-    false
+    Some(members)
 }
 
 #[derive(Deserialize)]
