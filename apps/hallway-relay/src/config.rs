@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use hallway_relay_protocol::wire::MAX_WEBHOOK_BYTES;
-use hallway_relay_protocol::{HookSecret, KeyRing, parse_secret};
+use hallway_relay_protocol::{HookSecret, KeyRing, SIGNING_KEYS_URL, parse_secret};
 use sha2::{Digest, Sha256};
 
 const MIN_CHANNEL_TTL_SECS: u64 = 60;
@@ -37,6 +37,12 @@ pub struct RelayArgs {
     /// Allow unauthenticated channel creation (only safe on private networks or Tailscale).
     #[arg(long, env = "RELAY_ALLOW_UNAUTHENTICATED", default_value_t = false)]
     pub allow_unauthenticated: bool,
+
+    /// Require a valid Microsoft Entra OpenID Connect `id_token` on `POST /v1/channels`
+    /// (multi-tenant; verifies signatures against Microsoft's `common` JWKS for
+    /// `RELAY_ALLOWED_CLIENT_IDS` and scopes per-user channel quotas to `(tid, oid)`).
+    #[arg(long, env = "RELAY_AUTH_ENTRA_OIDC", default_value_t = false)]
+    pub auth_entra_oidc: bool,
 
     /// 32-byte signing secret (64 hex chars or base64) for stateless HMAC hook tokens.
     /// Omit to generate an ephemeral random secret on startup.
@@ -138,8 +144,16 @@ pub struct RelayArgs {
     pub max_watched_per_channel: usize,
 
     /// Comma-separated Entra client application IDs whose OIDC `id_token` audiences are accepted
-    /// in org fan-out mode. Defaults to `RELAY_CLIENT_ID` plus Hallway's built-in client ID.
+    /// in org fan-out or Entra OIDC auth mode. Defaults to `RELAY_CLIENT_ID` (if set) plus
+    /// Hallway's built-in client ID.
     #[arg(long, env = "RELAY_ALLOWED_CLIENT_IDS", value_delimiter = ',')]
+    pub allowed_client_ids: Vec<String>,
+}
+
+/// Optional multi-tenant Microsoft Entra OpenID Connect authentication for `POST /v1/channels`.
+#[derive(Clone, Debug)]
+pub struct EntraOidcConfig {
+    pub jwks_url: String,
     pub allowed_client_ids: Vec<String>,
 }
 
@@ -196,6 +210,7 @@ pub struct RelayConfig {
     pub metrics_addr: Option<SocketAddr>,
     pub tls: Option<TlsPaths>,
     pub org_graph: Option<OrgGraphConfig>,
+    pub entra_oidc: Option<EntraOidcConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,8 +226,8 @@ impl RelayArgs {
     /// Returns a clear operator-facing message if required security or TLS options are invalid.
     pub fn into_config(self) -> Result<RelayConfig, String> {
         let token_hashes: Vec<[u8; 32]> = self.tokens.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).map(hash_token).collect();
-        if token_hashes.is_empty() && !self.allow_unauthenticated {
-            return Err("set RELAY_TOKENS (or --tokens) to authenticate clients, or pass --allow-unauthenticated for private networks".to_string());
+        if token_hashes.is_empty() && !self.allow_unauthenticated && !self.auth_entra_oidc {
+            return Err("set RELAY_TOKENS (or --tokens), enable RELAY_AUTH_ENTRA_OIDC, or pass --allow-unauthenticated for private networks".to_string());
         }
 
         let tls = match (self.tls_cert, self.tls_key) {
@@ -248,6 +263,7 @@ impl RelayArgs {
             self.graph_sub_ttl_minutes,
             &self.allowed_client_ids,
         )?;
+        let entra_oidc = build_entra_oidc(self.auth_entra_oidc, &self.allowed_client_ids);
 
         Ok(RelayConfig {
             listen: self.listen,
@@ -272,8 +288,20 @@ impl RelayArgs {
             metrics_addr: self.metrics_addr,
             tls,
             org_graph,
+            entra_oidc,
         })
     }
+}
+
+fn build_entra_oidc(enabled: bool, allowed_client_ids: &[String]) -> Option<EntraOidcConfig> {
+    if !enabled {
+        return None;
+    }
+    let mut audiences: Vec<String> = allowed_client_ids.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    if audiences.is_empty() {
+        audiences.push(BUILT_IN_HALLWAY_CLIENT_ID.to_string());
+    }
+    Some(EntraOidcConfig { jwks_url: SIGNING_KEYS_URL.to_string(), allowed_client_ids: audiences })
 }
 
 fn build_org_graph(

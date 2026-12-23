@@ -20,3 +20,9 @@ pub use wire::{
     CreateChannelRequest, CreateChannelResponse, GraphEncryptedContent, GraphNotification, GraphNotificationEnvelope, GraphResourceData,
     PROTOCOL_VERSION, PokePayload, ReconnectPayload, RenewChannelResponse, ResyncPayload, WatchConversationsRequest, parse_graph_conversation_id,
 };
+
+/// Default hosted zero-knowledge multi-tenant Hallway relay (`docs/relay.md`).
+///
+/// Authenticated via each signed-in user's Microsoft Entra OpenID Connect `id_token` (no shared
+/// bearer token needed). Users can override this with a self-hosted relay or disable it cleanly.
+pub const DEFAULT_RELAY_URL: &str = "https://hallway-relay.fly.dev";

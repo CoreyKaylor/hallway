@@ -1,9 +1,10 @@
 # Privacy Statement & Local Data Deletion
 
-Hallway is an open-source, client-only Microsoft Teams client built on Microsoft Graph. There is
-**no Hallway developer backend, no analytics, and no telemetry**. Your account data stays between
-your device and Microsoft (plus any third-party sites you preview or self-hosted webhook relay you
-explicitly configure).
+Hallway is an open-source Microsoft Teams client built on Microsoft Graph. There is **no analytics
+and no telemetry**. By default, Hallway connects to a lightweight, zero-knowledge webhook relay
+(`https://hallway-relay.fly.dev`) for sub-second push notifications; you can switch to your own
+self-hosted relay or disable it at any time so all traffic stays strictly between your device and
+Microsoft (plus any third-party sites you preview).
 
 ## What Hallway reads from Microsoft Graph
 
@@ -61,20 +62,23 @@ to the linked website from your device without Microsoft tokens and with strict 
 this off anytime in **Settings → Privacy & Cache** or with `[previews] external = false` in
 `config.toml`. (External previews are always off in the web build.)
 
-## Self-hosted webhook relay (`hallway-relay`)
+## Webhook relay (`hallway-relay`)
 
-Configuring a webhook relay is completely optional (off by default):
+By default, Hallway uses the hosted zero-knowledge relay at `https://hallway-relay.fly.dev` (which
+you can override with a self-hosted relay or disable anytime via **Settings → Account → Disable
+relay**, `[relay] url = ""` in `config.toml`, `HALLWAY_RELAY_URL=off`, or `?relay=off` on web):
 
-- Hallway **never sends Microsoft Graph access or refresh tokens** to a relay. In org fan-out mode,
-  clients send their signed Microsoft Entra OpenID Connect `id_token` (which proves user identity
-  only and grants zero Graph API access) so the relay can verify chat and channel membership before
-  delivering `poke` events.
-- In delegated mode (`includeResourceData: true`), Microsoft Graph encrypts notification payloads
-  to an ephemeral RSA key generated in your client's memory; the relay forwards opaque ciphertext
-  only and cannot read message bodies or presence states.
-- In organization fan-out mode (`includeResourceData: false`), the relay receives only opaque
-  conversation IDs and change types from Microsoft Graph and forwards lightweight `poke` signals;
-  your client fetches message content directly from Microsoft Graph using your own delegated token.
+- Hallway **never sends Microsoft Graph access or refresh tokens** to a relay. On the default
+  relay (and in org fan-out mode), clients send their signed Microsoft Entra OpenID Connect
+  `id_token` (which proves user identity only and grants zero Graph API access) so the relay can
+  authenticate signed-in Hallway users and enforce per-user channel quotas.
+- In delegated mode (`includeResourceData: true`, used by the default relay), Microsoft Graph
+  encrypts notification payloads to an ephemeral RSA key generated in your client's memory; the
+  relay forwards opaque ciphertext only and cannot read message bodies or presence states.
+- In organization fan-out mode (`includeResourceData: false`, self-hosted), the relay receives only
+  opaque conversation IDs and change types from Microsoft Graph and forwards lightweight `poke`
+  signals; your client fetches message content directly from Microsoft Graph using your own
+  delegated token.
 - As with any server you connect to, a relay operator can observe connection metadata (IP address,
   timestamps, and in org fan-out mode the list of conversation IDs you watch).
 

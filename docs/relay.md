@@ -31,20 +31,23 @@ a tenant restricts a delegated subscription.
   (`version || key_id || channel_id || expires_unix || hmac_sha256[..16]`). The relay validates
   both Graph's `?validationToken=` handshake and webhook POSTs in constant time without a database
   lookup, rejecting unknown or expired hooks with `404`.
-- **Per-channel stream secrets & key rotation.** Creating a channel (`POST /v1/channels`) requires a
-  bearer token from `RELAY_TOKENS` (unless `--allow-unauthenticated` is set for private networks or
-  Tailscale). The relay returns a random 256-bit `stream_token` scoped strictly to that channel for
-  SSE streaming, renewal, and deletion. To rotate `RELAY_SECRET` without dropping active webhooks,
-  move the old value to `RELAY_PREVIOUS_SECRET`, set the new value in `RELAY_SECRET`, and bump
-  `RELAY_KEY_ID` (with `RELAY_PREVIOUS_KEY_ID` set to the old id; if key ids are left at defaults,
-  verification still falls back to `RELAY_PREVIOUS_SECRET`). Once all prior channels have expired or
-  renewed, unset `RELAY_PREVIOUS_SECRET`.
+- **Per-channel stream secrets, Entra OIDC auth & key rotation.** Creating a channel
+  (`POST /v1/channels`) authenticates clients either with a bearer token from `RELAY_TOKENS`, with a
+  signed Microsoft Entra OpenID Connect `id_token` across any tenant (`RELAY_AUTH_ENTRA_OIDC=true`,
+  verified against Microsoft's `common` JWKS for `RELAY_ALLOWED_CLIENT_IDS` with per-user quotas
+  keyed on `(tid, oid)`), or via `--allow-unauthenticated` on private networks/Tailscale. The relay
+  returns a random 256-bit `stream_token` scoped strictly to that channel for SSE streaming,
+  renewal, and deletion. To rotate `RELAY_SECRET` without dropping active webhooks, move the old
+  value to `RELAY_PREVIOUS_SECRET`, set the new value in `RELAY_SECRET`, and bump `RELAY_KEY_ID`
+  (with `RELAY_PREVIOUS_KEY_ID` set to the old id; if key ids are left at defaults, verification
+  still falls back to `RELAY_PREVIOUS_SECRET`). Once all prior channels have expired or renewed,
+  unset `RELAY_PREVIOUS_SECRET`.
 
 ## Wire protocol (`crates/relay-protocol`)
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /v1/channels` | `Bearer <RELAY_TOKEN>` (optional when unauthenticated mode is enabled) | Register a channel; returns `channelId`, `hookToken`, `hookUrl`, `streamUrl`, `streamToken`, `expiresAt`, `orgFanout`. |
+| `POST /v1/channels` | `Bearer <RELAY_TOKEN>`, Entra `id_token` (`RELAY_AUTH_ENTRA_OIDC`), or unauthenticated | Register a channel; returns `channelId`, `hookToken`, `hookUrl`, `streamUrl`, `streamToken`, `expiresAt`, `orgFanout`. |
 | `POST /v1/channels/{id}/renew` | `Bearer <streamToken>` | Extend channel expiry and mint a fresh `hookToken` without dropping the SSE stream. |
 | `PUT /v1/channels/{id}/watch` | `Bearer <streamToken>` | Register canonical conversation IDs (`chat_id` or `team_id/channel_id`) to receive org fan-out `poke` events for. |
 | `DELETE /v1/channels/{id}` | `Bearer <streamToken>` | Tear down the channel and free memory immediately. |
@@ -115,7 +118,12 @@ Ready-to-use deployment templates live in `deploy/relay/`:
 
 ## Client configuration
 
-In `config.toml` (or via the `relay.set` command / Settings):
+By default, Hallway connects to the hosted multi-tenant zero-knowledge relay at
+`https://hallway-relay.fly.dev` (authenticated automatically with your Microsoft Entra OpenID
+Connect `id_token`; no bearer token required).
+
+To point Hallway at your own self-hosted relay in `config.toml` (or via the `relay.set` command /
+Settings):
 
 ```toml
 [relay]
@@ -124,7 +132,9 @@ url = "https://relay.example.com"
 # HALLWAY_RELAY_TOKEN in the environment, or set `token = "..."` here for headless hosts.
 ```
 
-Unset `url` (the default) keeps Hallway in manual-refresh (`F5`) and debounced on-open refresh mode with no background Teams API polling.
+To disable the relay and stay in manual-refresh (`F5`) and debounced on-open refresh mode with no
+background Teams API polling, click **Disable relay** in Settings, set `url = ""` under `[relay]`
+in `config.toml`, or pass `HALLWAY_RELAY_URL=off` (or `?relay=off` on the web build).
 
 ## Graph subscription behaviour and limits
 

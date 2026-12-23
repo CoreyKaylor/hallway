@@ -291,3 +291,23 @@ fn failed_save_is_retried_and_persisted_once_config_is_writable_again() {
     assert_eq!(reopened.prefs().appearance.theme.as_deref(), Some("dracula"), "pending theme lands on disk once retry succeeds");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn relay_defaults_to_hosted_url_and_disable_or_override_persists_across_restarts() {
+    let dir = folder("relay-default");
+    let (mut settings, problems) = Settings::open_in(Location::Dir(dir.clone()));
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(settings.prefs().relay.effective_url(), Some(hallway_settings::DEFAULT_RELAY_URL));
+
+    // Explicitly disabling writes `url = ""` so restarts do not re-enable the default relay.
+    settings.set_relay_url(None).unwrap();
+    let (reopened_off, _) = Settings::open_in(Location::Dir(dir.clone()));
+    assert_eq!(reopened_off.prefs().relay.effective_url(), None);
+
+    // Setting a custom self-hosted URL overrides the default across restarts.
+    let mut settings = reopened_off;
+    settings.set_relay_url(Some("https://relay.example.com".into())).unwrap();
+    let (reopened_custom, _) = Settings::open_in(Location::Dir(dir.clone()));
+    assert_eq!(reopened_custom.prefs().relay.effective_url(), Some("https://relay.example.com"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

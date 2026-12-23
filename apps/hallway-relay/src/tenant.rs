@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use hallway_relay_protocol::{
-    GraphNotification, GraphNotificationEnvelope, PokePayload, SigningKeys, ValidationError, VerifiedIdentity, parse_graph_conversation_id,
+    GraphNotification, GraphNotificationEnvelope, PokePayload, ValidationError, VerifiedIdentity, parse_graph_conversation_id,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -29,12 +29,11 @@ use tracing::{info, warn};
 use crate::broker::Broker;
 use crate::config::OrgGraphConfig;
 use crate::metrics::Metrics;
+use crate::oidc::OidcVerifier;
 
 const RESOURCES: [&str; 2] = ["/chats/getAllMessages", "/teams/getAllMessages"];
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
 const LOOP_TICK_SECS: u64 = 30;
-const JWKS_MAX_AGE_HOURS: i64 = 24;
-const JWKS_RETRY_MINUTES: i64 = 5;
 const MEMBERSHIP_ALLOW_TTL_SECS: i64 = 300;
 const MEMBERSHIP_DENY_TTL_SECS: i64 = 60;
 const MAX_CONVERSATION_CACHE: usize = 20_000;
@@ -47,13 +46,6 @@ enum TenantCmd {
     Renew { sub_id: String },
     Recreate { sub_id: String },
     Shutdown { done: tokio::sync::oneshot::Sender<()> },
-}
-
-#[derive(Default)]
-struct JwksCache {
-    keys: Option<SigningKeys>,
-    fetched_at: Option<DateTime<Utc>>,
-    attempted_at: Option<DateTime<Utc>>,
 }
 
 struct CachedMembers {
@@ -70,7 +62,7 @@ pub struct TenantHandle {
     cfg: OrgGraphConfig,
     agent: ureq::Agent,
     app_token: Arc<AsyncMutex<Option<CachedToken>>>,
-    jwks: Arc<AsyncMutex<JwksCache>>,
+    oidc: OidcVerifier,
     conv_members: Arc<StdMutex<HashMap<String, CachedMembers>>>,
     proactive_sem: Arc<Semaphore>,
     hook_token: String,
@@ -93,15 +85,7 @@ impl TenantHandle {
     /// Returns [`ValidationError`] if the token is invalid, expired, for another tenant/audience,
     /// or cannot be verified because signing keys could not be fetched.
     pub async fn verify_identity(&self, token: &str) -> Result<VerifiedIdentity, ValidationError> {
-        let now = Utc::now();
-        let keys = self.load_jwks(false).await.ok_or(ValidationError::UnknownKey)?;
-        match keys.verify_user_identity(token, &self.cfg.allowed_client_ids, &self.cfg.tenant_id, now) {
-            Err(ValidationError::UnknownKey) => {
-                let refreshed = self.load_jwks(true).await.ok_or(ValidationError::UnknownKey)?;
-                refreshed.verify_user_identity(token, &self.cfg.allowed_client_ids, &self.cfg.tenant_id, Utc::now())
-            }
-            other => other,
-        }
+        self.oidc.verify_identity(token).await
     }
 
     /// Filter `conversations` down to only those that `user_id` is verified to be a member of in
@@ -158,30 +142,6 @@ impl TenantHandle {
             }
         }
         allowed
-    }
-
-    async fn load_jwks(&self, force_unknown_key: bool) -> Option<SigningKeys> {
-        let mut cache = self.jwks.lock().await;
-        let now = Utc::now();
-        let stale = cache.fetched_at.is_none_or(|t| now - t >= chrono::Duration::hours(JWKS_MAX_AGE_HOURS));
-        let recently_tried = cache.attempted_at.is_some_and(|t| now - t < chrono::Duration::minutes(JWKS_RETRY_MINUTES));
-        if (!stale && !force_unknown_key) || (recently_tried && cache.keys.is_some()) {
-            return cache.keys.clone();
-        }
-        if recently_tried && force_unknown_key {
-            return cache.keys.clone();
-        }
-        cache.attempted_at = Some(now);
-        let agent = self.agent.clone();
-        let url = self.cfg.jwks_url.clone();
-        let fetched = tokio::task::spawn_blocking(move || fetch_jwks(&agent, &url)).await;
-        if let Ok(Ok(keys)) = fetched
-            && !keys.is_empty()
-        {
-            cache.keys = Some(keys);
-            cache.fetched_at = Some(Utc::now());
-        }
-        cache.keys.clone()
     }
 
     /// Process a validated Graph change-notification / lifecycle-notification JSON payload.
@@ -335,11 +295,17 @@ pub fn spawn(
         .into();
     let app_token = Arc::new(AsyncMutex::new(None));
 
+    let oidc = OidcVerifier::with_agent(
+        cfg.jwks_url.clone(),
+        cfg.allowed_client_ids.clone(),
+        Some(cfg.tenant_id.clone()),
+        agent.clone(),
+    );
     let handle = Arc::new(TenantHandle {
         cfg: cfg.clone(),
         agent: agent.clone(),
         app_token: Arc::clone(&app_token),
-        jwks: Arc::new(AsyncMutex::new(JwksCache::default())),
+        oidc,
         conv_members: Arc::new(StdMutex::new(HashMap::new())),
         proactive_sem: Arc::new(Semaphore::new(MAX_PROACTIVE_LOOKUPS)),
         hook_token,
@@ -562,17 +528,6 @@ async fn get_shared_token(cfg: &OrgGraphConfig, agent: &ureq::Agent, cache: &Arc
             None
         }
     }
-}
-
-fn fetch_jwks(agent: &ureq::Agent, url: &str) -> Result<SigningKeys, String> {
-    let mut resp = agent.get(url).call().map_err(|e| format!("jwks GET failed: {e}"))?;
-    let status = resp.status().as_u16();
-    let bytes = resp.body_mut().with_config().limit(256 * 1024).read_to_vec().map_err(|e| e.to_string())?;
-    if !(200..300).contains(&status) {
-        return Err(format!("jwks endpoint returned HTTP {status}"));
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
-    SigningKeys::parse(text).map_err(|e| format!("invalid jwks: {e}"))
 }
 
 fn is_safe_graph_id(s: &str) -> bool {

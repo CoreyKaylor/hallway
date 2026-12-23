@@ -39,7 +39,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
 
 /// Maximum JSON body accepted on `POST /v1/channels` and `POST /v1/channels/{id}/renew`.
-const MAX_CONTROL_BODY_BYTES: usize = 4 * 1024;
+const MAX_CONTROL_BODY_BYTES: usize = 16 * 1024;
 /// Maximum JSON body accepted on `PUT /v1/channels/{id}/watch`.
 const MAX_WATCH_BODY_BYTES: usize = 64 * 1024;
 /// Upper bound for completing a TLS handshake before closing a stalled socket.
@@ -52,6 +52,7 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 use crate::broker::{Broker, BrokerError, BrokerEvent, InMemoryBroker, InMemoryBrokerConfig, PublishOutcome, ReplayPlan};
 use crate::config::{RelayConfig, TlsPaths, clamp_ttl, hash_token};
 use crate::metrics::Metrics;
+use crate::oidc::OidcVerifier;
 use crate::tenant::TenantHandle;
 
 /// Shared server state passed to axum handlers.
@@ -59,6 +60,7 @@ pub struct AppState {
     pub config: RelayConfig,
     pub broker: Arc<dyn Broker>,
     pub metrics: Arc<Metrics>,
+    pub oidc: Option<Arc<OidcVerifier>>,
     pub tenant: std::sync::RwLock<Option<Arc<TenantHandle>>>,
 }
 
@@ -77,7 +79,11 @@ impl AppState {
             },
             Arc::clone(&metrics),
         ));
-        Arc::new(Self { config, broker, metrics, tenant: std::sync::RwLock::new(None) })
+        let oidc = config
+            .entra_oidc
+            .as_ref()
+            .map(|c| Arc::new(OidcVerifier::new(c.jwks_url.clone(), c.allowed_client_ids.clone(), None)));
+        Arc::new(Self { config, broker, metrics, oidc, tenant: std::sync::RwLock::new(None) })
     }
 }
 
@@ -169,7 +175,8 @@ where
     let app = build_router(Arc::clone(&state));
     let protocol = if tls_acceptor.is_some() { "https" } else { "http" };
     let org_fanout = state.config.org_graph.is_some();
-    info!(%local_addr, public_url = %state.config.public_url, protocol, org_fanout, "hallway-relay listening");
+    let auth_entra_oidc = state.oidc.is_some();
+    info!(%local_addr, public_url = %state.config.public_url, protocol, org_fanout, auth_entra_oidc, "hallway-relay listening");
 
     let shutdown_rx = spawn_shutdown_watcher(Arc::clone(&state.broker), shutdown);
     accept_loop(listener, app, tls_acceptor, state.config.max_connections, shutdown_rx).await;
@@ -332,18 +339,46 @@ async fn read_body_limited(body: Body, limit: usize) -> Result<Bytes, StatusCode
     }
 }
 
+async fn verify_channel_identity(
+    state: &AppState,
+    token_owner: Option<[u8; 32]>,
+    req: &CreateChannelRequest,
+) -> Result<(Option<[u8; 32]>, Option<String>), StatusCode> {
+    // In org fan-out mode, require a signed Microsoft Entra OIDC `id_token` for this tenant so
+    // every channel is bound to a verified user ID before `PUT /watch` can subscribe to pokes.
+    if let Some(tenant_handle) = state.tenant.read().ok().and_then(|g| g.clone()) {
+        let id_tok = req.identity_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or(StatusCode::UNAUTHORIZED)?;
+        let identity = tenant_handle.verify_identity(id_tok).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
+        let owner = token_owner.or_else(|| Some(entra_owner_hash(&identity)));
+        return Ok((owner, Some(identity.user_id)));
+    }
+    // In multi-tenant Entra OIDC mode, require a valid Microsoft Entra `id_token` from any tenant
+    // and scope per-user channel quotas to `(tid, oid)`.
+    if let Some(oidc) = &state.oidc {
+        let id_tok = req.identity_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or(StatusCode::UNAUTHORIZED)?;
+        let identity = oidc.verify_identity(id_tok).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
+        return Ok((Some(entra_owner_hash(&identity)), None));
+    }
+    Ok((token_owner, None))
+}
+
+fn entra_owner_hash(identity: &hallway_relay_protocol::VerifiedIdentity) -> [u8; 32] {
+    hash_token(&format!("entra:{}:{}", identity.tenant_id.to_ascii_lowercase(), identity.user_id.to_ascii_lowercase()))
+}
+
 async fn create_channel(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<CreateChannelResponse>), StatusCode> {
-    let owner_hash = authorize_client(&state.config, &headers)?;
+    let token_owner = authorize_client(&state.config, &headers)?;
     let bytes = read_body_limited(body, MAX_CONTROL_BODY_BYTES).await?;
     let req: CreateChannelRequest = if trim_ascii_whitespace(&bytes).is_empty() {
         CreateChannelRequest::default()
     } else {
         serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?
     };
+    let (owner_hash, verified_user) = verify_channel_identity(&state, token_owner, &req).await?;
     let ttl = clamp_ttl(req.ttl_seconds, state.config.default_channel_ttl);
     let expires_at = Utc::now() + chrono::Duration::seconds(ttl.as_secs() as i64);
 
@@ -351,17 +386,6 @@ async fn create_channel(
     let mut stream_secret = [0u8; 32];
     getrandom::fill(&mut cid_bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     getrandom::fill(&mut stream_secret).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // In org fan-out mode, require a signed Microsoft Entra OIDC `id_token` so every channel is
-    // bound to a verified tenant user ID before `PUT /watch` can subscribe to conversation pokes.
-    let tenant = state.tenant.read().ok().and_then(|g| g.clone());
-    let verified_user = if let Some(tenant_handle) = tenant {
-        let id_tok = req.identity_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or(StatusCode::UNAUTHORIZED)?;
-        let identity = tenant_handle.verify_identity(id_tok).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
-        Some(identity.user_id)
-    } else {
-        None
-    };
 
     let channel_id = ChannelId::from_bytes(cid_bytes);
     let stream_token = URL_SAFE_NO_PAD.encode(stream_secret);
@@ -669,7 +693,7 @@ async fn graph_webhook(
 }
 
 fn authorize_client(config: &RelayConfig, headers: &HeaderMap) -> Result<Option<[u8; 32]>, StatusCode> {
-    if config.allow_unauthenticated && config.token_hashes.is_empty() {
+    if config.token_hashes.is_empty() && (config.allow_unauthenticated || config.entra_oidc.is_some()) {
         return Ok(None);
     }
     let Some(candidate) = bearer_hash(headers) else {

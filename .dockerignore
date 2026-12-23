@@ -1,0 +1,12 @@
+# Exclude build artifacts, VCS metadata, and non-Rust assets from Docker build context.
+target/
+.git/
+out/
+plan/
+docs/
+packaging/
+scenarios/
+journeys/
+.claude/
+.cursor/
+*.log

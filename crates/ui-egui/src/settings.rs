@@ -1110,7 +1110,7 @@ fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, th
     ui.add(
         egui::Label::new(
             RichText::new(
-                "Optional self-hosted hallway-relay for sub-second push delivery. Microsoft Graph encrypts payloads end-to-end to this client; the relay never sees your Microsoft token or message text.",
+                "Uses hallway-relay for sub-second push delivery (default: https://hallway-relay.fly.dev, or your own self-hosted relay). Microsoft Graph encrypts payloads end-to-end to this client; the relay never sees your Microsoft Graph access token or message text.",
             )
             .size(SMALL)
             .color(theme.muted),
@@ -1123,7 +1123,7 @@ fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, th
     let url_edit = ui.add(
         egui::TextEdit::singleline(&mut form.relay_url)
             .desired_width(ui.available_width().min(380.0))
-            .hint_text("https://relay.example.com (blank = manual F5 / on-open)"),
+            .hint_text("https://hallway-relay.fly.dev (blank = manual F5 / on-open)"),
     );
     url_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Relay URL"));
 
@@ -1132,7 +1132,7 @@ fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, th
     let token_hint = if view.account.relay_has_token {
         "Saved in OS keychain (leave blank to keep)"
     } else {
-        "Leave blank if relay allows private network access"
+        "Leave blank for default relay (uses Microsoft sign-in)"
     };
     let token_edit =
         ui.add(egui::TextEdit::singleline(&mut form.relay_token).password(true).desired_width(ui.available_width().min(380.0)).hint_text(token_hint));

@@ -1,7 +1,7 @@
-# Fly.io deployment for hallway-relay.
-# Set secrets before deploying:
-#   fly secrets set RELAY_TOKENS="$(openssl rand -base64 32)" RELAY_SECRET="$(openssl rand -hex 32)"
-#   fly deploy --config deploy/relay/fly.toml --dockerfile deploy/relay/Dockerfile
+# Fly.io deployment for hallway-relay (multi-tenant Entra OIDC mode).
+# Set the HMAC signing secret before deploying:
+#   openssl rand -hex 32 | awk '{print "RELAY_SECRET="$1}' | flyctl secrets import --app hallway-relay --stage
+#   flyctl deploy --ha=false --config deploy/relay/fly.toml --dockerfile deploy/relay/Dockerfile
 
 app = "hallway-relay"
 primary_region = "iad"
@@ -9,6 +9,11 @@ primary_region = "iad"
 [env]
   RELAY_LISTEN = "0.0.0.0:8080"
   RELAY_PUBLIC_URL = "https://hallway-relay.fly.dev"
+  RELAY_AUTH_ENTRA_OIDC = "true"
+  RELAY_CORS_ORIGINS = "*"
+  RELAY_MAX_CHANNELS = "4000"
+  RELAY_MAX_CHANNELS_PER_TOKEN = "10"
+  RELAY_RING_MAX_BYTES = "65536"
   RUST_LOG = "info"
 
 [http_service]

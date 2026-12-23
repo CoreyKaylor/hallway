@@ -181,7 +181,28 @@ impl SigningKeys {
     ) -> Result<VerifiedIdentity, ValidationError> {
         let (claims_b64, key) = self.verify_signature(token)?;
         let claims: IdentityClaims = part(claims_b64)?;
-        check_identity_claims(&claims, key, allowed_audiences, tenant, now)
+        check_identity_claims(&claims, key, allowed_audiences, Some(tenant), now)
+    }
+
+    /// Verify a client's Microsoft Entra OpenID Connect `id_token` from **any** Microsoft Entra
+    /// tenant for one of `allowed_audiences`, returning the verified `(tid, oid)` identity.
+    ///
+    /// Intended for multi-tenant relays authenticating Hallway users against Microsoft's `common`
+    /// JWKS endpoint ([`SIGNING_KEYS_URL`]). The token's `iss` claim must still match its own
+    /// `tid` claim and the signing key's issuer template.
+    ///
+    /// # Errors
+    /// Returns the first validation failure if the signature, expiry, tenant claim, issuer,
+    /// audience, or `oid` claim is invalid.
+    pub fn verify_user_identity_any_tenant(
+        &self,
+        token: &str,
+        allowed_audiences: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<VerifiedIdentity, ValidationError> {
+        let (claims_b64, key) = self.verify_signature(token)?;
+        let claims: IdentityClaims = part(claims_b64)?;
+        check_identity_claims(&claims, key, allowed_audiences, None, now)
     }
 
     fn verify(&self, token: &str, app_id: &str, tenant: &str, now: DateTime<Utc>) -> Result<(), ValidationError> {
@@ -212,7 +233,7 @@ fn check_identity_claims(
     c: &IdentityClaims,
     key: &SigningKey,
     allowed_audiences: &[String],
-    tenant: &str,
+    expected_tenant: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<VerifiedIdentity, ValidationError> {
     let now_ts = now.timestamp();
@@ -223,10 +244,16 @@ fn check_identity_claims(
     if allowed_audiences.is_empty() || !allowed_audiences.iter().any(|a| !a.is_empty() && c.aud.eq_ignore_ascii_case(a)) {
         return Err(ValidationError::WrongAudience);
     }
-    if tenant.is_empty() || !c.tid.eq_ignore_ascii_case(tenant) {
+    let tid = c.tid.trim();
+    if tid.is_empty() || tid.len() > 128 || !tid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(ValidationError::WrongTenant);
     }
-    let tid_lower = c.tid.to_ascii_lowercase();
+    if let Some(tenant) = expected_tenant
+        && (tenant.is_empty() || !tid.eq_ignore_ascii_case(tenant))
+    {
+        return Err(ValidationError::WrongTenant);
+    }
+    let tid_lower = tid.to_ascii_lowercase();
     let expected_issuer = match c.ver.as_deref().unwrap_or("2.0") {
         "1.0" => format!("https://sts.windows.net/{tid_lower}/"),
         "2.0" => format!("https://login.microsoftonline.com/{tid_lower}/v2.0"),
@@ -248,7 +275,7 @@ fn check_identity_claims(
         return Err(ValidationError::MissingSubject);
     };
     let expires_at = Utc.timestamp_opt(c.exp, 0).single().ok_or(ValidationError::Malformed)?;
-    Ok(VerifiedIdentity { user_id: user_id.to_string(), tenant_id: c.tid.clone(), audience: c.aud.clone(), expires_at })
+    Ok(VerifiedIdentity { user_id: user_id.to_string(), tenant_id: tid.to_string(), audience: c.aud.clone(), expires_at })
 }
 
 fn check_claims(c: &Claims, key: &SigningKey, app_id: &str, tenant: &str, now: DateTime<Utc>) -> Result<(), ValidationError> {
@@ -519,5 +546,35 @@ mod tests {
         assert_eq!(keys.verify_user_identity(&ms.sign(&no_oid).expect("sign"), &allowed, TENANT, now()), Err(ValidationError::MissingSubject));
         no_oid["oid"] = Value::Null;
         assert_eq!(keys.verify_user_identity(&ms.sign(&no_oid).expect("sign"), &allowed, TENANT, now()), Err(ValidationError::MissingSubject));
+    }
+
+    #[test]
+    fn verifies_multi_tenant_user_identity_and_rejects_mismatched_issuer_or_bad_tenant() {
+        let ms = issuer();
+        let keys = SigningKeys::parse(&ms.jwks()).expect("jwks");
+        let allowed = vec![APP.to_string()];
+
+        let tenant_a = "11111111-1111-1111-1111-111111111111";
+        let tenant_b = "22222222-2222-2222-2222-222222222222";
+        let tok_a = ms.sign(&TestIssuer::user_claims(APP, tenant_a, "user-a", now())).expect("sign a");
+        let tok_b = ms.sign(&TestIssuer::user_claims(APP, tenant_b, "user-b", now())).expect("sign b");
+
+        let id_a = keys.verify_user_identity_any_tenant(&tok_a, &allowed, now()).expect("tenant a");
+        assert_eq!(id_a.tenant_id, tenant_a);
+        assert_eq!(id_a.user_id, "user-a");
+        let id_b = keys.verify_user_identity_any_tenant(&tok_b, &allowed, now()).expect("tenant b");
+        assert_eq!(id_b.tenant_id, tenant_b);
+        assert_eq!(id_b.user_id, "user-b");
+
+        // Issuer claiming a different tenant than `tid` is rejected.
+        let mut mismatch = TestIssuer::user_claims(APP, tenant_a, "user-a", now());
+        mismatch["iss"] = json!(format!("https://login.microsoftonline.com/{tenant_b}/v2.0"));
+        assert_eq!(keys.verify_user_identity_any_tenant(&ms.sign(&mismatch).expect("sign"), &allowed, now()), Err(ValidationError::WrongIssuer));
+
+        // Malformed / empty tenant ID is rejected.
+        let mut bad_tid = TestIssuer::user_claims(APP, "../evil", "user-a", now());
+        assert_eq!(keys.verify_user_identity_any_tenant(&ms.sign(&bad_tid).expect("sign"), &allowed, now()), Err(ValidationError::WrongTenant));
+        bad_tid["tid"] = json!("");
+        assert_eq!(keys.verify_user_identity_any_tenant(&ms.sign(&bad_tid).expect("sign"), &allowed, now()), Err(ValidationError::WrongTenant));
     }
 }

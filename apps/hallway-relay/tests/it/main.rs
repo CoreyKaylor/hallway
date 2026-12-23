@@ -74,6 +74,7 @@ fn test_config(tokens: &[&str], ring_capacity: usize, hook_burst: u32) -> RelayC
         metrics_addr: None,
         tls: None,
         org_graph: None,
+        entra_oidc: None,
     }
 }
 
@@ -797,4 +798,70 @@ async fn enforces_per_token_channel_quota_and_rejects_unauthenticated_before_bod
 
     relay.stop().await;
     check.expect("quota and pre-auth check");
+}
+
+#[tokio::test]
+async fn multi_tenant_entra_oidc_auth_and_per_user_quota() {
+    use axum::Router;
+    use axum::routing::get;
+    use hallway_relay::config::EntraOidcConfig;
+    use hallway_relay_protocol::CreateChannelRequest;
+    use hallway_relay_protocol::validation::TestIssuer;
+
+    let issuer = TestIssuer::new([0x33; 32], "common-kid-1").expect("issuer");
+    let rogue = TestIssuer::new([0x44; 32], "common-kid-1").expect("rogue");
+    let jwks = issuer.jwks();
+
+    let jwks_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind jwks");
+    let jwks_addr = jwks_listener.local_addr().expect("jwks addr");
+    let jwks_app = Router::new().route("/common/discovery/v2.0/keys", get(move || std::future::ready(jwks.clone())));
+    let jwks_task = tokio::spawn(async move {
+        let _ = axum::serve(jwks_listener, jwks_app).await;
+    });
+
+    let app_id = "4723e714-8e6b-4f5b-bd99-78215015d82c";
+    let now = Utc::now();
+    let user_a_t1 = issuer.sign(&TestIssuer::user_claims(app_id, "11111111-1111-1111-1111-111111111111", "oid-alice", now)).expect("sign a");
+    let user_b_t2 = issuer.sign(&TestIssuer::user_claims(app_id, "22222222-2222-2222-2222-222222222222", "oid-bob", now)).expect("sign b");
+    let wrong_aud = issuer.sign(&TestIssuer::user_claims("other-app-id", "11111111-1111-1111-1111-111111111111", "oid-alice", now)).expect("sign aud");
+    let forged = rogue.sign(&TestIssuer::user_claims(app_id, "11111111-1111-1111-1111-111111111111", "oid-alice", now)).expect("sign forged");
+
+    let mut cfg = test_config(&[], 8, 50);
+    cfg.allow_unauthenticated = false;
+    cfg.max_channels_per_token = 2;
+    cfg.entra_oidc = Some(EntraOidcConfig {
+        jwks_url: format!("http://{jwks_addr}/common/discovery/v2.0/keys"),
+        allowed_client_ids: vec![app_id.into()],
+    });
+    let relay = RunningRelay::start(cfg).await;
+    let base_url = relay.url("");
+
+    let check = tokio::task::spawn_blocking(move || {
+        let agent = http_agent();
+        let register = |id_token: Option<String>| {
+            let body = serde_json::to_string(&CreateChannelRequest { ttl_seconds: None, identity_token: id_token }).expect("json");
+            agent.post(format!("{base_url}/v1/channels")).header("Content-Type", "application/json").send(body.as_str()).expect("post")
+        };
+
+        // Missing, forged, or wrong-audience tokens are rejected with 401 (no bearer token needed).
+        for bad in [None, Some(forged), Some(wrong_aud)] {
+            assert_eq!(register(bad).status().as_u16(), 401);
+        }
+
+        // User A in Tenant 1 can open up to its per-user quota (2), then gets 429.
+        let mut resp_a1 = register(Some(user_a_t1.clone()));
+        assert_eq!(resp_a1.status().as_u16(), 201);
+        let ch_a1: CreateChannelResponse = serde_json::from_slice(&resp_a1.body_mut().read_to_vec().unwrap()).unwrap();
+        assert!(!ch_a1.org_fanout, "delegated multi-tenant mode must not advertise orgFanout");
+        assert_eq!(register(Some(user_a_t1.clone())).status().as_u16(), 201);
+        assert_eq!(register(Some(user_a_t1)).status().as_u16(), 429, "per-user quota enforced for (tid, oid)");
+
+        // User B in a completely different Entra tenant succeeds with an independent quota.
+        assert_eq!(register(Some(user_b_t2)).status().as_u16(), 201);
+    })
+    .await;
+
+    relay.stop().await;
+    jwks_task.abort();
+    check.expect("multi-tenant OIDC check");
 }

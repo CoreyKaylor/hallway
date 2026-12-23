@@ -207,7 +207,16 @@ impl AccountManager {
     }
 
     fn resolve_relay(&self) -> Option<RelayClientConfig> {
-        let raw_url = std::env::var("HALLWAY_RELAY_URL").ok().filter(|s| !s.trim().is_empty()).or_else(|| self.settings.prefs().relay.url.clone())?;
+        let raw_url = match std::env::var("HALLWAY_RELAY_URL") {
+            Ok(v) => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                    return None;
+                }
+                trimmed.to_string()
+            }
+            Err(_) => self.settings.prefs().relay.effective_url()?.to_string(),
+        };
         let url = hallway_net::validate_relay_url(&raw_url).ok()?;
         let token = std::env::var("HALLWAY_RELAY_TOKEN")
             .ok()

@@ -26,6 +26,7 @@ use hallway_http::{Method, Request, Response, Ticket, Transport};
 use hallway_model::Clock;
 use hallway_provider::{Network, Provider};
 
+pub use hallway_relay_protocol::DEFAULT_RELAY_URL;
 pub use previews::{WEB_IMAGE_PREFIX, WebPreviewProvider, check_public_url, is_public_ip, parse_html, resolve_url};
 pub use relay::{NativeRelayFeed, RelayClientConfig, RelayKeychain, WakeCallback, validate_relay_url};
 pub use signin::{SignIn, SignInHandle, SignInUpdate, open_browser, open_url, sign_in_browser, sign_in_device_code};

@@ -13,6 +13,8 @@
 pub mod manager;
 pub mod saved;
 
+pub use hallway_net::DEFAULT_RELAY_URL;
+
 use craft_keymap::Overrides;
 use craft_settings::{Location, SettingsStore};
 use hallway_automation::Host;
@@ -58,16 +60,40 @@ impl Default for ChannelPrefs {
     }
 }
 
-/// `[relay]`: optional self-hosted Microsoft Graph webhook relay (`docs/relay.md`).
+/// `[relay]`: Microsoft Graph webhook relay (`docs/relay.md`).
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Eq, Debug)]
 #[serde(default)]
 pub struct RelayPrefs {
-    /// Public base URL of a self-hosted `hallway-relay` (e.g. `https://relay.example.com`).
+    /// Public base URL of a `hallway-relay` instance.
+    ///
+    /// - Omitted (`None`): uses [`DEFAULT_RELAY_URL`].
+    /// - Empty string (`Some("")`), `"off"`, or `"none"`: explicitly disables the relay (manual
+    ///   `F5` and on-open refresh only).
+    /// - Non-empty URL (`Some("https://...")`): uses that custom self-hosted relay.
     pub url: Option<String>,
     /// Optional bearer token fallback for headless hosts without an OS keychain.
     /// Desktop/TUI apps prefer the OS keychain (`RelayKeychain`) or `HALLWAY_RELAY_TOKEN`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+}
+
+impl RelayPrefs {
+    /// Effective relay URL: [`DEFAULT_RELAY_URL`] when unset, `None` when explicitly disabled
+    /// (`""`, `"off"`, or `"none"`), or the configured custom URL.
+    #[must_use]
+    pub fn effective_url(&self) -> Option<&str> {
+        match self.url.as_deref() {
+            None => Some(DEFAULT_RELAY_URL),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            }
+        }
+    }
 }
 
 /// One configured Microsoft Teams account profile (`[[accounts.profiles]]`).
@@ -313,10 +339,14 @@ impl Settings {
 
     /// Update `[relay] url` in `config.toml` and flush immediately.
     ///
+    /// Passing `None` writes an explicit empty string (`url = ""`) so disabling the relay persists
+    /// across restarts rather than falling back to [`DEFAULT_RELAY_URL`].
+    ///
     /// # Errors
     /// When the settings file can't be written.
     pub fn set_relay_url(&mut self, url: Option<String>) -> Result<(), String> {
-        if self.store.update(|p| p.relay.url = url) {
+        let stored = Some(url.unwrap_or_default());
+        if self.store.update(|p| p.relay.url = stored) {
             self.store.flush().map_err(|e| e.to_string())?;
         }
         Ok(())

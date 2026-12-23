@@ -78,10 +78,28 @@ fn config() -> Result<hallway_auth::Config, String> {
         .map_err(|_| "signing in needs an app registration: add ?client=<application id> to the address (docs/web.md)".to_string())
 }
 
+fn resolve_web_relay_url(query: Option<String>, env_override: Option<&str>) -> Option<String> {
+    let parse = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    if let Some(q) = query {
+        return parse(&q);
+    }
+    if let Some(env_url) = env_override {
+        return parse(env_url);
+    }
+    Some(hallway_web::DEFAULT_RELAY_URL.to_string())
+}
+
 pub async fn start() -> Result<(), String> {
     let host = if hallway_web::returning_from_sign_in() {
         let config = config()?;
-        let relay_url = query_param("relay").or_else(|| option_env!("HALLWAY_RELAY_URL").map(str::to_string));
+        let relay_url = resolve_web_relay_url(query_param("relay"), option_env!("HALLWAY_RELAY_URL"));
         let tokens = hallway_web::finish_sign_in(&config).await?;
         let provider = hallway_web::graph_provider_with_relay(config, tokens, relay_url, None);
         let mut host = Host::new(Session::new(WebClock), Box::new(provider), "graph");
