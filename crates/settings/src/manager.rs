@@ -5,10 +5,12 @@
 //! and hot-swaps [`Host`] cleanly between Signed-Out, Live Graph, and Demo workspaces without
 //! restarting the application.
 
+use std::collections::HashMap;
+
 use hallway_auth::Config;
 use hallway_automation::Host;
 use hallway_engine::{AccountAction, AccountMode, AccountProfileState, AccountState, Session};
-use hallway_net::{Keychain, RelayClientConfig, RelayKeychain, SignInHandle, SignInUpdate, SystemClock, WakeCallback};
+use hallway_net::{DEFAULT_RELAY_URL, Keychain, RelayClientConfig, RelayKeychain, SignInHandle, SignInUpdate, SystemClock, WakeCallback};
 use hallway_provider::{CapabilitySet, PROTOCOL_VERSION, Provider, ProviderEvent, ProviderInfo, ProviderRequest};
 
 use crate::{AccountProfile, Settings, saved};
@@ -71,6 +73,21 @@ pub struct AccountManager {
     cli_tenant: Option<String>,
     wake: Option<WakeCallback>,
     in_flight: Option<InFlightSignIn>,
+    /// Cached per-profile `(signed_in, token_status)` so UI/account refreshes do not repeatedly
+    /// hit the OS keychain (and trigger OS unlock prompts).
+    profile_status: HashMap<String, (bool, Option<String>)>,
+    /// Cached optional bearer token from `RelayKeychain`, loaded at most once and only when a
+    /// custom (non-default) relay URL is configured.
+    relay_keychain_token: Option<Option<String>>,
+}
+
+fn token_status_from(tokens: &hallway_auth::Tokens) -> (bool, Option<String>) {
+    let status = if tokens.refresh_token.is_some() {
+        "Session active (renews automatically)".to_string()
+    } else {
+        format!("Access token until {}", tokens.expires_at.format("%H:%M UTC"))
+    };
+    (true, Some(status))
 }
 
 impl AccountManager {
@@ -81,7 +98,16 @@ impl AccountManager {
     pub fn start(opts: LaunchOptions) -> Result<(Self, Host, Vec<String>), String> {
         let (settings, problems) = Settings::open();
         let managed = opts.scenario.is_none();
-        let mut manager = Self { settings, managed, cli_client_id: opts.client_id, cli_tenant: opts.tenant, wake: opts.wake, in_flight: None };
+        let mut manager = Self {
+            settings,
+            managed,
+            cli_client_id: opts.client_id,
+            cli_tenant: opts.tenant,
+            wake: opts.wake,
+            in_flight: None,
+            profile_status: HashMap::new(),
+            relay_keychain_token: None,
+        };
 
         let mut host = if let Some(scenario) = opts.scenario {
             manager.settings.keep_saved_in(None);
@@ -148,26 +174,38 @@ impl AccountManager {
         Ok(if with_channel_edits { cfg.with_channel_edits() } else { cfg })
     }
 
-    fn build_account_state(&self, mode: AccountMode, error: Option<String>) -> AccountState {
+    fn cached_profile_status(&mut self, profile: &AccountProfile) -> (bool, Option<String>) {
+        if let Some(cached) = self.profile_status.get(&profile.id) {
+            return cached.clone();
+        }
+        let status = match self.resolve_config(profile, false) {
+            Ok(cfg) => match Keychain::for_profile(&profile.id, &cfg).load() {
+                Ok(Some(tokens)) => token_status_from(&tokens),
+                Ok(None) | Err(_) => (false, None),
+            },
+            Err(_) => (false, None),
+        };
+        self.profile_status.insert(profile.id.clone(), status.clone());
+        status
+    }
+
+    fn cached_relay_keychain_token(&mut self) -> Option<String> {
+        if let Some(cached) = &self.relay_keychain_token {
+            return cached.clone();
+        }
+        let loaded = RelayKeychain::load().ok().flatten();
+        self.relay_keychain_token = Some(loaded.clone());
+        loaded
+    }
+
+    fn build_account_state(&mut self, mode: AccountMode, error: Option<String>) -> AccountState {
+        let probe_keychain = self.managed && !matches!(mode, AccountMode::Demo);
         let accounts = self.settings.accounts();
         let profiles = accounts
             .profiles
             .iter()
             .map(|p| {
-                let (signed_in, token_status) = match self.resolve_config(p, false) {
-                    Ok(cfg) => match Keychain::for_profile(&p.id, &cfg).load() {
-                        Ok(Some(tokens)) => {
-                            let status = if tokens.refresh_token.is_some() {
-                                "Session active (renews automatically)".to_string()
-                            } else {
-                                format!("Access token until {}", tokens.expires_at.format("%H:%M UTC"))
-                            };
-                            (true, Some(status))
-                        }
-                        Ok(None) | Err(_) => (false, None),
-                    },
-                    Err(_) => (false, None),
-                };
+                let (signed_in, token_status) = if probe_keychain { self.cached_profile_status(p) } else { (false, None) };
                 AccountProfileState {
                     id: p.id.clone(),
                     label: p.label.clone(),
@@ -180,11 +218,11 @@ impl AccountManager {
                 }
             })
             .collect();
-        let relay = self.resolve_relay();
+        let relay = if probe_keychain { self.resolve_relay() } else { None };
         let relay_url = relay.as_ref().map(|r| r.url.clone());
         let relay_has_token = relay.as_ref().is_some_and(|r| r.token.is_some())
             || std::env::var("HALLWAY_RELAY_TOKEN").ok().is_some_and(|s| !s.trim().is_empty())
-            || RelayKeychain::load().ok().flatten().is_some()
+            || self.relay_keychain_token.as_ref().is_some_and(Option::is_some)
             || self.settings.prefs().relay.token.as_deref().is_some_and(|s| !s.trim().is_empty());
         let relay_status = Some(match &relay_url {
             Some(u) => format!("Live updates via {u}"),
@@ -206,7 +244,7 @@ impl AccountManager {
         }
     }
 
-    fn resolve_relay(&self) -> Option<RelayClientConfig> {
+    fn resolve_relay(&mut self) -> Option<RelayClientConfig> {
         let raw_url = match std::env::var("HALLWAY_RELAY_URL") {
             Ok(v) => {
                 let trimmed = v.trim();
@@ -218,11 +256,14 @@ impl AccountManager {
             Err(_) => self.settings.prefs().relay.effective_url()?.to_string(),
         };
         let url = hallway_net::validate_relay_url(&raw_url).ok()?;
+        let is_default = url.eq_ignore_ascii_case(DEFAULT_RELAY_URL);
+        // The default public relay authenticates via each user's Entra OIDC `id_token` and never
+        // needs a bearer token, so avoid waking the OS keychain for `relay:token` on default runs.
         let token = std::env::var("HALLWAY_RELAY_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| RelayKeychain::load().ok().flatten())
+            .or_else(|| if is_default { None } else { self.cached_relay_keychain_token() })
             .or_else(|| self.settings.prefs().relay.token.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
         Some(RelayClientConfig { url, token })
     }
@@ -239,13 +280,22 @@ impl AccountManager {
         };
 
         match Keychain::for_profile(&profile.id, &config).load() {
-            Ok(Some(tokens)) => self.live_graph_host(&profile, config, tokens),
-            Ok(None) => self.signed_out_host(None),
-            Err(e) => self.signed_out_host(Some(format!("Could not read OS keychain: {e}"))),
+            Ok(Some(tokens)) => {
+                self.profile_status.insert(profile.id.clone(), token_status_from(&tokens));
+                self.live_graph_host(&profile, config, tokens)
+            }
+            Ok(None) => {
+                self.profile_status.insert(profile.id.clone(), (false, None));
+                self.signed_out_host(None)
+            }
+            Err(e) => {
+                self.profile_status.insert(profile.id.clone(), (false, None));
+                self.signed_out_host(Some(format!("Could not read OS keychain: {e}")))
+            }
         }
     }
 
-    fn live_graph_host(&self, profile: &AccountProfile, config: Config, tokens: hallway_auth::Tokens) -> Host {
+    fn live_graph_host(&mut self, profile: &AccountProfile, config: Config, tokens: hallway_auth::Tokens) -> Host {
         let relay = self.resolve_relay();
         let provider =
             hallway_net::with_web_previews(hallway_net::graph_provider_with_relay_wake(&profile.id, config, tokens, relay, self.wake.clone()));
@@ -259,7 +309,7 @@ impl AccountManager {
         host
     }
 
-    fn signed_out_host(&self, error: Option<String>) -> Host {
+    fn signed_out_host(&mut self, error: Option<String>) -> Host {
         let session = Session::new(SystemClock);
         let mut host = Host::new(session, Box::new(SignedOutProvider), "signed-out");
         host.local_files = true;
@@ -313,6 +363,7 @@ impl AccountManager {
                         host.session.set_sign_in_error(format!("Signed in, but could not save token to OS keychain: {e}"));
                         break;
                     }
+                    self.profile_status.insert(job.profile_id.clone(), token_status_from(&tokens));
                     let _ = self.settings.update_accounts(|a| {
                         a.active = job.profile_id.clone();
                     });
@@ -386,6 +437,7 @@ impl AccountManager {
                         }
                         Err(e) => warnings.push(format!("keychain config: {e}")),
                     }
+                    self.profile_status.insert(profile_id.clone(), (false, None));
                     if let Err(e) = self.settings.clear_saved_for("graph", profile.user_id.as_deref(), last_profile) {
                         warnings.push(format!("local cache: {e}"));
                     }
@@ -432,14 +484,19 @@ impl AccountManager {
                 }
             }
             AccountAction::SaveProfile { profile_id, label, client_id, tenant, channel_edits, sign_in_after } => {
+                let mut creds_changed = false;
                 let _ = self.settings.update_accounts(|a| {
                     if let Some(p) = a.profiles.iter_mut().find(|p| p.id == profile_id) {
+                        creds_changed = p.client_id != client_id || p.tenant != tenant;
                         p.label = label;
                         p.client_id = client_id;
                         p.tenant = tenant;
                         p.channel_edits = channel_edits;
                     }
                 });
+                if creds_changed {
+                    self.profile_status.remove(&profile_id);
+                }
                 let mode = host.session.account_state().mode.clone();
                 host.session.set_account_state(self.build_account_state(mode, None));
                 if sign_in_after {
@@ -460,6 +517,9 @@ impl AccountManager {
                     a.profiles.push(AccountProfile { id: id.clone(), label, client_id, tenant, channel_edits, user_name: None, user_id: None });
                     a.active = id;
                 });
+                if !created_id.is_empty() {
+                    self.profile_status.insert(created_id.clone(), (false, None));
+                }
                 let mode = host.session.account_state().mode.clone();
                 host.session.set_account_state(self.build_account_state(mode, None));
                 if sign_in_after && !created_id.is_empty() {
@@ -485,6 +545,7 @@ impl AccountManager {
                         }
                         Err(e) => warnings.push(format!("keychain config: {e}")),
                     }
+                    self.profile_status.remove(&profile_id);
                     if let Err(e) = self.settings.clear_saved_for("graph", profile.user_id.as_deref(), last_profile) {
                         warnings.push(format!("local cache: {e}"));
                     }
@@ -549,30 +610,35 @@ impl AccountManager {
                 }
                 false
             }
-            AccountAction::SetRelay { url, token } => {
-                if let Err(e) = self.settings.set_relay_url(url) {
-                    let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Relay settings weren't saved: {e}")}));
-                }
-                if let Some(tok_change) = token {
-                    let res = match tok_change {
-                        Some(tok) => RelayKeychain::save(&tok),
-                        None => RelayKeychain::forget(),
-                    };
-                    if let Err(e) = res {
-                        let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Relay token wasn't saved to keychain: {e}")}));
-                    }
-                }
-                if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
-                    self.settings.save_copy(host, true);
-                    let active_id = self.settings.accounts().active;
-                    *host = self.connect_or_sign_in_host(&active_id);
-                    true
-                } else {
-                    let mode = host.session.account_state().mode.clone();
-                    host.session.set_account_state(self.build_account_state(mode, None));
-                    false
+            AccountAction::SetRelay { url, token } => self.handle_set_relay(host, url, token),
+        }
+    }
+
+    fn handle_set_relay(&mut self, host: &mut Host, url: Option<String>, token: Option<Option<String>>) -> bool {
+        if let Err(e) = self.settings.set_relay_url(url) {
+            let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Relay settings weren't saved: {e}")}));
+        }
+        if let Some(tok_change) = token {
+            let res = match &tok_change {
+                Some(tok) => RelayKeychain::save(tok),
+                None => RelayKeychain::forget(),
+            };
+            match res {
+                Ok(()) => self.relay_keychain_token = Some(tok_change),
+                Err(e) => {
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Relay token wasn't saved to keychain: {e}")}));
                 }
             }
+        }
+        if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
+            self.settings.save_copy(host, true);
+            let active_id = self.settings.accounts().active;
+            *host = self.connect_or_sign_in_host(&active_id);
+            true
+        } else {
+            let mode = host.session.account_state().mode.clone();
+            host.session.set_account_state(self.build_account_state(mode, None));
+            false
         }
     }
 }

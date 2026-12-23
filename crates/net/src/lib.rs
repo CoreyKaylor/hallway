@@ -15,8 +15,9 @@ mod previews;
 mod relay;
 mod signin;
 
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -176,13 +177,24 @@ pub const KEYCHAIN_SERVICE: &str = "hallway";
 /// Windows Credential Manager caps `CredentialBlob` at 2560 bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`),
 /// and `windows-native-keyring-store` encodes passwords as UTF-16LE (2 bytes per UTF-16 code unit).
 /// Keeping every entry at or below 2048 UTF-16 bytes (1024 BMP characters) leaves headroom on
-/// Windows while storing small payloads in a single entry everywhere.
+/// Windows. On macOS and Linux there is no such cap, and splitting one token across 6–7 separate
+/// keychain items causes repeated OS keychain password prompts, so non-Windows stores a single
+/// entry while remaining backwards-compatible with reading legacy chunked entries.
 const MAX_KEYCHAIN_ENTRY_UTF16_BYTES: usize = 2048;
+
+const PLATFORM_MAX_KEYCHAIN_UTF16_BYTES: Option<usize> = if cfg!(windows) { Some(MAX_KEYCHAIN_ENTRY_UTF16_BYTES) } else { None };
 
 /// Upper bound on chunks so a corrupted manifest cannot loop indefinitely.
 const MAX_KEYCHAIN_CHUNKS: usize = 64;
 
 const CHUNK_MANIFEST_FIELD: &str = "hallway_keychain_chunks";
+
+/// Process-local record of whether an account entry was observed to hold a legacy chunk manifest,
+/// avoiding an extra keychain read before every write on non-chunked entries.
+fn known_manifests() -> &'static Mutex<HashMap<String, Option<ChunkManifest>>> {
+    static KNOWN: OnceLock<Mutex<HashMap<String, Option<ChunkManifest>>>> = OnceLock::new();
+    KNOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 trait SecretStore {
     fn get(&self, account: &str) -> Result<Option<String>, String>;
@@ -320,16 +332,36 @@ impl Keychain {
 
     /// The saved tokens, if any.
     ///
+    /// On non-Windows platforms, legacy multi-chunk entries written by earlier versions are
+    /// collapsed into a single keychain item in place (best-effort) so future launches only touch
+    /// one keychain entry.
+    ///
     /// # Errors
     /// When the keychain cannot be read.
     pub fn load(&self) -> Result<Option<Tokens>, String> {
-        self.load_with(&OsKeyring)
+        let (tokens, mut manifest) = self.load_with_manifest(&OsKeyring)?;
+        if PLATFORM_MAX_KEYCHAIN_UTF16_BYTES.is_none()
+            && manifest.is_some()
+            && let Some(ref loaded) = tokens
+            && self.save_with_limit(&OsKeyring, loaded, None, Some(manifest)).is_ok()
+        {
+            manifest = None;
+        }
+        if let Ok(mut map) = known_manifests().lock() {
+            map.insert(self.account.clone(), manifest);
+        }
+        Ok(tokens)
     }
 
     /// # Errors
     /// When the keychain cannot be written.
     pub fn save(&self, tokens: &Tokens) -> Result<(), String> {
-        self.save_with(&OsKeyring, tokens)
+        let known_old = known_manifests().lock().ok().and_then(|map| map.get(&self.account).copied());
+        let new_manifest = self.save_with_limit(&OsKeyring, tokens, PLATFORM_MAX_KEYCHAIN_UTF16_BYTES, known_old)?;
+        if let Ok(mut map) = known_manifests().lock() {
+            map.insert(self.account.clone(), new_manifest);
+        }
+        Ok(())
     }
 
     /// Forget the saved tokens. Already gone is success.
@@ -337,7 +369,13 @@ impl Keychain {
     /// # Errors
     /// When the keychain cannot be written.
     pub fn forget(&self) -> Result<(), String> {
-        self.forget_with(&OsKeyring)
+        let res = self.forget_with(&OsKeyring);
+        if res.is_ok()
+            && let Ok(mut map) = known_manifests().lock()
+        {
+            map.insert(self.account.clone(), None);
+        }
+        res
     }
 
     fn existing_manifest(&self, store: &dyn SecretStore) -> Option<ChunkManifest> {
@@ -350,11 +388,17 @@ impl Keychain {
         }
     }
 
+    #[cfg(test)]
     fn load_with(&self, store: &dyn SecretStore) -> Result<Option<Tokens>, String> {
+        self.load_with_manifest(store).map(|(tokens, _)| tokens)
+    }
+
+    fn load_with_manifest(&self, store: &dyn SecretStore) -> Result<(Option<Tokens>, Option<ChunkManifest>), String> {
         let Some(primary) = store.get(&self.account)? else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        let payload = match parse_manifest(&primary)? {
+        let manifest = parse_manifest(&primary)?;
+        let payload = match manifest {
             None => primary,
             Some(manifest) => {
                 let mut combined = String::new();
@@ -368,20 +412,31 @@ impl Keychain {
                 combined
             }
         };
-        serde_json::from_str(&payload).map(Some).map_err(|e| format!("saved sign-in is unreadable: {e}"))
+        let tokens = serde_json::from_str(&payload).map_err(|e| format!("saved sign-in is unreadable: {e}"))?;
+        Ok((Some(tokens), manifest))
     }
 
-    fn save_with(&self, store: &dyn SecretStore, tokens: &Tokens) -> Result<(), String> {
+    fn save_with_limit(
+        &self,
+        store: &dyn SecretStore,
+        tokens: &Tokens,
+        max_utf16_bytes: Option<usize>,
+        known_old: Option<Option<ChunkManifest>>,
+    ) -> Result<Option<ChunkManifest>, String> {
         let text = serde_json::to_string(tokens).map_err(|e| e.to_string())?;
-        let old = self.existing_manifest(store);
-        if utf16_bytes(&text) <= MAX_KEYCHAIN_ENTRY_UTF16_BYTES {
+        let old = match known_old {
+            Some(cached) => cached,
+            None => self.existing_manifest(store),
+        };
+        if max_utf16_bytes.is_none_or(|limit| utf16_bytes(&text) <= limit) {
             store.set(&self.account, &text)?;
             if let Some(m) = old {
                 self.delete_chunk_range(store, m.gen_id, 0, m.count);
             }
-            return Ok(());
+            return Ok(None);
         }
-        let chunks = split_utf16_chunks(&text, MAX_KEYCHAIN_ENTRY_UTF16_BYTES);
+        let limit = max_utf16_bytes.unwrap_or(MAX_KEYCHAIN_ENTRY_UTF16_BYTES);
+        let chunks = split_utf16_chunks(&text, limit);
         if chunks.len() > MAX_KEYCHAIN_CHUNKS {
             return Err("token payload is too large to store in OS keychain".into());
         }
@@ -402,7 +457,12 @@ impl Keychain {
         if let Some(m) = old {
             self.delete_chunk_range(store, m.gen_id, 0, m.count);
         }
-        Ok(())
+        Ok(Some(ChunkManifest { count: chunks.len(), gen_id: Some(next_gen) }))
+    }
+
+    #[cfg(test)]
+    fn save_with(&self, store: &dyn SecretStore, tokens: &Tokens) -> Result<(), String> {
+        self.save_with_limit(store, tokens, Some(MAX_KEYCHAIN_ENTRY_UTF16_BYTES), None).map(|_| ())
     }
 
     fn forget_with(&self, store: &dyn SecretStore) -> Result<(), String> {
@@ -694,6 +754,34 @@ mod tests {
         assert!(keychain.load_with(&store).is_err());
         store.set(&keychain.account, r#"{"hallway_keychain_chunks":0}"#)?;
         assert!(keychain.load_with(&store).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unchunked_platform_stores_large_tokens_in_one_entry_and_migrates_legacy_chunks() -> Result<(), String> {
+        let store = MemoryStore { entries: RefCell::new(BTreeMap::new()), max_utf16_bytes: usize::MAX, fail_on_set: None, fail_on_delete: None };
+        let keychain = test_keychain();
+        let large = sample_tokens(2800, Some(1600), "User.Read Chat.ReadWrite offline_access openid");
+
+        // Fresh save without chunk limit writes a single entry (no chunk items).
+        let manifest = keychain.save_with_limit(&store, &large, None, Some(None))?;
+        assert!(manifest.is_none());
+        assert_eq!(store.len(), 1);
+        assert_eq!(keychain.load_with(&store)?, Some(large.clone()));
+
+        // Existing legacy chunked entries still load and collapse into 1 entry on next save.
+        let legacy_store =
+            MemoryStore { entries: RefCell::new(BTreeMap::new()), max_utf16_bytes: usize::MAX, fail_on_set: None, fail_on_delete: None };
+        keychain.save_with(&legacy_store, &large)?;
+        assert!(legacy_store.len() > 2);
+        let (loaded, old_manifest) = keychain.load_with_manifest(&legacy_store)?;
+        assert_eq!(loaded, Some(large.clone()));
+        assert!(old_manifest.is_some());
+
+        let migrated = keychain.save_with_limit(&legacy_store, &large, None, Some(old_manifest))?;
+        assert!(migrated.is_none());
+        assert_eq!(legacy_store.len(), 1, "legacy chunks cleaned up after single-entry migration");
+        assert_eq!(keychain.load_with(&legacy_store)?, Some(large));
         Ok(())
     }
 }
