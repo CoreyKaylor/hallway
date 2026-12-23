@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-auth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-automation"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "craft-keymap",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-control"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "craft-control",
@@ -2273,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "eframe",
@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-fixtures"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "craft-png",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-graph"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2341,14 +2341,14 @@ dependencies = [
 
 [[package]]
 name = "hallway-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "hallway-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "craft-mcp-server",
  "hallway-automation",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-model"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "craft-html",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-notify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "hallway-model",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-relay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-relay-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2464,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-settings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "craft-atomic",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "hallway-automation",
@@ -2499,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-tui-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "crossterm",
@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-ui-egui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "craft-png",
@@ -2537,7 +2537,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-web"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "hallway-auth",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "hallway-web-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "egui",
@@ -6602,7 +6602,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
