@@ -295,12 +295,7 @@ pub fn spawn(
         .into();
     let app_token = Arc::new(AsyncMutex::new(None));
 
-    let oidc = OidcVerifier::with_agent(
-        cfg.jwks_url.clone(),
-        cfg.allowed_client_ids.clone(),
-        Some(cfg.tenant_id.clone()),
-        agent.clone(),
-    );
+    let oidc = OidcVerifier::with_agent(cfg.jwks_url.clone(), cfg.allowed_client_ids.clone(), Some(cfg.tenant_id.clone()), agent.clone());
     let handle = Arc::new(TenantHandle {
         cfg: cfg.clone(),
         agent: agent.clone(),

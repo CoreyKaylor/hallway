@@ -17,6 +17,7 @@ mod relay;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
+#[cfg(target_arch = "wasm32")]
 pub use hallway_relay_protocol::DEFAULT_RELAY_URL;
 #[cfg(target_arch = "wasm32")]
 pub use relay::WebRelayFeed;

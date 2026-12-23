@@ -823,16 +823,15 @@ async fn multi_tenant_entra_oidc_auth_and_per_user_quota() {
     let now = Utc::now();
     let user_a_t1 = issuer.sign(&TestIssuer::user_claims(app_id, "11111111-1111-1111-1111-111111111111", "oid-alice", now)).expect("sign a");
     let user_b_t2 = issuer.sign(&TestIssuer::user_claims(app_id, "22222222-2222-2222-2222-222222222222", "oid-bob", now)).expect("sign b");
-    let wrong_aud = issuer.sign(&TestIssuer::user_claims("other-app-id", "11111111-1111-1111-1111-111111111111", "oid-alice", now)).expect("sign aud");
+    let wrong_aud =
+        issuer.sign(&TestIssuer::user_claims("other-app-id", "11111111-1111-1111-1111-111111111111", "oid-alice", now)).expect("sign aud");
     let forged = rogue.sign(&TestIssuer::user_claims(app_id, "11111111-1111-1111-1111-111111111111", "oid-alice", now)).expect("sign forged");
 
     let mut cfg = test_config(&[], 8, 50);
     cfg.allow_unauthenticated = false;
     cfg.max_channels_per_token = 2;
-    cfg.entra_oidc = Some(EntraOidcConfig {
-        jwks_url: format!("http://{jwks_addr}/common/discovery/v2.0/keys"),
-        allowed_client_ids: vec![app_id.into()],
-    });
+    cfg.entra_oidc =
+        Some(EntraOidcConfig { jwks_url: format!("http://{jwks_addr}/common/discovery/v2.0/keys"), allowed_client_ids: vec![app_id.into()] });
     let relay = RunningRelay::start(cfg).await;
     let base_url = relay.url("");
 

@@ -79,10 +79,7 @@ impl AppState {
             },
             Arc::clone(&metrics),
         ));
-        let oidc = config
-            .entra_oidc
-            .as_ref()
-            .map(|c| Arc::new(OidcVerifier::new(c.jwks_url.clone(), c.allowed_client_ids.clone(), None)));
+        let oidc = config.entra_oidc.as_ref().map(|c| Arc::new(OidcVerifier::new(c.jwks_url.clone(), c.allowed_client_ids.clone(), None)));
         Arc::new(Self { config, broker, metrics, oidc, tenant: std::sync::RwLock::new(None) })
     }
 }

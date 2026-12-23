@@ -86,11 +86,7 @@ impl RelayPrefs {
             None => Some(DEFAULT_RELAY_URL),
             Some(raw) => {
                 let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
-                    None
-                } else {
-                    Some(trimmed)
-                }
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") { None } else { Some(trimmed) }
             }
         }
     }

@@ -227,7 +227,9 @@ impl RelayArgs {
     pub fn into_config(self) -> Result<RelayConfig, String> {
         let token_hashes: Vec<[u8; 32]> = self.tokens.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).map(hash_token).collect();
         if token_hashes.is_empty() && !self.allow_unauthenticated && !self.auth_entra_oidc {
-            return Err("set RELAY_TOKENS (or --tokens), enable RELAY_AUTH_ENTRA_OIDC, or pass --allow-unauthenticated for private networks".to_string());
+            return Err(
+                "set RELAY_TOKENS (or --tokens), enable RELAY_AUTH_ENTRA_OIDC, or pass --allow-unauthenticated for private networks".to_string()
+            );
         }
 
         let tls = match (self.tls_cert, self.tls_key) {
