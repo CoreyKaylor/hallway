@@ -10,8 +10,6 @@ on:
       - "crates/**"
       - "docs/assets/logo.svg"
       - ".github/workflows/pages.yml"
-  release:
-    types: [published]
   workflow_dispatch:
 
 permissions:
