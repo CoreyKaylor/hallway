@@ -8,6 +8,7 @@ primary_region = "iad"
 
 [env]
   RELAY_LISTEN = "0.0.0.0:8080"
+  RELAY_METRICS_ADDR = "[::]:9090"
   RELAY_PUBLIC_URL = "https://hallway-relay.fly.dev"
   RELAY_AUTH_ENTRA_OIDC = "true"
   RELAY_CORS_ORIGINS = "*"
@@ -33,3 +34,7 @@ primary_region = "iad"
 [[vm]]
   size = "shared-cpu-1x"
   memory = "256mb"
+
+[metrics]
+  port = 9090
+  path = "/metrics"
