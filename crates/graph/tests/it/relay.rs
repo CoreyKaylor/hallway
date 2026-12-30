@@ -813,3 +813,163 @@ fn org_fanout_poke_for_unknown_channel_refreshes_known_team_and_ignores_unknown_
     let all_channels_cooldown = seen.lock().unwrap().iter().filter(|r| r.url.contains("/teams/t-1/allChannels")).count();
     assert_eq!(all_channels_cooldown, all_channels_after, "team-channel refresh respects 30s cooldown");
 }
+
+#[test]
+fn presence_conflict_reconciles_orphan_and_webhook_preserves_status_message() {
+    let seed = [0x88; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+    let expected_key = EphemeralKey::generate_from_seed(seed, t0()).expect("deterministic key");
+    let microsoft = TestIssuer::new([0x77; 32], "ms-key-1").expect("signing key");
+    let genuine = microsoft.sign(&TestIssuer::claims("client-1", "tenant-1", t0())).expect("validation token");
+
+    let initial_presence = json!({"value": [
+        {"id": "u-me", "availability": "Available", "activity": "Available"},
+        {"id": "u-bo", "availability": "Available", "activity": "Available",
+         "statusMessage": {"message": {"content": "In the studio", "contentType": "text"},
+                           "expiryDateTime": {"dateTime": "2026-11-24T18:00:00", "timeZone": "UTC"}}},
+        {"id": "u-ama", "availability": "Busy", "activity": "InAMeeting"}
+    ]})
+    .to_string();
+    let existing_subs = json!({"value": [
+        {"id": "sub-orphan-presence", "resource": "/communications/presences?$filter=id in ('u-me','u-bo')"},
+        {"id": "sub-other-chat", "resource": "/chats/c-group/messages"}
+    ]})
+    .to_string();
+    let conflict = json!({"error": {"code": "ExtensionError", "message": "Operation: Create; Exception: [Status Code: Conflict; Reason: A subscription already exists.]"}}).to_string();
+
+    let transport = tenant()
+        .instead(Method::Post, "getPresencesByUserId", 200, &initial_presence)
+        .on(Method::Get, "/discovery/v2.0/keys", 200, &microsoft.jwks())
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Get, "/v1.0/subscriptions", 200, &existing_subs)
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        // First POST fails with conflict; after orphan DELETE, second POST succeeds.
+        .on(Method::Post, "/v1.0/subscriptions", 201, &json!({"id": "sub-presence-2", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string())
+        .once(Method::Post, "/v1.0/subscriptions", Ok(Response::new(403, conflict)));
+
+    let seen = transport.seen.clone();
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: true });
+    session.settle(&mut provider);
+
+    assert!(matches!(provider.relay_status(), RelayStatus::Live { presence: true, .. }));
+    assert!(provider.live_status().is_some_and(|s| s.contains("presence push active")), "live status: {:?}", provider.live_status());
+
+    // Confirm exact serialized sequence: POST (403) -> GET /subscriptions -> DELETE orphan -> POST (201),
+    // and unrelated chat subscription was not deleted.
+    let sub_ops: Vec<(Method, String)> =
+        seen.lock().unwrap().iter().filter(|r| r.url.contains("/v1.0/subscriptions")).map(|r| (r.method, r.url.clone())).collect();
+    let first_post = sub_ops.iter().position(|(m, _)| *m == Method::Post).expect("initial POST");
+    let list_get = sub_ops.iter().position(|(m, _)| *m == Method::Get).expect("orphan GET");
+    let orphan_del = sub_ops.iter().position(|(m, u)| *m == Method::Delete && u.ends_with("/sub-orphan-presence")).expect("orphan DELETE");
+    let second_post = sub_ops.iter().rposition(|(m, _)| *m == Method::Post).expect("recreated POST");
+    assert!(first_post < list_get && list_get < orphan_del && orphan_del < second_post, "serialized orphan cleanup: {sub_ops:?}");
+    assert!(!sub_ops.iter().any(|(m, u)| *m == Method::Delete && u.contains("sub-other-chat")), "non-presence subscriptions untouched");
+
+    // Extract clientState of the recreated subscription and push a rich presence webhook without `statusMessage`.
+    let state = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|r| r.method == Method::Post && r.url.ends_with("/v1.0/subscriptions"))
+        .map(|r| {
+            serde_json::from_slice::<serde_json::Value>(&r.body.clone().unwrap_or_default()).unwrap()["clientState"].as_str().unwrap().to_string()
+        })
+        .expect("recreated presence clientState");
+    let pushed_presence = json!({"id": "u-bo", "availability": "Away", "activity": "Away"});
+    let enc =
+        encrypt_for_test(&expected_key.public_key(), expected_key.certificate_id(), [0x51; 32], [0x61; 32], pushed_presence.to_string().as_bytes())
+            .expect("encrypt");
+    let env = GraphNotificationEnvelope {
+        value: vec![GraphNotification {
+            subscription_id: "sub-presence-2".into(),
+            client_state: Some(state),
+            change_type: Some("updated".into()),
+            encrypted_content: Some(enc),
+            ..GraphNotification::default()
+        }],
+        validation_tokens: vec![genuine],
+    };
+    feed.push(RelayInput::Notification { payload: serde_json::to_string(&env).unwrap() });
+    session.settle(&mut provider);
+
+    assert_eq!(row(&session.view(), "c-dm").and_then(|x| x.presence), Some(Presence::Away));
+    assert!(
+        row(&session.view(), "c-dm").and_then(|x| x.status_text.clone()).is_some_and(|s| s.contains("In the studio")),
+        "unexpired status text preserved across webhook"
+    );
+}
+
+#[test]
+fn presence_subscription_expansion_deletes_before_recreating() {
+    let seed = [0x99; 32];
+    let clock = TestClock(Arc::new(Mutex::new(t0())));
+    let feed = ScriptedFeed::default();
+
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Delete, "/v1.0/subscriptions/", 204, "")
+        .on(Method::Post, "/v1.0/subscriptions", 201, &json!({"id": "sub-p2", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string())
+        .once(
+            Method::Post,
+            "/v1.0/subscriptions",
+            Ok(Response::new(201, json!({"id": "sub-p1", "expirationDateTime": "2026-11-24T16:25:00Z"}).to_string())),
+        );
+    let seen = transport.seen.clone();
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(120)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(clock.clone()),
+    )
+    .with_relay(Box::new(feed.clone()), seed);
+    let mut session = Session::new(clock.clone());
+    session.settle(&mut provider);
+
+    feed.push(RelayInput::Ready { hook_url: "https://relay.example.test/hook/signed-tok".into(), org_fanout: true });
+    session.settle(&mut provider);
+    assert!(matches!(provider.relay_status(), RelayStatus::Live { presence: true, .. }));
+
+    // Expand watched people via WatchPresence (including a colon-containing non-Graph ID that must be filtered out).
+    let _ = provider.handle(&hallway_provider::ProviderRequest::WatchPresence {
+        people: vec![
+            hallway_model::PersonId::new("u-me"),
+            hallway_model::PersonId::new("u-bo"),
+            hallway_model::PersonId::new("u-ama"),
+            hallway_model::PersonId::new("u-new"),
+            hallway_model::PersonId::new("addr:external@example.com"),
+        ],
+    });
+    // Trigger debounce start, then advance past the 5s debounce window.
+    session.settle(&mut provider);
+    clock.advance(Duration::seconds(6));
+    session.settle(&mut provider);
+
+    let sub_ops: Vec<(Method, String, Option<serde_json::Value>)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.contains("/v1.0/subscriptions"))
+        .map(|r| (r.method, r.url.clone(), r.body.as_ref().and_then(|b| serde_json::from_slice(b).ok())))
+        .collect();
+    let del_idx = sub_ops.iter().position(|(m, u, _)| *m == Method::Delete && u.ends_with("/sub-p1")).expect("DELETE sub-p1");
+    let post2_idx = sub_ops.iter().rposition(|(m, _, _)| *m == Method::Post).expect("replacement POST");
+    assert!(del_idx < post2_idx, "DELETE must complete before replacement POST: {sub_ops:?}");
+    let resource = sub_ops[post2_idx].2.as_ref().and_then(|v| v["resource"].as_str()).unwrap_or("");
+    assert!(resource.contains("'u-new'") && resource.contains("'u-bo'") && !resource.contains("addr:"), "merged valid ids: {resource}");
+}

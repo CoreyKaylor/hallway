@@ -10,7 +10,10 @@ use hallway_http::Request;
 use hallway_model::{ConversationId, Message};
 use hallway_provider::{Activity, ProviderEvent};
 
-use super::{ChatList, GraphProvider, Job, Target, seg};
+use super::{
+    ChatList, GraphProvider, Job, PRESENCE_FOCUS_STALE_FALLBACK_SECONDS, PRESENCE_FOCUS_STALE_LIVE_SECONDS, PRESENCE_OPEN_STALE_FALLBACK_SECONDS,
+    PRESENCE_OPEN_STALE_LIVE_SECONDS, Target, seg,
+};
 use crate::{map, wire};
 
 /// Loaded channels retained for one-shot resync catch-up.
@@ -84,11 +87,15 @@ impl GraphProvider {
     pub(super) fn watch(&mut self, open: Option<&ConversationId>, activity: Activity) {
         let now = self.clock.now();
         let open_covered = open.is_some_and(|o| self.relay.covers_conversation(o));
+        let presence_live = self.relay.covers_presence();
+        let prev_activity = self.live.activity;
+        let switched = self.live.open.as_ref() != open;
+        let slow = self.live.slow_multiplier(now);
         let live = &mut self.live;
         live.watching = true;
         // Leaving the chat or the window: what was read there is reported at once.
-        let left = live.open.as_ref() != open || presence_rank(activity) > presence_rank(live.activity);
-        if live.open.as_ref() != open {
+        let left = switched || presence_rank(activity) > presence_rank(prev_activity);
+        if switched {
             live.open = open.cloned();
             live.open_pending = false;
             // Without live relay coverage, refresh a newly selected loaded conversation once
@@ -97,16 +104,38 @@ impl GraphProvider {
                 && let Some(o) = open
                 && live.loaded.contains(o)
             {
-                let gap = Duration::seconds(OPEN_DEBOUNCE_SECONDS * live.slow_multiplier(now));
+                let gap = Duration::seconds(OPEN_DEBOUNCE_SECONDS * slow);
                 if live.checked_at.get(o).is_none_or(|t| now - *t >= gap) {
                     live.open_pending = true;
                 }
             }
         }
         live.activity = activity;
+
+        // User-triggered debounced presence refresh (zero background timers):
+        // - Returning focus to the window (Idle/Away -> Active) snaps watched statuses to reality.
+        // - Switching conversations gently reconciles stale status (faster when push is unavailable).
+        if !self.watched.is_empty() {
+            let returned_active = prev_activity != Activity::Active && activity == Activity::Active;
+            if returned_active {
+                let stale = if presence_live { PRESENCE_FOCUS_STALE_LIVE_SECONDS } else { PRESENCE_FOCUS_STALE_FALLBACK_SECONDS };
+                let gap = Duration::seconds(stale * slow);
+                if self.presence_batch_at.is_none_or(|t| now - t >= gap) {
+                    self.presence_resync = true;
+                }
+            } else if switched && open.is_some() {
+                let stale = if presence_live { PRESENCE_OPEN_STALE_LIVE_SECONDS } else { PRESENCE_OPEN_STALE_FALLBACK_SECONDS };
+                let gap = Duration::seconds(stale * slow);
+                if self.presence_batch_at.is_none_or(|t| now - t >= gap) {
+                    self.presence_resync = true;
+                }
+            }
+        }
+
         if left {
             self.flush_reads(true);
         }
+        self.check_presence();
         self.check_live();
     }
 

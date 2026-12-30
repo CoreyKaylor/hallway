@@ -302,3 +302,72 @@ fn read_marker_only_chat_list_change_does_not_recheck_open_chat() {
         seen.lock().unwrap().iter().filter(|q| q.url.contains("/chats/c-group/messages") && q.url.contains("lastModifiedDateTime")).count();
     assert_eq!(checks_after, checks_before, "read-marker-only chat list change does not re-check open chat");
 }
+
+#[test]
+fn presence_refreshes_on_focus_regain_conversation_switch_and_profile_open_with_debounce() {
+    let bo_busy = json!({"value": [
+        {"id": "u-me", "availability": "Available", "activity": "Available"},
+        {"id": "u-bo", "availability": "Busy", "activity": "InACall"},
+        {"id": "u-ama", "availability": "Available", "activity": "Available"}
+    ]})
+    .to_string();
+    let bo_away = json!({"value": [
+        {"id": "u-me", "availability": "Available", "activity": "Available"},
+        {"id": "u-bo", "availability": "Away", "activity": "Away"},
+        {"id": "u-ama", "availability": "Available", "activity": "Available"}
+    ]})
+    .to_string();
+    let bo_profile = json!({"id": "u-bo", "displayName": "Bo Lindqvist", "jobTitle": "Kiln Master"}).to_string();
+    let bo_dnd = json!({"value": [{"id": "u-bo", "availability": "DoNotDisturb", "activity": "Presenting"}]}).to_string();
+
+    let initial_available = json!({"value": [
+        {"id": "u-me", "availability": "Available", "activity": "Available"},
+        {"id": "u-bo", "availability": "Available", "activity": "Available"},
+        {"id": "u-ama", "availability": "Available", "activity": "Available"}
+    ]})
+    .to_string();
+    let transport = tenant()
+        .on(Method::Get, "/users/u-bo?", 200, &bo_profile)
+        // LIFO for `.once`: 1st & 2nd=startup (snapshot + opening c-group), 3rd=focus (Busy),
+        // 4th=conversation switch (Away), 5th=profile open (DoNotDisturb).
+        .once(Method::Post, "getPresencesByUserId", Ok(Response::new(200, bo_dnd)))
+        .once(Method::Post, "getPresencesByUserId", Ok(Response::new(200, bo_away)))
+        .once(Method::Post, "getPresencesByUserId", Ok(Response::new(200, bo_busy)))
+        .once(Method::Post, "getPresencesByUserId", Ok(Response::new(200, initial_available.clone())))
+        .once(Method::Post, "getPresencesByUserId", Ok(Response::new(200, initial_available)));
+    let mut r = with_group_open(transport);
+    let p_start = r.requests_to("getPresencesByUserId").len();
+
+    // 1. Sitting unfocused/away triggers ZERO background presence fetches.
+    r.run("app.window", json!({"focused": false}));
+    wait(&mut r, 2);
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), p_start, "no background presence polling while unfocused");
+
+    // 2. Regaining focus after >=60s triggers ONE batched presence fetch and updates Bo to Busy.
+    r.run("app.window", json!({"focused": true}));
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), p_start + 1, "regaining focus after staleness fetches presence once");
+    assert_eq!(row(&r.view(), "c-dm").and_then(|x| x.presence), Some(hallway_model::Presence::Busy));
+
+    // Rapid focus toggles within debounce window trigger ZERO extra presence fetches.
+    r.run("app.window", json!({"focused": false}));
+    r.clock.advance(Duration::seconds(10));
+    r.run("app.window", json!({"focused": true}));
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), p_start + 1, "focus regain within debounce window skips fetch");
+
+    // 3. Switching conversations after >=30s (no live presence push) triggers ONE debounced fetch.
+    r.clock.advance(Duration::seconds(35));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), p_start + 2, "switching chats after staleness refreshes presence");
+    assert_eq!(row(&r.view(), "c-dm").and_then(|x| x.presence), Some(hallway_model::Presence::Away));
+
+    // Switching again within 30s does not refetch.
+    r.clock.advance(Duration::seconds(10));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), p_start + 2, "switching chats within debounce skips fetch");
+
+    // 4. Opening a person's profile after >=30s refreshes their presence on demand.
+    r.clock.advance(Duration::seconds(35));
+    r.run("profile.open", json!({"person": "u-bo"}));
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), p_start + 3, "opening profile after staleness refreshes presence");
+    assert_eq!(row(&r.view(), "c-dm").and_then(|x| x.presence), Some(hallway_model::Presence::DoNotDisturb));
+}

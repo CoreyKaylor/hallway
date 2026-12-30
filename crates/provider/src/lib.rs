@@ -465,6 +465,15 @@ pub trait Provider {
     fn working(&self) -> bool {
         false
     }
+
+    /// Best-effort graceful cleanup before exit or account switch (e.g. deleting active Graph
+    /// webhook subscriptions so they do not linger as orphans).
+    fn shutdown(&mut self) {}
+
+    /// Optional live transport/relay status summary for Settings and diagnostics.
+    fn live_status(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The network seam. A provider that reaches a service asks its `Network` first, so behaviour

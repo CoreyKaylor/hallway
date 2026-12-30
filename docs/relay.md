@@ -139,7 +139,10 @@ in `config.toml`, or pass `HALLWAY_RELAY_URL=off` (or `?relay=off` on the web bu
 ## Graph subscription behaviour and limits
 
 - **Presence**: One delegated subscription on `/communications/presences?$filter=id in (...)`
-  (up to 650 watched people, 55-minute TTL renewed at 40 minutes).
+  (up to 650 watched people, 55-minute TTL renewed at 40 minutes). Resizes serialize `DELETE`
+  before `POST`, conflicts reconcile any orphaned presence subscription via `GET /subscriptions`,
+  active subscriptions are deleted on clean exit, and user-driven focus/open/profile interactions
+  run debounced one-shot `getPresencesByUserId` reconciliations with zero background timers.
 - **Chats**: Probes `/users/{me}/chats/getAllMessages`; if Graph refuses delegated access on that
   path, falls back to subscribing to the open chat and recently active chats (`/chats/{id}/messages`,
   capped to protect tenant quotas).

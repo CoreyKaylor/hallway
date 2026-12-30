@@ -119,6 +119,14 @@ impl<P: Provider> Provider for WebPreviewProvider<P> {
     fn working(&self) -> bool {
         self.inner.working() || self.inflight.load(Ordering::Acquire) > 0
     }
+
+    fn shutdown(&mut self) {
+        self.inner.shutdown();
+    }
+
+    fn live_status(&self) -> Option<String> {
+        self.inner.live_status()
+    }
 }
 
 /// Whether `url` belongs to Microsoft SharePoint/OneDrive/Teams and should stay on `GraphProvider`.

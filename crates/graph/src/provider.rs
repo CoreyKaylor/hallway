@@ -33,6 +33,20 @@ const MAX_PAGE: u32 = 50;
 const MAX_LIST_PAGES: usize = 50;
 /// Most ids per presence request.
 const PRESENCE_BATCH: usize = 650;
+/// Minimum staleness (seconds) before regaining window focus triggers a one-shot presence batch
+/// when a live presence webhook subscription is active.
+pub(super) const PRESENCE_FOCUS_STALE_LIVE_SECONDS: i64 = 120;
+/// Minimum staleness (seconds) before regaining window focus triggers a one-shot presence batch
+/// when no live presence webhook subscription is active.
+pub(super) const PRESENCE_FOCUS_STALE_FALLBACK_SECONDS: i64 = 60;
+/// Minimum staleness (seconds) before switching conversations triggers a one-shot presence batch
+/// when a live presence webhook subscription is active.
+pub(super) const PRESENCE_OPEN_STALE_LIVE_SECONDS: i64 = 120;
+/// Minimum staleness (seconds) before switching conversations triggers a one-shot presence batch
+/// when no live presence webhook subscription is active.
+pub(super) const PRESENCE_OPEN_STALE_FALLBACK_SECONDS: i64 = 30;
+/// Minimum staleness (seconds) before opening a person's profile refreshes their presence.
+const PRESENCE_PROFILE_STALE_SECONDS: i64 = 30;
 /// Tries per request when Graph asks to wait or the network fails.
 const MAX_ATTEMPTS: u32 = 4;
 /// Rounds of answers one poll takes in.
@@ -329,8 +343,12 @@ enum Job {
     RenewSubscription {
         id: String,
     },
-    /// Best-effort deletion of a Graph subscription on replacement or graceful exit.
-    DeleteSubscription,
+    /// Best-effort deletion of a Graph subscription on replacement, orphan cleanup, or graceful exit.
+    DeleteSubscription {
+        target: Option<SubTarget>,
+    },
+    /// List active Graph subscriptions to clean up orphaned presence subscriptions on conflict.
+    ListSubscriptionsForPresence,
     /// Microsoft's public signing keys, to check that relayed notifications come from Graph.
     SigningKeys,
 }
@@ -471,11 +489,15 @@ pub struct GraphProvider {
     /// Each team's main channel id, where Graph said (`internalId`).
     primary: HashMap<String, String>,
     /// The people whose availability is watched (`watchPresence`), whether a one-shot presence
-    /// fetch is queued, and the set already fetched since the last refresh.
+    /// fetch is queued, and freshness timestamps for user-triggered debounced refreshes.
     watched: Vec<String>,
     presence_resync: bool,
-    /// Whose availability the last round asked for.
-    presence_asked: HashSet<String>,
+    /// Extra user IDs (e.g. an opened profile card) queued for a one-shot presence fetch.
+    presence_extra: Vec<String>,
+    /// When each user's availability was last requested or pushed by Graph.
+    presence_asked_at: HashMap<String, DateTime<Utc>>,
+    /// When the watched presence batch was last requested from Graph.
+    presence_batch_at: Option<DateTime<Utc>>,
     /// Graph refused one chat list with both members and last messages.
     two_lists: bool,
     teams: Vec<Team>,
@@ -593,7 +615,9 @@ impl GraphProvider {
             primary: HashMap::new(),
             watched: Vec::new(),
             presence_resync: false,
-            presence_asked: HashSet::new(),
+            presence_extra: Vec::new(),
+            presence_asked_at: HashMap::new(),
+            presence_batch_at: None,
             two_lists: false,
             teams: Vec::new(),
             chats: HashMap::new(),
@@ -808,7 +832,7 @@ impl GraphProvider {
                     self.calendar_denied = true;
                 }
                 let error = graph_error(&response);
-                self.fail(call, error);
+                self.fail_with_status(call, Some(s), error);
             }
         }
     }
@@ -859,6 +883,10 @@ impl GraphProvider {
     }
 
     fn fail(&mut self, call: Call, error: String) {
+        self.fail_with_status(call, None, error);
+    }
+
+    fn fail_with_status(&mut self, call: Call, status: Option<u16>, error: String) {
         let part = call.job.snapshot_part();
         match call.job {
             Job::Refresh => self.fail_parked(&error),
@@ -952,10 +980,12 @@ impl GraphProvider {
                 self.relay.pending_team_pokes.remove(&team);
             }
             Job::Chat { .. } => {}
-            Job::Subscribe { target, .. } => self.on_subscription_failed(target),
+            Job::Subscribe { target, .. } => self.on_subscription_failed(target, status, error),
             Job::RenewSubscription { id } => self.on_subscription_renew_failed(&id),
+            Job::DeleteSubscription { target } => self.on_subscription_deleted(target),
+            Job::ListSubscriptionsForPresence => self.on_subscriptions_list_failed_for_presence(),
             // Without keys, pushed content is fetched from Graph instead; asked again later.
-            Job::DeleteSubscription | Job::SigningKeys => {}
+            Job::SigningKeys => {}
             Job::Edit { message, .. } => {
                 self.out.push(ProviderEvent::Failed { request: "editMessage".into(), client_ref: Some(message.to_string()), error })
             }
@@ -1195,7 +1225,13 @@ impl GraphProvider {
                 parse::<wire::Subscription>(text).map(|sub| self.on_subscription_created(target, client_state, sub))
             }
             Job::RenewSubscription { id } => parse::<wire::Subscription>(text).map(|sub| self.on_subscription_renewed(&id, sub)),
-            Job::DeleteSubscription => Ok(()),
+            Job::DeleteSubscription { target } => {
+                self.on_subscription_deleted(target);
+                Ok(())
+            }
+            Job::ListSubscriptionsForPresence => {
+                parse::<wire::Page<wire::Subscription>>(text).map(|page| self.on_subscriptions_listed_for_presence(page))
+            }
             Job::SigningKeys => SigningKeys::parse(text).map(|keys| self.on_signing_keys(keys)).map_err(|e| e.to_string()),
         };
         if let Err(e) = result {
@@ -1682,9 +1718,14 @@ impl GraphProvider {
         let presence_of: Vec<String> = people.keys().map(|p| p.as_str().to_string()).collect();
         self.out.push(ProviderEvent::Snapshot { me: me_id, people: snapshot_people, teams: b.teams, conversations });
         // Availability follows on its own; it holds nothing up.
+        let now = self.clock.now();
         let base = self.base.clone();
-        self.presence_asked = presence_of.iter().cloned().collect();
-        self.presence_resync = self.watched.iter().any(|id| !self.presence_asked.contains(id));
+        self.presence_asked_at.clear();
+        self.presence_batch_at = Some(now);
+        for id in &presence_of {
+            self.presence_asked_at.insert(id.clone(), now);
+        }
+        self.presence_resync = self.watched.iter().any(|id| !self.presence_asked_at.contains_key(id));
         for chunk in presence_of.chunks(PRESENCE_BATCH) {
             self.start(Job::Presence, Request::post_json(format!("{base}/communications/getPresencesByUserId"), &json!({ "ids": chunk })));
         }
@@ -1693,21 +1734,37 @@ impl GraphProvider {
         }
     }
 
-    /// Ask for watched people's availability on demand (when newly watched people appear or a
-    /// one-shot relay resync/fallback requests it). No periodic timer polls presence.
-    fn check_presence(&mut self) {
-        if !self.presence_resync
-            || self.watched.is_empty()
-            || self.pending(|j| matches!(j, Job::Presence))
-            || self.tokens.is_none()
-            || self.build.is_some()
-        {
+    /// Ask for watched people's availability on demand (when newly watched people appear,
+    /// on debounced user-triggered focus/open/profile actions, or a one-shot relay resync).
+    /// No periodic timer polls presence.
+    pub(super) fn check_presence(&mut self) {
+        if self.pending(|j| matches!(j, Job::Presence)) || self.tokens.is_none() || self.build.is_some() {
             return;
         }
-        self.presence_resync = false;
-        self.presence_asked = self.watched.iter().cloned().collect();
+        let ids: Vec<String> = if self.presence_resync && !self.watched.is_empty() {
+            self.presence_resync = false;
+            let mut batch = self.watched.clone();
+            for extra in std::mem::take(&mut self.presence_extra) {
+                if !batch.contains(&extra) {
+                    batch.push(extra);
+                }
+            }
+            self.presence_batch_at = Some(self.clock.now());
+            batch
+        } else if !self.presence_extra.is_empty() {
+            let mut batch = std::mem::take(&mut self.presence_extra);
+            batch.sort();
+            batch.dedup();
+            batch
+        } else {
+            return;
+        };
+        let now = self.clock.now();
+        for id in &ids {
+            self.presence_asked_at.insert(id.clone(), now);
+        }
         let base = self.base.clone();
-        for chunk in self.watched.clone().chunks(PRESENCE_BATCH) {
+        for chunk in ids.chunks(PRESENCE_BATCH) {
             self.start(Job::Presence, Request::post_json(format!("{base}/communications/getPresencesByUserId"), &json!({ "ids": chunk })));
         }
     }
@@ -1732,14 +1789,32 @@ impl GraphProvider {
     }
 
     fn on_presence(&mut self, page: wire::Page<wire::Presence>) {
+        self.on_presence_items(page.value, false);
+    }
+
+    pub(super) fn on_presence_items(&mut self, items: Vec<wire::Presence>, from_webhook: bool) {
+        let now = self.clock.now();
         let mut changed = Vec::new();
-        for x in page.value {
-            let presence = map::presence(x.availability.as_deref());
-            let activity = map::activity(x.activity.as_deref());
-            let (status_text, status_expires_at) = map::status_message(x.status_message.as_ref());
-            if let Some(p) = self.people.get_mut(&PersonId::new(x.id))
-                && (p.presence != presence || p.activity != activity || p.status_text != status_text || p.status_expires_at != status_expires_at)
-            {
+        for x in items {
+            let Some(p) = self.people.get_mut(&PersonId::new(x.id.clone())) else { continue };
+            self.presence_asked_at.insert(x.id, now);
+            let presence = match x.availability.as_deref() {
+                Some(_) => map::presence(x.availability.as_deref()),
+                None if from_webhook && p.presence != Presence::Unknown => p.presence,
+                None => Presence::Unknown,
+            };
+            let activity = match (&x.activity, &x.availability) {
+                (None, None) if from_webhook => p.activity.clone(),
+                _ => map::activity(x.activity.as_deref()),
+            };
+            // Rich Graph presence webhooks often omit `statusMessage`; keep an unexpired cached
+            // status message rather than wiping it whenever availability toggles.
+            let (status_text, status_expires_at) = if from_webhook && x.status_message.is_none() {
+                if p.status_expires_at.is_some_and(|exp| exp <= now) { (None, None) } else { (p.status_text.clone(), p.status_expires_at) }
+            } else {
+                map::status_message(x.status_message.as_ref())
+            };
+            if p.presence != presence || p.activity != activity || p.status_text != status_text || p.status_expires_at != status_expires_at {
                 p.presence = presence;
                 p.activity = activity;
                 p.status_text = status_text;
@@ -2451,6 +2526,15 @@ impl GraphProvider {
         let url =
             self.url(&format!("/users/{}?$select=id,displayName,jobTitle,department,officeLocation,mail,userPrincipalName", seg(person.as_str())));
         self.start(Job::Profile { person: person.clone() }, Request::get(url));
+        let now = self.clock.now();
+        let gap = Duration::seconds(PRESENCE_PROFILE_STALE_SECONDS * self.live.slow_multiplier(now));
+        let id = person.as_str();
+        if self.presence_asked_at.get(id).is_none_or(|t| now - *t >= gap) {
+            if !self.presence_extra.iter().any(|existing| existing == id) {
+                self.presence_extra.push(id.to_string());
+            }
+            self.check_presence();
+        }
     }
 
     fn on_profile(&mut self, person: PersonId, u: wire::UserProfile) {
@@ -2790,6 +2874,14 @@ impl Provider for GraphProvider {
         self.busy() > 0
     }
 
+    fn shutdown(&mut self) {
+        self.shutdown_subscriptions();
+    }
+
+    fn live_status(&self) -> Option<String> {
+        self.relay.status_line()
+    }
+
     fn info(&self) -> ProviderInfo {
         let mut caps = capabilities();
         if self.relay.configured() || self.relay.is_live() {
@@ -2801,6 +2893,9 @@ impl Provider for GraphProvider {
     fn handle(&mut self, request: &ProviderRequest) -> Vec<ProviderEvent> {
         match request {
             ProviderRequest::Snapshot => {
+                // Pressing F5 (`app.sync`) gives a refused or backed-off presence subscription
+                // a fresh attempt alongside the full snapshot refresh.
+                self.relay.reset_presence_retry();
                 if self.build.is_none() {
                     let lists: &[ChatList] = if self.two_lists { &[ChatList::Members, ChatList::Previews] } else { &[ChatList::Both] };
                     self.build = Some(Build { parts: 4 + lists.len(), ..Build::default() });
@@ -2829,7 +2924,7 @@ impl Provider for GraphProvider {
                 // Graph users only (people known by address, from search, have no presence).
                 let ids: Vec<String> = people.iter().map(|p| p.as_str().to_string()).filter(|id| !id.contains(':')).collect();
                 // Someone not asked about yet is fetched once; already-asked people are not re-polled.
-                let new = ids.iter().any(|id| !self.presence_asked.contains(id));
+                let new = ids.iter().any(|id| !self.presence_asked_at.contains_key(id));
                 self.watched = ids;
                 if new {
                     self.presence_resync = true;
@@ -3003,7 +3098,11 @@ fn request_name(job: &Job) -> &'static str {
         Job::FindPeople => "findPeople",
         Job::StartChat { .. } => "startChat",
         Job::Check { .. } | Job::CheckChats { .. } | Job::RefreshTeamChannels { .. } => "check for new messages",
-        Job::Subscribe { .. } | Job::RenewSubscription { .. } | Job::DeleteSubscription | Job::SigningKeys => "relay",
+        Job::Subscribe { .. }
+        | Job::RenewSubscription { .. }
+        | Job::DeleteSubscription { .. }
+        | Job::ListSubscriptionsForPresence
+        | Job::SigningKeys => "relay",
         Job::Edit { .. } => "editMessage",
         Job::Delete { .. } => "deleteMessage",
         Job::HideChat { .. } => "hideChat",

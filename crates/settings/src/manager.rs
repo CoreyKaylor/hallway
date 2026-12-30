@@ -146,6 +146,13 @@ impl AccountManager {
         if is_live {
             self.settings.save_copy(host, false);
             self.capture_identity(host);
+            if let Some(live) = host.provider.live_status() {
+                let status = match host.session.account_state().relay_url.as_deref() {
+                    Some(u) => format!("{live} ({u})"),
+                    None => live,
+                };
+                host.session.set_relay_status(Some(status));
+            }
         }
         let mut swapped = self.poll_sign_in(host);
         let actions = host.session.take_account_actions();
@@ -155,15 +162,32 @@ impl AccountManager {
         swapped
     }
 
-    /// Flush saved copy and `config.toml` on clean application exit.
+    /// Flush saved copy, delete active relay subscriptions, and save `config.toml` on clean exit.
     pub fn shutdown(&mut self, host: &mut Host) {
         self.in_flight = None;
         self.settings.tick(host);
         if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
             self.settings.save_copy(host, true);
         }
+        Self::shutdown_provider(host);
         if let Err(e) = self.settings.flush() {
             eprintln!("hallway: settings weren't saved: {e}");
+        }
+    }
+
+    /// Queue provider shutdown cleanup (e.g. `DELETE /v1.0/subscriptions/{id}`) and wait briefly
+    /// for those requests to finish so subscriptions do not linger as orphans on Microsoft Graph.
+    fn shutdown_provider(host: &mut Host) {
+        host.provider.shutdown();
+        for _ in 0..75 {
+            if !host.provider.working() {
+                break;
+            }
+            let _ = host.provider.poll();
+            if !host.provider.working() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 
@@ -370,6 +394,7 @@ impl AccountManager {
                     let profile = self.settings.accounts().profiles.into_iter().find(|p| p.id == job.profile_id).unwrap_or_default();
                     let saved_dir = if self.settings.prefs().saved.keep { saved::folder() } else { None };
                     self.settings.keep_saved_in(saved_dir);
+                    Self::shutdown_provider(host);
                     *host = self.live_graph_host(&profile, job.config, tokens);
                     let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Signed in to {}.", profile.label)}));
                     swapped = true;
@@ -456,6 +481,7 @@ impl AccountManager {
                     format!("Signed out, but cleanup had errors ({}).", warnings.join("; "))
                 };
                 if self.managed && accounts.active == profile_id {
+                    Self::shutdown_provider(host);
                     *host = self.signed_out_host(None);
                     let _ = host.execute("notice.show", &serde_json::json!({"text": notice}));
                     true
@@ -475,6 +501,7 @@ impl AccountManager {
                     a.active = profile_id.clone();
                 });
                 if self.managed {
+                    Self::shutdown_provider(host);
                     *host = self.connect_or_sign_in_host(&profile_id);
                     true
                 } else {
@@ -559,6 +586,7 @@ impl AccountManager {
                 }
                 let next_active = self.settings.accounts().active;
                 let replaced = if self.managed && was_active {
+                    Self::shutdown_provider(host);
                     *host = self.connect_or_sign_in_host(&next_active);
                     true
                 } else {
@@ -582,6 +610,7 @@ impl AccountManager {
                         demo.local_files = true;
                         self.settings.apply(&mut demo);
                         demo.session.set_account_state(self.build_account_state(AccountMode::Demo, None));
+                        Self::shutdown_provider(host);
                         *host = demo;
                         true
                     }
@@ -632,6 +661,7 @@ impl AccountManager {
         }
         if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
             self.settings.save_copy(host, true);
+            Self::shutdown_provider(host);
             let active_id = self.settings.accounts().active;
             *host = self.connect_or_sign_in_host(&active_id);
             true

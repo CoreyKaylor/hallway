@@ -639,6 +639,14 @@ impl Session {
         &self.state.ui.account
     }
 
+    /// Update the live relay diagnostic line when the provider's state changes.
+    pub fn set_relay_status(&mut self, status: Option<String>) {
+        if self.state.ui.account.relay_status != status {
+            self.state.ui.account.relay_status = status;
+            self.revision += 1;
+        }
+    }
+
     /// Update browser sign-in URL once the loopback listener has started.
     pub fn set_sign_in_browser_url(&mut self, profile_id: String, url: String) {
         self.state.ui.account.error = None;

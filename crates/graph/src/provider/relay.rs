@@ -32,6 +32,15 @@ const MAX_CHAT_SUBS: usize = 12;
 const MAX_CHANNEL_SUBS: usize = 12;
 /// Debounce before tearing down and recreating an active presence subscription as `watched` grows.
 const PRESENCE_RESUB_DEBOUNCE_SECONDS: i64 = 5;
+/// Maximum orphaned presence subscriptions deleted in one reconciliation pass.
+const MAX_ORPHAN_PRESENCE_DELETES: usize = 10;
+/// Maximum bounded retries for transient presence subscription failures before waiting for F5/reconnect.
+const MAX_PRESENCE_SUB_RETRIES: u32 = 4;
+/// Base backoff (seconds) for transient presence subscription retries (30s, 60s, 120s, 240s).
+const PRESENCE_RETRY_BASE_SECONDS: i64 = 30;
+/// Minimum age (seconds) of the last presence batch before a newly created presence subscription
+/// triggers a one-shot catch-up fetch to close the gap.
+const PRESENCE_CREATED_RESYNC_STALE_SECONDS: i64 = 5;
 /// Coalesce window for bursts of `Poke` events on the same conversation.
 const POKE_COALESCE_MILLIS: i64 = 250;
 /// Maximum concurrent Graph message fetches started by relay pokes/unverified notifications.
@@ -148,6 +157,12 @@ pub(super) struct RelayState {
     chats_all_refused: bool,
     presence_covered: Vec<String>,
     presence_dirty_since: Option<DateTime<Utc>>,
+    presence_deleting: usize,
+    presence_reconciling: bool,
+    presence_reconciled_for_hook: bool,
+    presence_retries: u32,
+    presence_retry_at: Option<DateTime<Utc>>,
+    presence_last_error: Option<String>,
     watched_sent: Vec<String>,
     identity_token_sent: Option<String>,
     last_poke_check: HashMap<ConversationId, DateTime<Utc>>,
@@ -171,6 +186,12 @@ impl RelayState {
         self.ever_ready = false;
         self.had_disconnect = false;
         self.reconnecting = None;
+        self.presence_deleting = 0;
+        self.presence_reconciling = false;
+        self.presence_reconciled_for_hook = false;
+        self.presence_retries = 0;
+        self.presence_retry_at = None;
+        self.presence_last_error = None;
         self.watched_sent.clear();
         self.identity_token_sent = None;
         self.last_poke_check.clear();
@@ -189,6 +210,51 @@ impl RelayState {
 
     pub(super) fn is_live(&self) -> bool {
         self.connected && (self.org_fanout || !self.active.is_empty())
+    }
+
+    pub(super) fn covers_presence(&self) -> bool {
+        self.connected && self.by_target.contains_key(&SubTarget::Presence)
+    }
+
+    pub(super) fn reset_presence_retry(&mut self) {
+        self.refused.remove(&SubTarget::Presence);
+        self.presence_retries = 0;
+        self.presence_retry_at = None;
+        self.presence_reconciled_for_hook = false;
+    }
+
+    pub(super) fn status_line(&self) -> Option<String> {
+        match self.status() {
+            RelayStatus::Off => None,
+            RelayStatus::Connecting => Some("Relay connecting…".into()),
+            RelayStatus::Reconnecting { reason } => Some(format!("Relay reconnecting ({reason})")),
+            RelayStatus::Live { org_fanout, presence, chats_all, chats, channels, .. } => {
+                let msg_mode = if org_fanout {
+                    "org fan-out".to_string()
+                } else if chats_all {
+                    if channels > 0 { format!("chats + {channels} channels") } else { "chats".into() }
+                } else if chats > 0 || channels > 0 {
+                    format!("{chats} chats, {channels} channels")
+                } else {
+                    "messages on open/F5".into()
+                };
+                let presence_note = if presence {
+                    "presence push active".to_string()
+                } else if self.presence_reconciling || self.presence_deleting > 0 {
+                    "reconciling presence subscription…".to_string()
+                } else if self.refused.contains(&SubTarget::Presence) {
+                    match &self.presence_last_error {
+                        Some(err) => format!("presence push unavailable ({err}); refreshing on focus/open"),
+                        None => "presence push unavailable; refreshing on focus/open".into(),
+                    }
+                } else if self.presence_retry_at.is_some() {
+                    "presence push retrying; refreshing on focus/open".into()
+                } else {
+                    "presence starting…".into()
+                };
+                Some(format!("Relay live · {msg_mode} · {presence_note}"))
+            }
+        }
     }
 
     pub(super) fn covers_conversation(&self, conv: &ConversationId) -> bool {
@@ -244,13 +310,43 @@ impl GraphProvider {
 
     /// Queue best-effort `DELETE /v1.0/subscriptions/{id}` for every active subscription on quit.
     pub fn shutdown_subscriptions(&mut self) {
+        self.relay.connected = false;
+        self.relay.presence_deleting = 0;
+        self.relay.presence_reconciling = false;
+        self.relay.presence_retry_at = None;
         let ids: Vec<String> = self.relay.active.keys().cloned().collect();
         self.relay.active.clear();
         self.relay.by_target.clear();
         self.relay.pending.clear();
         for id in ids {
             let url = self.url(&format!("/subscriptions/{}", seg(&id)));
-            self.start(Job::DeleteSubscription, Request::delete(url));
+            self.start(Job::DeleteSubscription { target: None }, Request::delete(url));
+        }
+    }
+
+    /// Delete active subscriptions before recreating them against a new hook URL or relay mode,
+    /// waiting for any prior presence `DELETE` to finish before issuing a new presence `POST`.
+    fn clear_subscriptions_for_reconnect(&mut self) {
+        let entries: Vec<(String, SubTarget)> = self.relay.active.drain().map(|(id, sub)| (id, sub.target)).collect();
+        self.relay.by_target.clear();
+        self.relay.pending.clear();
+        self.relay.refused.clear();
+        self.relay.chats_all_refused = false;
+        self.relay.presence_reconciling = false;
+        self.relay.presence_reconciled_for_hook = false;
+        self.relay.presence_retries = 0;
+        self.relay.presence_retry_at = None;
+        self.relay.presence_last_error = None;
+        self.relay.watched_sent.clear();
+        for (id, target) in entries {
+            let delete_target = if target == SubTarget::Presence {
+                self.relay.presence_deleting += 1;
+                Some(SubTarget::Presence)
+            } else {
+                None
+            };
+            let url = self.url(&format!("/subscriptions/{}", seg(&id)));
+            self.start(Job::DeleteSubscription { target: delete_target }, Request::delete(url));
         }
     }
 
@@ -302,10 +398,9 @@ impl GraphProvider {
                 self.relay.reconnecting = None;
                 if hook_changed || mode_changed {
                     // Existing Graph subscriptions point to an older hook URL or mode; recreate cleanly.
-                    self.shutdown_subscriptions();
-                    self.relay.refused.clear();
-                    self.relay.chats_all_refused = false;
-                    self.relay.watched_sent.clear();
+                    self.clear_subscriptions_for_reconnect();
+                } else {
+                    self.relay.reset_presence_retry();
                 }
                 let was_ready = self.relay.ever_ready;
                 self.relay.ever_ready = true;
@@ -611,32 +706,46 @@ impl GraphProvider {
     }
 
     fn sync_presence_subscription(&mut self) {
-        if self.watched.is_empty() || self.relay.refused.contains(&SubTarget::Presence) {
+        if !self.relay.connected
+            || self.watched.is_empty()
+            || self.relay.refused.contains(&SubTarget::Presence)
+            || self.relay.presence_deleting > 0
+            || self.relay.presence_reconciling
+            || self.relay.pending.contains(&SubTarget::Presence)
+        {
             return;
         }
-        let mut desired: Vec<String> = self.watched.iter().take(PRESENCE_BATCH).cloned().collect();
+        let now = self.clock.now();
+        if self.relay.presence_retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let mut desired: Vec<String> = self.watched.iter().filter(|id| valid_presence_id(id)).take(PRESENCE_BATCH).cloned().collect();
         desired.sort();
         desired.dedup();
         if desired.is_empty() {
             return;
         }
         // If watched set expanded beyond what the active presence subscription covers, debounce
-        // replacement briefly so scrolling does not churn DELETE/POST on Graph.
+        // replacement briefly so scrolling does not churn DELETE/POST on Graph. Keep previously
+        // covered IDs up to Graph's 650-ID cap so switching conversations does not churn.
         if let Some(existing_id) = self.relay.by_target.get(&SubTarget::Presence).cloned() {
             let covered_all = desired.iter().all(|id| self.relay.presence_covered.binary_search(id).is_ok());
             if covered_all {
                 self.relay.presence_dirty_since = None;
                 return;
             }
-            let now = self.clock.now();
             let dirty_since = *self.relay.presence_dirty_since.get_or_insert(now);
             if now - dirty_since < Duration::seconds(PRESENCE_RESUB_DEBOUNCE_SECONDS) {
                 return;
             }
             self.relay.presence_dirty_since = None;
+            self.relay.presence_covered = merge_presence_ids(&desired, &self.relay.presence_covered);
+            // Wait for DELETE to finish before POSTing the replacement so we never collide with
+            // Microsoft Graph's 1-presence-subscription-per-(app, user) cap.
             self.remove_subscription(&existing_id);
+            return;
         }
-        self.relay.presence_covered = desired;
+        self.relay.presence_covered = merge_presence_ids(&desired, &self.relay.presence_covered);
         self.ensure_subscription(SubTarget::Presence);
     }
 
@@ -780,18 +889,45 @@ impl GraphProvider {
     }
 
     fn remove_subscription(&mut self, id: &str) {
-        if let Some(sub) = self.relay.active.remove(id) {
+        let target = self.relay.active.remove(id).map(|sub| {
             self.relay.by_target.remove(&sub.target);
-        }
+            sub.target
+        });
+        let delete_target = if target == Some(SubTarget::Presence) {
+            self.relay.presence_deleting += 1;
+            Some(SubTarget::Presence)
+        } else {
+            None
+        };
         let url = self.url(&format!("/subscriptions/{}", seg(id)));
-        self.start(Job::DeleteSubscription, Request::delete(url));
+        self.start(Job::DeleteSubscription { target: delete_target }, Request::delete(url));
+    }
+
+    pub(super) fn on_subscription_deleted(&mut self, target: Option<SubTarget>) {
+        if target == Some(SubTarget::Presence) {
+            self.relay.presence_deleting = self.relay.presence_deleting.saturating_sub(1);
+            if self.relay.presence_deleting == 0 && self.relay.connected {
+                self.sync_presence_subscription();
+            }
+        }
     }
 
     pub(super) fn on_subscription_created(&mut self, target: SubTarget, client_state: String, sub: wire::Subscription) {
         self.relay.pending.remove(&target);
-        let expires_at = sub.expiration_date_time.unwrap_or_else(|| self.clock.now() + Duration::minutes(SUBSCRIPTION_TTL_MINUTES));
+        let now = self.clock.now();
+        let expires_at = sub.expiration_date_time.unwrap_or_else(|| now + Duration::minutes(SUBSCRIPTION_TTL_MINUTES));
         self.relay.by_target.insert(target.clone(), sub.id.clone());
+        let is_presence = target == SubTarget::Presence;
         self.relay.active.insert(sub.id.clone(), ActiveSub { id: sub.id, target, client_state, expires_at, renewing: false });
+        if is_presence {
+            self.relay.presence_retries = 0;
+            self.relay.presence_retry_at = None;
+            self.relay.presence_last_error = None;
+            self.relay.presence_reconciled_for_hook = false;
+            if self.presence_batch_at.is_none_or(|t| now - t >= Duration::seconds(PRESENCE_CREATED_RESYNC_STALE_SECONDS)) {
+                self.presence_resync = true;
+            }
+        }
     }
 
     pub(super) fn on_subscription_renewed(&mut self, id: &str, sub: wire::Subscription) {
@@ -801,15 +937,75 @@ impl GraphProvider {
         }
     }
 
-    pub(super) fn on_subscription_failed(&mut self, target: SubTarget) {
+    pub(super) fn on_subscription_failed(&mut self, target: SubTarget, status: Option<u16>, error: String) {
         self.relay.pending.remove(&target);
         if target == SubTarget::ChatsAll {
             self.relay.chats_all_refused = true;
             // Immediately try per-chat subscriptions for active chats on next sync.
             self.sync_subscriptions();
+        } else if target == SubTarget::Presence {
+            self.relay.presence_last_error = Some(error.clone());
+            let lower = error.to_ascii_lowercase();
+            let perm_denied = status == Some(403)
+                && (error.contains("Authorization_RequestDenied")
+                    || error.contains("InsufficientPrivileges")
+                    || lower.contains("missing role permissions")
+                    || lower.contains("insufficient privileges"));
+            let maybe_orphan = !perm_denied
+                && matches!(status, Some(400 | 403 | 409))
+                && !self.relay.presence_reconciled_for_hook
+                && !self.relay.presence_reconciling;
+            if maybe_orphan {
+                self.relay.presence_reconciling = true;
+                self.relay.presence_reconciled_for_hook = true;
+                let url = self.url("/subscriptions");
+                self.start(Job::ListSubscriptionsForPresence, Request::get(url));
+            } else if perm_denied {
+                self.relay.refused.insert(SubTarget::Presence);
+            } else {
+                self.schedule_presence_sub_retry();
+            }
         } else {
             self.relay.refused.insert(target);
         }
+    }
+
+    pub(super) fn on_subscriptions_listed_for_presence(&mut self, page: wire::Page<wire::Subscription>) {
+        self.relay.presence_reconciling = false;
+        let orphans: Vec<String> = page
+            .value
+            .into_iter()
+            .filter(|sub| {
+                sub.resource.as_deref().is_some_and(|r| r.to_ascii_lowercase().contains("communications/presences"))
+                    && !self.relay.active.contains_key(&sub.id)
+            })
+            .take(MAX_ORPHAN_PRESENCE_DELETES)
+            .map(|sub| sub.id)
+            .collect();
+        if orphans.is_empty() {
+            self.schedule_presence_sub_retry();
+            return;
+        }
+        for id in orphans {
+            self.relay.presence_deleting += 1;
+            let url = self.url(&format!("/subscriptions/{}", seg(&id)));
+            self.start(Job::DeleteSubscription { target: Some(SubTarget::Presence) }, Request::delete(url));
+        }
+    }
+
+    pub(super) fn on_subscriptions_list_failed_for_presence(&mut self) {
+        self.relay.presence_reconciling = false;
+        self.schedule_presence_sub_retry();
+    }
+
+    fn schedule_presence_sub_retry(&mut self) {
+        if self.relay.presence_retries >= MAX_PRESENCE_SUB_RETRIES {
+            self.relay.refused.insert(SubTarget::Presence);
+            return;
+        }
+        let delay = PRESENCE_RETRY_BASE_SECONDS << self.relay.presence_retries.min(4);
+        self.relay.presence_retries += 1;
+        self.relay.presence_retry_at = Some(self.clock.now() + Duration::seconds(delay));
     }
 
     pub(super) fn on_subscription_renew_failed(&mut self, id: &str) {
@@ -910,7 +1106,7 @@ impl GraphProvider {
             && let Ok(bytes) = key.decrypt(enc)
             && let Ok(presence) = serde_json::from_slice::<wire::Presence>(&bytes)
         {
-            self.on_presence(wire::Page { value: vec![presence], next_link: None });
+            self.on_presence_items(vec![presence], true);
             return;
         }
         // Fallback when rich content is absent or unreadable: trigger immediate presence check.
@@ -995,4 +1191,26 @@ fn resolve_fallback_conversation(target: &SubTarget, resource: Option<&str>) -> 
         SubTarget::ChatsAll => resource.and_then(parse_graph_conversation_id).map(ConversationId::new),
         SubTarget::Presence => None,
     }
+}
+
+/// Only allow safe Graph user IDs in OData `$filter=id in ('...')` expressions.
+fn valid_presence_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Merge currently watched IDs (priority) with previously covered IDs up to [`PRESENCE_BATCH`],
+/// returning a sorted, deduplicated list so switching chats does not shrink and churn the filter.
+fn merge_presence_ids(desired: &[String], previous: &[String]) -> Vec<String> {
+    let mut merged: Vec<String> = desired.iter().take(PRESENCE_BATCH).cloned().collect();
+    for id in previous {
+        if merged.len() >= PRESENCE_BATCH {
+            break;
+        }
+        if valid_presence_id(id) && desired.binary_search(id).is_err() {
+            merged.push(id.clone());
+        }
+    }
+    merged.sort();
+    merged.dedup();
+    merged
 }
